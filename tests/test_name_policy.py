@@ -105,7 +105,7 @@ def test_only_reviewed_occurrence_can_pass(mutation):
     elif mutation == "field":
         item["title"] = item.pop("label")
     elif mutation == "append":
-        item["label"] += " is the living survivor"
+        item["label"] += " has unreviewed context"
     elif mutation == "unicode":
         item["label"] = "Historical Ｖｅｌｍｏｒａ"
     elif mutation == "extra":
@@ -152,6 +152,13 @@ def test_malformed_or_broad_policy_fails(field, value):
         NamePolicy.from_document(doc)
 
 
+def test_policy_version_rejects_boolean():
+    document = policy_document()
+    document["version"] = True
+    with pytest.raises(ValueError, match="name policy"):
+        NamePolicy.from_document(document)
+
+
 def test_duplicate_selectors_and_json_keys_fail(tmp_path):
     doc = policy_document()
     doc["occurrences"].append(copy.deepcopy(doc["occurrences"][0]))
@@ -171,6 +178,7 @@ def test_hidden_ids_cannot_be_exempted_even_by_in_memory_policy(workshop):
     write_record(corpus, row)
     records = CorpusValidator().validate(corpus)
     policy = NamePolicy((NameOccurrence("public", "places", PLACE, ("label",), HIDDEN, (HIDDEN,)),))
+    # PublicationInputs rejects the forged policy before compilation begins.
     with pytest.raises(ValueError, match="name policy"):
         compile_publication(
             records,
@@ -273,3 +281,25 @@ def test_hidden_id_prefix_is_rejected_even_when_present_in_value(prefix):
     row["names"] = [row["value"]]
     with pytest.raises(ValueError, match="name policy"):
         NamePolicy.from_document(document)
+
+
+def test_hidden_id_prefix_rejection_normalizes_unicode_and_case():
+    document = policy_document()
+    row = document["occurrences"][0]
+    row["value"] = "ＰＳＮ_hidden"
+    row["names"] = [row["value"]]
+    with pytest.raises(ValueError, match="name policy"):
+        NamePolicy.from_document(document)
+
+
+@pytest.mark.parametrize("audience", ["public", "family"])
+def test_compiler_rejects_hidden_id_in_visible_text(workshop, audience):
+    corpus, inputs, _ = workshop
+    path = corpus / "place" / (PLACE + ".json")
+    row = json.loads(path.read_text())
+    row["label"] = "See " + HIDDEN
+    write_record(corpus, row)
+    records = CorpusValidator().validate(corpus)
+    # No name exception: only the compiler's unconditional ID scan can reject this.
+    with pytest.raises(ValueError, match="publication text leak: " + HIDDEN):
+        compile_publication(records, audience, inputs=inputs)
