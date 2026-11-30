@@ -5,6 +5,7 @@ import hashlib
 import json
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -111,6 +112,8 @@ def test_invalid_year_rejected(inputs, year):
         {"extra": 1},
         {"name_policy_sha256": "A" * 64},
         {"family_roots_sha256": "0" * 63},
+        pytest.param({"build_year": 2026.0}, id="float-year"),
+        pytest.param({"schema_version": 1.0}, id="float-version"),
     ],
 )
 def test_invalid_identity_manifest_rejected(inputs, change):
@@ -187,23 +190,104 @@ def test_private_profiles_reject_unaccepted_empty_inputs(inputs, profile):
         replace(inputs, profile=profile, family_roots_bytes=b"")
 
 
+@pytest.fixture
+def complete_inputs(inputs):
+    rules = strict_json(inputs.historical_name_rules_bytes)
+    rules["cohorts"] = {
+        "1900": {
+            "zelvori": {"icon": "female", "count": 1000, "other_count": 0, "minimum_share": 0.99}
+        }
+    }
+    rules["stable_historical_names"] = {
+        "zelvori": {"icon": "female", "minimum_share": 0.99, "attestations_by_period": {"1800": 5}}
+    }
+    occurrence = {
+        "audience": "public",
+        "collection": "places",
+        "record_id": "plc_00000000-0000-7000-8000-000000000004",
+        "path": ["label"],
+        "value": "Historical Zelvori",
+        "names": ["Zelvori"],
+    }
+    context = {"region": "US", "basis": "Invented context", "subject_ids": [PERSON]}
+    return replace(
+        inputs,
+        family_roots_bytes=encoded({"roots": [PERSON], "rationale": "Invented root"}),
+        name_policy_bytes=encoded({"version": 1, "occurrences": [occurrence]}),
+        reviewed_name_contexts_bytes=encoded({"version": 1, "contexts": {CITATION: context}}),
+        historical_name_rules_bytes=encoded(rules),
+    )
+
+
+@pytest.mark.parametrize("profile", ["private-metadata", "private-bytes"])
+@pytest.mark.parametrize(
+    "component,field",
+    [
+        ("name_policy", "occurrences"),
+        ("family_roots", "roots"),
+        ("reviewed_name_contexts", "contexts"),
+        ("historical_name_rules", "cohorts"),
+        ("historical_name_rules", "stable_historical_names"),
+    ],
+)
+def test_one_empty_field_requires_its_own_digest(complete_inputs, component, field, profile):
+    full = replace(complete_inputs, profile=profile)
+    document = strict_json(getattr(full, component + "_bytes"))
+    assert document[field]
+    document[field].clear()
+    with pytest.raises(ValueError, match="empty private"):
+        changed(full, component, document)
+
+    partial = changed(complete_inputs, component, document)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        replace(partial, profile=profile, accepted_empty_digest=full.digest)
+    approved = replace(partial, profile=profile, accepted_empty_digest=partial.digest)
+    assert approved.metadata()["accepted_empty"] is True
+
+
+def test_parent_paths_to_valid_input_are_rejected(tmp_path):
+    directory = tmp_path / "real"
+    directory.mkdir()
+    path = directory / "input.json"
+    path.write_bytes(b"{}")
+    assert read_input(path) == b"{}"
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    for indirect in (directory / ".." / "real" / path.name, alias / path.name):
+        assert indirect.read_bytes() == b"{}"
+        with pytest.raises(ValueError, match="traverse symlinks or parents"):
+            read_input(indirect)
+
+
+def test_json_decoder_recursion_raises_value_error(monkeypatch):
+    # The native decoder's nesting limit varies across Python versions.
+    monkeypatch.setattr(json, "loads", Mock(side_effect=RecursionError))
+    with pytest.raises(ValueError, match="invalid publication input JSON"):
+        strict_json(b"[[]]")
+
+
+def test_snapshot_manifest_is_read_only(inputs):
+    with pytest.raises(TypeError):
+        inputs.manifest["build_year"] = 2027
+
+
 def test_missing_unreadable_symlink_executable_and_oversized_files(tmp_path):
     path = tmp_path / "input.json"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="missing or unreadable"):
         read_input(path)
     path.write_bytes(b"{}")
     link = tmp_path / "link.json"
     link.symlink_to(path)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="traverse symlinks or parents"):
         read_input(link)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="non-executable regular file"):
         read_input(tmp_path)
     path.chmod(0o755)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="non-executable regular file"):
         read_input(path)
     path.chmod(0o600)
     path.write_bytes(b"0" + b" " * MAX_INPUT_BYTES)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="exceeds the size limit"):
         read_input(path)
 
 
