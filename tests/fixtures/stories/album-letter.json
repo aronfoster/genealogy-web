@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "type": "narrative",
+  "id": "nar_01755555-1111-7000-8000-000000000348",
+  "visibility": "admin",
+  "retired": false,
+  "title": "Letter from the paper mill",
+  "subjects": [
+    "per_01755555-1111-7000-8000-000000000001",
+    "per_01755555-1111-7000-8000-000000000002"
+  ],
+  "assertions": [],
+  "body": "## The mill album\n\nDear friend, here are the first proofs. [[cit_01755555-1111-7000-8000-000000000258]]\n\n[[ast_01755555-1111-7000-8000-000000000258]]\n[[ast_01755555-1111-7000-8000-000000000259]]\n\nThe millpond before and after the thaw. Both photographs by the mill printer.\n\nI enclose the printed notice. [[cit_01755555-1111-7000-8000-000000000259]]\n\n[[ast_01755555-1111-7000-8000-00000000025a]]\n[[ast_01755555-1111-7000-8000-00000000025b]]\n\nThe week ended with these lines. [[cit_01755555-1111-7000-8000-00000000025a]]\n\n> Water along the beam,\n> paper across the screen.\n\n> The second bell rings,\n> a blackbird sings.\n\n> Fold the white sheet,\n> leave it by the seat.",
+  "story": {
+    "byline": "Workshop correspondent, signature unclear",
+    "date_label": "Spring, year uncertain",
+    "edition": "transcription",
+    "figures": [
+      {
+        "asset_id": "ast_01755555-1111-7000-8000-000000000258",
+        "citation_id": "cit_01755555-1111-7000-8000-000000000258",
+        "caption": "",
+        "alt": "A frozen pond"
+      },
+      {
+        "asset_id": "ast_01755555-1111-7000-8000-000000000259",
+        "citation_id": "cit_01755555-1111-7000-8000-000000000258",
+        "caption": "",
+        "alt": "An open pond"
+      },
+      {
+        "asset_id": "ast_01755555-1111-7000-8000-00000000025a",
+        "citation_id": "cit_01755555-1111-7000-8000-000000000259",
+        "caption": "Notice from the mill gate.",
+        "alt": "Printed notice with an inset"
+      },
+      {
+        "asset_id": "ast_01755555-1111-7000-8000-00000000025b",
+        "citation_id": "cit_01755555-1111-7000-8000-000000000259",
+        "caption": "Inset photograph from the notice.",
+        "alt": "Enlarged inset of a waterwheel"
+      }
+    ]
+  }
+}

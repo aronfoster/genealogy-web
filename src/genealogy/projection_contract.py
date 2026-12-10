@@ -15,10 +15,16 @@ from referencing.jsonschema import DRAFT202012
 
 from .model import canonical_bytes
 from .publication_inputs import strict_json
+from .stories import story_references
 
 BASELINE = "baseline-v1"
 ENHANCED = "profile-v1"
-PROFILES = {BASELINE: (), ENHANCED: ("favorite-color", "profile-photo")}
+STORIES = "stories-v1"
+PROFILES = {
+    BASELINE: (),
+    ENHANCED: ("favorite-color", "profile-photo"),
+    STORIES: ("favorite-color", "profile-photo", "illustrated-stories"),
+}
 RELEASED_BASELINE = "bff431ac4bba664f2e2b7250c995150fbca4d153"
 FEATURES = {"person.favorite_color", "person.photo"}
 COLLECTIONS = (
@@ -69,7 +75,7 @@ def validate_output(doc: dict[str, Any], audience: str, profile: str) -> None:
         or doc.get("audience") != audience
     ):
         raise ValueError("unsupported projection target")
-    if profile == ENHANCED:
+    if profile != BASELINE:
         if doc.get("projection_profile") != profile or doc.get("required_capabilities") != list(
             PROFILES[profile]
         ):
@@ -95,6 +101,19 @@ def validate_output(doc: dict[str, Any], audience: str, profile: str) -> None:
             refs.extend(loc["asset_id"] for loc in row.get("locations", []) if "asset_id" in loc)
             for indicator in row.get("indicators", []):
                 refs.extend(indicator["assertion_ids"])
+            if "story" in row:
+                if profile != STORIES:
+                    raise ValueError("story in incompatible projection")
+                refs.extend(story_references(row))
+                for fig in row["story"]["figures"]:
+                    asset = by_id.get(fig["asset_id"], {})
+                    citation = by_id.get(fig["citation_id"], {})
+                    if (
+                        not asset.get("bytes_available")
+                        or not asset.get("portrait_attribution")
+                        or asset.get("source_id") != citation.get("source_id")
+                    ):
+                        raise ValueError("invalid story photograph")
             if any(ref not in by_id for ref in refs):
                 raise ValueError("unclosed projection reference")
             selected = row.get("display_name_assertion_id")

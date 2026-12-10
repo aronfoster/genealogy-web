@@ -1,0 +1,24 @@
+{% if view == 'stories' %}
+<h1>Stories</h1>
+{% if data.stories %}<ul>{% for story in data.stories %}
+<li><a href="{{ record_url('stories', story.id) }}">{{ story.title }}</a></li>
+{% endfor %}</ul>{% else %}<p>No stories on this page.</p>{% endif %}
+{% else %}
+<article class="family-story">
+<a href="/stories">All stories</a>
+<h1>{{ title }}</h1>
+<p>{{ data.byline }} · {{ data.date_label }} · {{ data.edition | capitalize }}</p>
+<p>People in this story: {% for p in data.people %}<a href="{{ record_url('people', p.id) }}">{{ p.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+{% macro prose(runs) -%}
+{% for run in runs %}{% if run.url %}<a href="{{ run.url }}">{{ run.text }}</a>{% else %}{{ run.text }}{% endif %}{% endfor %}
+{%- endmacro %}
+{% for b in data.blocks %}
+{% if b.kind == 'figure' %}
+<figure>{% if b.url %}<img loading="lazy" src="{{ b.url }}" alt="{{ b.alt }}">{% endif %}
+<figcaption>{{ b.caption }} <small>{{ b.credit }} · <a href="{{ b.page.url }}">{{ b.page.text }}</a></small></figcaption></figure>
+{% elif b.kind == 'heading' %}<h2>{{ prose(b.runs) }}</h2>
+{% elif b.kind == 'quote' %}<blockquote>{{ prose(b.runs) }}</blockquote>
+{% else %}<p>{{ prose(b.runs) }}</p>{% endif %}
+{% endfor %}
+</article>
+{% endif %}

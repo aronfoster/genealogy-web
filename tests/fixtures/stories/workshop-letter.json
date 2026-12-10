@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "type": "narrative",
+  "id": "nar_01755555-1111-7000-8000-000000000280",
+  "visibility": "admin",
+  "retired": false,
+  "title": "The kiln after the storm",
+  "subjects": [
+    "per_01755555-1111-7000-8000-000000000001",
+    "per_01755555-1111-7000-8000-000000000002"
+  ],
+  "assertions": [
+    "asn_01755555-1111-7000-8000-0000000003e9"
+  ],
+  "body": "## From the workshop letter\n\nWe lifted the wet ledger together. [[cit_01755555-1111-7000-8000-000000000258]]\n\n[[ast_01755555-1111-7000-8000-000000000258]]\n\n> One lamp above the door,\n> two shadows on the floor.\n\nThe last word is [illegible].\n\nEditorial note: the first keeper is identified in the workshop roll. [[asn_01755555-1111-7000-8000-0000000003e9]]",
+  "story": {
+    "byline": "Workshop correspondent, signature unclear",
+    "date_label": "Spring, year uncertain",
+    "edition": "transcription",
+    "figures": [
+      {
+        "asset_id": "ast_01755555-1111-7000-8000-000000000258",
+        "citation_id": "cit_01755555-1111-7000-8000-000000000258",
+        "caption": "At the door after the storm (original caption).",
+        "alt": "Two workshop keepers beside the kiln door."
+      }
+    ]
+  }
+}

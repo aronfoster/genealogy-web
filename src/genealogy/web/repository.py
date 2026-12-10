@@ -112,6 +112,23 @@ class Repository:
             (category, source_id),
         )
 
+    def has_stories(self) -> bool:
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                sql.SQL("SELECT EXISTS (SELECT FROM {}.narrative WHERE document ? 'story')").format(
+                    self.schema
+                )
+            )
+            return bool(cursor.fetchone()[0])
+
+    def stories(self, offset: int) -> list[Record]:
+        return self.rows(
+            """SELECT jsonb_build_object('id',id,'title',document->>'title')
+            FROM {ns}.narrative WHERE document ? 'story'
+            ORDER BY lower(document->>'title'),id LIMIT 26 OFFSET %s""",
+            (offset,),
+        )
+
     def narratives(self, person_id: str) -> list[Record]:
         return self.rows(
             "SELECT document FROM {ns}.narrative WHERE document->'subjects' ? %s ORDER BY id",

@@ -14,6 +14,7 @@ from threading import Lock
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
+import psycopg
 import uvicorn
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.applications import Starlette
@@ -124,6 +125,14 @@ def create_app(
     )
 
     def render_page(template: str, **context: Any) -> HTMLResponse:
+        if "has_stories" not in context and context.get("status", 200) < 400:
+            # These pages can work during a serving-store outage. A missing
+            # navigation hint must not prevent account access or error recovery.
+            try:
+                with store.open("family" if context.get("family_access") else "public") as repo:
+                    context["has_stories"] = repo.has_stories()
+            except (psycopg.Error, RuntimeError):
+                context["has_stories"] = False
         # Per-app context avoids leaking enablement between injected test apps.
         return render(
             template,
@@ -284,6 +293,20 @@ def create_app(
                                 for c in sources
                             ]
                     title = data["name"]
+                elif route == "stories":
+                    rows = repository.stories(offset)
+                    title = "Stories"
+                    data = {
+                        "stories": rows[:25],
+                        "next": offset + 25 if len(rows) > 25 else None,
+                        "previous": max(0, offset - 25) if offset else None,
+                    }
+                elif route == "story":
+                    story = repository.get(rid, ["narratives"])
+                    if not story or "story" not in story:
+                        raise NotFound
+                    title = story["title"]
+                    data = presenter.story(story, audience, portrait_root is not None)
                 elif route == "family":
                     data = presenter.family(rid)
                     title = "Family of " + data["focus"]["name"]
@@ -394,6 +417,7 @@ def create_app(
                     public_fallback=getattr(request.state, "public_fallback", False),
                     public_document=True,
                     pagination=pagination,
+                    has_stories=route == "story" or repository.has_stories(),
                     feedback_url="/feedback?" + urlencode({"from": request.url.path})
                     if local_return(request.url.path)
                     else "/feedback",
@@ -500,6 +524,8 @@ def create_app(
     routes = [
         Route("/", page),
         Route("/about", about),
+        Route("/stories", _view(page, "stories")),
+        Route("/stories/{record_id}", _view(page, "story")),
         Route("/me", me),
         Route("/static/site.css", stylesheet),
         Route("/static/{name}.js", script),

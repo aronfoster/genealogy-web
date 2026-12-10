@@ -46,3 +46,84 @@ marked `profile_only` so their catalog entries disappear when unsupported.
 The thumbnail route serves the same verified derivative at its intrinsic aspect ratio.
 A field's source links lead to its supporting citations in the same audience.
 The original and its storage locator stay outside both serving projections.
+
+## Illustrated stories
+
+The `stories-v1` projection adds illustrated stories to the existing profile capabilities.
+Readers can open the Stories catalogue or follow a link from any associated person.
+The [invented workshop letter](tests/fixtures/stories/workshop-letter.json) is an admin-only
+authoring example. Its [integration tests](tests/test_stories.py) supply the invented people,
+permissions, page citation and photograph, then compile, import and read it.
+
+Keep a single canonical `narrative` with its existing ID, title, body, subjects and assertion
+list. Linked claims must use explicit person endpoints listed in the story. Add `story` only to reader stories. List **every identified person** in the text, byline,
+photos and captions in `subjects`. Keep uncertain readings in the text. Use `byline` and
+`date_label` to preserve the author's wording or say what is unknown. Set `edition` to
+`original`, `transcription` or `edited`. Keep the original document and editorial history
+in the private archive.
+
+| In the Markdown body | In the reader |
+| --- | --- |
+| Blank-line-separated paragraphs and `#` headings | Paragraphs and section headings under the story title |
+| Lines beginning with `>` | Quoted letters or verse with line breaks preserved |
+| `[[cit_…]]` | An internal source link labeled with the source title and page locator |
+| `[[asn_…]]` | A link to the cited claim and its current research status |
+| `[[ast_…]]` on a line of its own | Photograph at that position, with original caption, credit and page citation |
+
+Use complete canonical IDs and at least one page citation in the body. Other Markdown links,
+external images and HTML display as text. For each distinct image provide a `story.figures`
+entry with `asset_id`, `citation_id`, descriptive `alt` and the original `caption`. The
+citation and asset must belong to the same source. The asset uses the existing stripped PNG
+derivative format with `portrait.depicted_people` and `portrait.attribution`. A group photograph
+can illustrate a story without appearing as anyone's profile photo. Every depicted person
+needs an active grant scoped to the derivative. Unidentified subjects or unresolved rights
+belong in the private draft. Leave original scans outside the reader.
+
+Start at `visibility: admin` with no `story.review`. For publication, review the **entire**
+record, source text, identifiers, image bytes, labels, captions, credit and audience, including
+how the asset will appear on its source page and at its direct URL. The cited pages and
+sources must independently qualify for that audience, including transcription permission
+and permitted redistribution on a known rights basis. An ordinary page shared with a retired
+profile claim can still support a story. A citation explicitly marked `profile_only` must
+already be visible in the audience’s profile evidence. Living people need story-scoped
+permission. Oral or family testimony also requires informant permission for the citation
+and story. Withhold the whole story if a required item loses eligibility.
+
+After editorial approval, set the narrative's visibility to the intended audience in the
+private proposal. A record with no matching receipt stays out of both serving views.
+Run the following against the same validated corpus. The command prints the proposed
+canonical record with its receipt for inspection in the private data change. Its input
+file remains untouched. Use a distinct output file if redirecting stdout.
+
+```sh
+genealogy story-review CORPUS NARRATIVE_ID --audience family
+```
+
+`genealogy validate CORPUS` reports figure/source/depiction inconsistencies and a review
+audience that differs from the record's visibility. Stronger privacy restrictions take effect
+immediately. Compiling with `--projection-profile stories-v1` warns when reviewed stories
+are withheld for that audience. Add `--story-status` for a private stderr report keyed by
+narrative ID, including drafts, stale reviews and rights failures. Imports using this profile
+also report stale and ineligible story counts for each audience. Keep the detailed report private.
+
+The digest detects edits to the story, referenced claims, cited pages, source records and figure assets.
+It records the reviewed revision. Computing it is an editorial step after permission
+is established. Keep drafts out of both serving views. A capable producer omits stories
+and their exclusive derivatives when targeting either older profile. Existing narratives
+retain their existing behavior. Select the new profile through the existing descriptor
+and reader acceptance process.
+
+The [synthetic album letter](tests/fixtures/stories/album-letter.json) shows three cited pages,
+two photographs with a single shared caption, a clipping with a separately credited inset,
+and three stanzas. Use an empty figure caption when there is no individual caption, then
+transcribe the shared caption or page credit once in the body beside the figures. Preserve
+an inset as a separately authorized derivative when it needs its own credit. The reader
+displays figures in body order. The private asset manifest retains crop coordinates and
+nesting. Person-to-person relationship claims can be linked when every person endpoint is
+listed; record-persona endpoints are unsupported.
+
+Story titles appear in the audience's catalogue and on associated person profiles. The
+people and source search boxes do not index story prose. Story pages and protected
+photos use private, no-store responses that vary by credentials. The archive requests
+no search-engine indexing. Source links open the existing source page; the story adds
+no original document download or external image URL.
