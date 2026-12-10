@@ -6,16 +6,15 @@ from collections.abc import Mapping
 from typing import Any
 
 from .model import VISIBILITY_RANK
-from .projection_contract import ENHANCED, FEATURES
+from .projection_contract import BASELINE, FEATURES
 
 Record = dict[str, Any]
 
 
-def select_fields(
+def eligible_photos(
     records: list[Record],
     visible: dict[str, Record],
     audience: str,
-    profile: str,
     superseded: set[str],
     verified_portraits: Mapping[tuple[str, str], tuple[int, int]],
 ) -> dict[str, Record]:
@@ -38,6 +37,28 @@ def select_fields(
             and any(VISIBILITY_RANK[g["audience"]] >= VISIBILITY_RANK[audience] for g in grants)
         )
 
+    return {
+        aid: asset
+        for aid, asset in visible.items()
+        if "portrait" in asset
+        and (aid, asset["sha256"]) in verified_portraits
+        and all(p in visible and granted(p, aid) for p in asset["portrait"]["depicted_people"])
+        and all(
+            r.get("redistribution") == "permitted"
+            and r.get("rights_basis") in {"public_domain", "permission", "license"}
+            for r in (asset, visible.get(asset["source_id"], {}))
+        )
+    }
+
+
+def select_fields(
+    records: list[Record],
+    visible: dict[str, Record],
+    photos: dict[str, Record],
+    profile: str,
+    superseded: set[str],
+    verified_portraits: Mapping[tuple[str, str], tuple[int, int]],
+) -> dict[str, Record]:
     feature_citations = {
         e["citation_id"]
         for r in records
@@ -59,7 +80,7 @@ def select_fields(
         subject = claim["subject_id"]
         if (
             not current
-            or profile != ENHANCED
+            or profile == BASELINE
             or subject not in visible
             or claim["id"] in superseded
             or claim["status"] != "accepted"
@@ -79,20 +100,11 @@ def select_fields(
             fields.setdefault(subject, {})[field] = claim["value"]["text"]
         else:
             aid = claim["value"]["asset_id"]
-            asset = visible.get(aid, {})
-            portrait = asset.get("portrait", {})
-            source = visible.get(asset.get("source_id", ""), {})
-            subjects = portrait.get("depicted_people", [])
+            asset = photos.get(aid)
             if (
-                (aid, asset.get("sha256", "")) not in verified_portraits
-                or subject not in subjects
-                or not all(p in visible and granted(p, aid) for p in subjects)
-                or not all(
-                    r.get("redistribution") == "permitted"
-                    and r.get("rights_basis") in {"public_domain", "permission", "license"}
-                    for r in (asset, source)
-                )
-                or not any(c["source_id"] == source.get("id") for c in evidence)
+                asset is None
+                or subject not in asset["portrait"]["depicted_people"]
+                or not any(c["source_id"] == asset["source_id"] for c in evidence)
             ):
                 continue
             field = "profile_photo"

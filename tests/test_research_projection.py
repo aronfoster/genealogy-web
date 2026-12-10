@@ -1,6 +1,7 @@
 """Exercise research-only additions against the installed producer and reader contract."""
 
 import argparse
+import json
 
 import pytest
 from browser_scenarios.records import identifier
@@ -8,12 +9,12 @@ from check_synthetic_browser import materialize
 
 from genealogy.input_options import load_publication_inputs
 from genealogy.model import canonical_bytes, write_record
-from genealogy.projection_contract import BASELINE, ENHANCED, validate_output
+from genealogy.projection_contract import PROFILES, validate_output
 from genealogy.publication import compile_publications
 from genealogy.validation import CorpusInvalid, CorpusValidator
 
 
-@pytest.mark.parametrize("profile", [BASELINE, ENHANCED])
+@pytest.mark.parametrize("profile", sorted(PROFILES))
 def test_restricted_source_and_transcription_leave_both_documents_identical(tmp_path, profile):
     inputs = load_publication_inputs(
         argparse.Namespace(inputs=materialize(tmp_path, historical=True))
@@ -41,8 +42,11 @@ def test_restricted_source_and_transcription_leave_both_documents_identical(tmp_
         transcription_visibility="admin",
     )
     write_record(corpus, citation)
-    with pytest.raises(CorpusInvalid):
+    with pytest.raises(CorpusInvalid) as caught:
         documents()
+    assert [(v.rule_id, v.entity_id, v.referenced_id) for v in caught.value.violations] == [
+        ("ref.dangling", citation["id"], source)
+    ]
     write_record(
         corpus,
         dict(
@@ -56,3 +60,21 @@ def test_restricted_source_and_transcription_leave_both_documents_identical(tmp_
         ),
     )
     assert documents() == before
+
+    # Attach the private citation to evidence readers already see in both audiences.
+    public, family = (json.loads(doc)["assertions"] for doc in before)
+    family_ids = {assertion["id"] for assertion in family if assertion.get("evidence")}
+    assertion_id = next(
+        assertion["id"]
+        for assertion in public
+        if assertion.get("evidence") and assertion["id"] in family_ids
+    )
+    assertion = json.loads((corpus / "assertion" / f"{assertion_id}.json").read_bytes())
+    assertion["evidence"].append({**assertion["evidence"][0], "citation_id": citation["id"]})
+    write_record(corpus, assertion)
+    after = documents()
+    assert after == before
+    for doc in after:
+        assert citation["id"].encode() not in doc
+        assert b"Workshop ledger" not in doc
+        assert citation["transcription"].encode() not in doc

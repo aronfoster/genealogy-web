@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import ChainMap
 from collections.abc import Mapping
 from typing import Any
 
@@ -11,9 +12,10 @@ from .model import VISIBILITY_RANK, canonical_bytes
 from .name_policy import NamePolicy, fold
 from .names import select_name
 from .policy import content_refs, effective_visibility, superseded_ids
-from .profile_fields import select_fields
-from .projection_contract import BASELINE, ENHANCED, PROFILES
+from .profile_fields import eligible_photos, select_fields
+from .projection_contract import BASELINE, PROFILES, STORIES
 from .publication_inputs import PublicationInputs
+from .stories import eligible_story, story_references
 
 
 def compile_publication(
@@ -75,9 +77,16 @@ def _compile_publication(
     if profile not in PROFILES:
         raise ValueError("unsupported projection profile")
     superseded = superseded_ids(records)
-    fields = select_fields(
-        records, visible, audience, profile, superseded, verified_portraits or {}
+    stories = [visible.pop(rid) for rid, r in list(visible.items()) if "story" in r]
+    # Preserve audience-eligible pages before profile evidence is pruned. An
+    # unselected photo claim does not revoke an ordinary page's independent use.
+    page_records = (
+        {rid: r for rid, r in visible.items() if r["type"] in {"source", "citation"}}
+        if stories and profile == STORIES
+        else {}
     )
+    photos = eligible_photos(records, visible, audience, superseded, verified_portraits or {})
+    fields = select_fields(records, visible, photos, profile, superseded, verified_portraits or {})
     # Fixed point: dropping an endpoint can invalidate another endpoint or narrative.
     while True:
         remove = {
@@ -87,6 +96,24 @@ def _compile_publication(
             break
         for rid in remove:
             del visible[rid]
+    # Add a story, its ordinary pages and its derivatives together. No speculative
+    # evidence enters the output, and explicitly profile-only pages keep their scope.
+    if profile == STORIES:
+        for story in stories:
+            pages = {}
+            for cid in sorted(story_references(story)):
+                if not cid.startswith("cit_") or cid in visible:
+                    continue
+                page = page_records.get(cid)
+                if page and not page.get("profile_only") and page["source_id"] in page_records:
+                    pages[cid] = page
+                    pages[page["source_id"]] = page_records[page["source_id"]]
+            if eligible_story(story, ChainMap(visible, pages), photos, audience):
+                visible.update(pages)
+                visible[story["id"]] = story
+                for figure in story["story"]["figures"]:
+                    aid = figure["asset_id"]
+                    visible[aid] = photos[aid]
     reverse_supersession: dict[str, list[str]] = {}
     conflict_members: dict[str, list[str]] = {}
     for r in visible.values():
@@ -152,6 +179,10 @@ def _compile_publication(
             destination = "places"
         elif kind == "narrative":
             item.update({k: r[k] for k in ("title", "body", "subjects", "assertions")})
+            if "story" in r:
+                item["story"] = {
+                    k: r["story"][k] for k in ("byline", "date_label", "edition", "figures")
+                }
             destination = "narratives"
         elif kind == "asset":
             item.update({k: r[k] for k in ("label", "media_type", "source_id")})
@@ -215,7 +246,7 @@ def _compile_publication(
             forbidden_names.update(
                 x for k, x in r["value"].items() if k in {"raw", "normalized"} and x
             )
-    if profile == ENHANCED:
+    if profile != BASELINE:
         output["projection_profile"] = profile
         output["required_capabilities"] = list(PROFILES[profile])
     assert_no_text_leaks(output, forbidden_ids)

@@ -706,3 +706,25 @@ section {
   max-width: 100%;
   height: auto;
 }
+
+.family-story {
+  max-width: 68ch;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.family-story p,
+.family-story blockquote,
+.family-story figcaption {
+  white-space: pre-line;
+}
+.family-story figure {
+  margin: 2rem 0;
+}
+.family-story figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.family-story figcaption small {
+  display: block;
+}

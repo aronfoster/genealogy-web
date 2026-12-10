@@ -14,9 +14,10 @@ from .input_options import load_publication_inputs, publication_arguments, write
 from .migrations import migrate_corpus
 from .model import canonical_bytes
 from .name_policy import NamePolicy
-from .projection_contract import BASELINE, PROFILES, descriptor
+from .projection_contract import BASELINE, PROFILES, STORIES, descriptor
 from .publication import compile_publication, compile_publications
 from .publication_inputs import PublicationInputs
+from .stories import review_digest, story_status
 from .validation import CorpusInvalid, CorpusValidator
 
 
@@ -46,12 +47,23 @@ def main(*, legacy: Callable[[int, NamePolicy | None], PublicationInputs] | None
     validate = sub.add_parser("validate")
     validate.add_argument("corpus", type=Path)
     validate.add_argument("--asset-root", type=Path)
+    review = sub.add_parser(
+        "story-review", help="print a proposed reviewed record for a private data change"
+    )
+    review.add_argument("corpus", type=Path)
+    review.add_argument("narrative_id")
+    review.add_argument("--audience", choices=("public", "family"), required=True)
     migrate = sub.add_parser("migrate")
     migrate.add_argument("corpus", type=Path)
     migrate.add_argument("--from-version", required=True, type=int)
     compile_cmd = sub.add_parser("compile")
     compile_cmd.add_argument("corpus", type=Path)
     compile_cmd.add_argument("output", type=Path)
+    compile_cmd.add_argument(
+        "--story-status",
+        action="store_true",
+        help="report private story IDs and dispositions on stderr for stories-v1",
+    )
     compile_cmd.add_argument("--audience", choices=("public", "family"), required=True)
     dbm = sub.add_parser("db-migrate")
     dbm.add_argument("database_url")
@@ -91,6 +103,24 @@ def main(*, legacy: Callable[[int, NamePolicy | None], PublicationInputs] | None
             print(
                 f"valid: {len(records)} records; {len(validator.unverified_assets)} assets unverified"
             )
+        elif args.command == "story-review":
+            validator = CorpusValidator()
+            records = validator.validate(args.corpus)
+            indexed = {r["id"]: r for r in records}
+            row = indexed.get(args.narrative_id)
+            if not row or "story" not in row or row["retired"]:
+                raise ValueError("expected an active narrative with story metadata")
+            if row["visibility"] != args.audience:
+                raise ValueError("set the narrative visibility to the reviewed audience first")
+            for warning in validator.warnings:
+                if warning.entity_id == row["id"] and warning.rule_id.startswith("story.figure_"):
+                    raise ValueError(str(warning))
+            proposal = {**row, "story": dict(row["story"])}
+            proposal["story"]["review"] = {
+                "audience": args.audience,
+                "sha256": review_digest(proposal, args.audience, indexed),
+            }
+            print(canonical_bytes(proposal).decode(), end="")
         elif args.command == "migrate":
             migrate_corpus(args.corpus, args.from_version)
             CorpusValidator().validate(args.corpus)
@@ -126,6 +156,21 @@ def main(*, legacy: Callable[[int, NamePolicy | None], PublicationInputs] | None
                     profile=args.projection_profile,
                     verified_portraits=validator.verified_portraits,
                 )
+            if args.command == "compile":
+                if args.story_status and args.projection_profile != STORIES:
+                    raise ValueError("--story-status requires the stories-v1 projection profile")
+                if args.projection_profile == STORIES:
+                    statuses = story_status(records, document)
+                    withheld = sum(
+                        s in {"stale_review", "withheld_ineligible"} for s in statuses.values()
+                    )
+                    if withheld:
+                        print(
+                            f"warning: {withheld} reviewed stories withheld; use --story-status for details",
+                            file=sys.stderr,
+                        )
+                    if args.story_status:
+                        print(json.dumps(statuses, sort_keys=True), file=sys.stderr)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_bytes(canonical_bytes(document))
         elif args.command == "db-migrate":

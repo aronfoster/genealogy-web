@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from .model import VISIBILITY_RANK
+from .stories import review_digest, story_references
 
 NARRATIVE_REF = re.compile(r"\[\[(asn_[0-9a-f-]+)\]\]")
 
@@ -23,6 +24,8 @@ def content_refs(record: dict[str, Any]) -> list[str]:
         return [record["source_id"]]
     if kind == "persona":
         return [record["citation_id"]]
+    if kind == "narrative" and "story" in record:
+        return sorted(story_references(record))
     if kind == "narrative":
         return sorted(
             set(record["subjects"] + record["assertions"] + NARRATIVE_REF.findall(record["body"]))
@@ -86,6 +89,14 @@ def effective_visibility(records: list[dict[str, Any]], build_year: int) -> dict
     result: dict[str, str] = {}
     for r in records:
         visibility = r["visibility"]
+        if "story" in r:
+            review = r["story"].get("review")
+            ceiling = (
+                review["audience"]
+                if review and review["sha256"] == review_digest(r, review["audience"], indexed)
+                else "admin"
+            )
+            visibility = min(visibility, ceiling, key=VISIBILITY_RANK.__getitem__)
         refs = set(content_refs(r))
         subjects = ({r["id"]} if r["type"] == "person" else refs) & living
         for endpoint in refs | {r["id"]}:
@@ -101,8 +112,12 @@ def effective_visibility(records: list[dict[str, Any]], build_year: int) -> dict
         if subjects and visibility == "public":
             visibility = "family"
         # Publishing testimony words requires separate informant permission.
+        citations = []
         if r["type"] in {"persona", "citation"}:
-            citation = r if r["type"] == "citation" else indexed.get(r["citation_id"], {})
+            citations.append(r if r["type"] == "citation" else indexed.get(r["citation_id"], {}))
+        elif "story" in r:
+            citations = [indexed.get(cid, {}) for cid in refs if cid.startswith("cit_")]
+        for citation in citations:
             source = indexed.get(citation.get("source_id"), {})
             if source.get("source_kind") == "oral_or_family_testimony":
                 matching = informant_consents.get((source["id"], r["id"]), [])

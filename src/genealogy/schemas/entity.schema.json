@@ -738,6 +738,90 @@
         },
         "historical_references": {
           "type": "boolean"
+        },
+        "story": {
+          "type": "object",
+          "properties": {
+            "byline": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "date_label": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "edition": {
+              "enum": [
+                "original",
+                "transcription",
+                "edited"
+              ]
+            },
+            "figures": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "asset_id": {
+                    "type": "string",
+                    "pattern": "^ast_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                  },
+                  "citation_id": {
+                    "type": "string",
+                    "pattern": "^cit_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                  },
+                  "caption": {
+                    "type": "string",
+                    "anyOf": [
+                      { "maxLength": 0 },
+                      { "pattern": "\\S" }
+                    ]
+                  },
+                  "alt": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "\\S"
+                  }
+                },
+                "required": [
+                  "asset_id",
+                  "citation_id",
+                  "caption",
+                  "alt"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "review": {
+              "type": "object",
+              "properties": {
+                "audience": {
+                  "enum": [
+                    "public",
+                    "family"
+                  ]
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                }
+              },
+              "required": [
+                "audience",
+                "sha256"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "byline",
+            "date_label",
+            "edition",
+            "figures"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

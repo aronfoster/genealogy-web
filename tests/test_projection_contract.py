@@ -34,7 +34,7 @@ BASELINE_SHA = "bff431ac4bba664f2e2b7250c995150fbca4d153"
 TARGET = "2" * 40  # Synthetic accepted target for compatibility tests.
 
 
-def png():
+def png(rgb=b"\x00\x80\x80"):
     def chunk(kind, value):
         return (
             struct.pack(">I", len(value))
@@ -46,7 +46,7 @@ def png():
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(b"\0\x00\x80\x80"))
+        + chunk(b"IDAT", zlib.compress(b"\0" + rgb))
         + chunk(b"IEND", b"")
     )
 

@@ -19,6 +19,7 @@ from .model import PREFIXES, VISIBILITY_RANK, RecordReadError, canonical_bytes, 
 from .policy import NARRATIVE_REF, content_refs, superseded_ids
 from .portrait import MAX_BYTES, safe_png
 from .projection_contract import FEATURES
+from .stories import story_references
 
 
 @dataclass(frozen=True)
@@ -267,11 +268,45 @@ class CorpusValidator:
                 for target in r["references"]:
                     ref(r, target, tuple(p + "_" for p in PREFIXES.values()))
             elif kind == "narrative":
-                valid = set(NARRATIVE_REF.findall(r["body"]))
-                if any(x not in valid for x in re.findall(r"\[\[([^]]+)\]\]", r["body"])):
-                    fail("narrative.reference_syntax", r)
-                if valid != set(r["assertions"]):
-                    fail("narrative.reference_list", r)
+                if "story" in r:
+                    try:
+                        refs = story_references(r)
+                    except ValueError as exc:
+                        fail("story.references", r, detail=str(exc))
+                        continue
+                    for target in refs:
+                        ref(r, target, ("cit_", "ast_", "per_", "asn_"))
+                    # Report editorial inconsistencies without blocking publication
+                    # of a withdrawal or of unrelated records in this corpus.
+                    for figure in r["story"]["figures"]:
+                        figure_asset = indexed.get(figure["asset_id"])
+                        figure_citation = indexed.get(figure["citation_id"])
+                        if figure_asset is None or figure_citation is None:
+                            continue  # dangling references already failed above
+                        rule = None
+                        if "portrait" not in figure_asset:
+                            rule = "story.figure_not_portrait"
+                        elif figure_asset["source_id"] != figure_citation["source_id"]:
+                            rule = "story.figure_source_mismatch"
+                        elif not set(figure_asset["portrait"]["depicted_people"]) <= set(
+                            r["subjects"]
+                        ):
+                            rule = "story.figure_people_not_subjects"
+                        if rule:
+                            self.warnings.append(
+                                Violation(rule, paths[r["id"]], r["id"], figure_asset["id"])
+                            )
+                    review = r["story"].get("review")
+                    if review and review["audience"] != r["visibility"]:
+                        self.warnings.append(
+                            Violation("story.review_audience_mismatch", paths[r["id"]], r["id"])
+                        )
+                else:
+                    valid = set(NARRATIVE_REF.findall(r["body"]))
+                    if any(x not in valid for x in re.findall(r"\[\[([^]]+)\]\]", r["body"])):
+                        fail("narrative.reference_syntax", r)
+                    if valid != set(r["assertions"]):
+                        fail("narrative.reference_list", r)
                 for target in r["subjects"]:
                     ref(r, target, ("per_",))
                 for target in r["assertions"]:
