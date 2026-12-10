@@ -774,8 +774,10 @@
                   },
                   "caption": {
                     "type": "string",
-                    "minLength": 1,
-                    "pattern": "\\S"
+                    "anyOf": [
+                      { "maxLength": 0 },
+                      { "pattern": "\\S" }
+                    ]
                   },
                   "alt": {
                     "type": "string",

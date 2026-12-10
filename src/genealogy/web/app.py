@@ -14,6 +14,7 @@ from threading import Lock
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
+import psycopg
 import uvicorn
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.applications import Starlette
@@ -124,6 +125,14 @@ def create_app(
     )
 
     def render_page(template: str, **context: Any) -> HTMLResponse:
+        if "has_stories" not in context and context.get("status", 200) < 400:
+            # These pages can work during a serving-store outage. A missing
+            # navigation hint must not prevent account access or error recovery.
+            try:
+                with store.open("family" if context.get("family_access") else "public") as repo:
+                    context["has_stories"] = repo.has_stories()
+            except (psycopg.Error, RuntimeError):
+                context["has_stories"] = False
         # Per-app context avoids leaking enablement between injected test apps.
         return render(
             template,
@@ -408,7 +417,7 @@ def create_app(
                     public_fallback=getattr(request.state, "public_fallback", False),
                     public_document=True,
                     pagination=pagination,
-                    has_stories=route in {"story", "stories"} or bool(repository.stories(0, 1)),
+                    has_stories=route == "story" or repository.has_stories(),
                     feedback_url="/feedback?" + urlencode({"from": request.url.path})
                     if local_return(request.url.path)
                     else "/feedback",

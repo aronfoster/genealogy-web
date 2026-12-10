@@ -1,7 +1,10 @@
 """A single invented letter through the producer, SQL audience views and reader."""
 
 import copy
+import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,7 +23,7 @@ from genealogy.projection_contract import (
     validate_output,
 )
 from genealogy.stories import review_digest
-from genealogy.validation import CorpusInvalid
+from genealogy.validation import CorpusInvalid, CorpusValidator
 from genealogy.web.app import create_app
 from genealogy.web.repository import PostgresStore
 
@@ -33,12 +36,13 @@ def approve(row, audience, corpus):
     row["story"]["review"] = {"audience": audience, "sha256": review_digest(row, audience, indexed)}
 
 
-def setup_story(root, audience):
+def setup_story(root, audience, *, keep_photo_claim=False):
     inputs, _, asset = samples(root, audience)
     # A group photograph can belong solely to a story. Its cited source page
     # already has independent publication rights in this synthetic collection.
     corpus = root / "corpus"
-    (corpus / "assertion" / (identifier("assertion", 601, historical=True) + ".json")).unlink()
+    if not keep_photo_claim:
+        (corpus / "assertion" / (identifier("assertion", 601, historical=True) + ".json")).unlink()
     page_id = identifier("citation", 600, historical=True)
     path = corpus / "citation" / (page_id + ".json")
     page = json.loads(path.read_text())
@@ -56,50 +60,77 @@ def setup_story(root, audience):
     return inputs, row, asset
 
 
+def stage(tmp_path, inputs, admin, profile, *, expected_counts=None):
+    docs = outputs(tmp_path, inputs, profile)
+    raw = canonical_bytes(descriptor(*docs, profile, TARGET, inputs.digest))
+    counts = import_corpus(
+        tmp_path / "corpus",
+        admin,
+        "1" * 40,
+        publication_inputs=inputs,
+        build_year=inputs.build_year,
+        asset_root=tmp_path / "assets",
+        profile=profile,
+        descriptor_bytes=raw,
+        descriptor_sha256=digest(raw),
+        target_runtime=TARGET,
+    )
+    if expected_counts is not None:
+        assert expected_counts.items() <= counts.items()
+    return docs
+
+
 @pytest.mark.parametrize("audience", ["family", "public"])
 def test_story_database_reader(tmp_path, database, audience):
     inputs, row, asset = setup_story(tmp_path, audience)
     admin, dsns = database
     session = {"approved": False}
+    # Configure document delivery so denial of the private original tests the
+    # audience/rights boundary even on installations with working downloads.
+    original_id = identifier("asset", 935, historical=True)
+    original_bytes = b"Invented private album PDF"
+    checksum = hashlib.sha256(original_bytes).hexdigest()
+    (tmp_path / "assets" / checksum).write_bytes(original_bytes)
+    original = {
+        **asset,
+        "id": original_id,
+        "visibility": "admin",
+        "label": "Private original",
+        "media_type": "application/pdf",
+        "rights_basis": "unknown",
+        "redistribution": "restricted",
+        "storage_key": checksum,
+        "sha256": checksum,
+        "byte_size": len(original_bytes),
+    }
+    del original["portrait"]
+    write_record(tmp_path / "corpus", original)
     client = TestClient(
         create_app(
             store=PostgresStore(*dsns),
             authorize_family=lambda _: session["approved"],
+            asset_url=lambda *_: "https://example.invalid/permitted-download",
             portrait_root=tmp_path / "assets",
         )
     )
 
-    def stage(profile):
-        docs = outputs(tmp_path, inputs, profile)
-        raw = canonical_bytes(descriptor(*docs, profile, TARGET, inputs.digest))
-        import_corpus(
-            tmp_path / "corpus",
-            admin,
-            "1" * 40,
-            publication_inputs=inputs,
-            build_year=inputs.build_year,
-            asset_root=tmp_path / "assets",
-            profile=profile,
-            descriptor_bytes=raw,
-            descriptor_sha256=digest(raw),
-            target_runtime=TARGET,
-        )
-        return docs
-
     corpus = tmp_path / "corpus"
     row["body"] += (
         "\n\nAn editorial mark reads <i>water</i>. ![link](https://example.invalid/image)"
+    )
+    row["story"]["figures"][0]["caption"] += (
+        " <script>privateMark()</script> [note](javascript:void(0))"
     )
     approve(row, audience, corpus)
     write_record(corpus, row)
     path = "/stories/" + row["id"]
     page = row["story"]["figures"][0]["citation_id"]
     for profile in (BASELINE, ENHANCED):
-        for doc in stage(profile):
+        for doc in stage(tmp_path, inputs, admin, profile):
             assert row["id"] not in str(doc) and asset["id"] not in str(doc)
         assert client.get(path).status_code == 404
 
-    for doc in stage(STORIES):
+    for doc in stage(tmp_path, inputs, admin, STORIES):
         validate_output(doc, doc["audience"], STORIES)
         assert "sha256" not in str([s["story"] for s in doc["narratives"] if "story" in s])
     for signed_in in (True, False):
@@ -108,6 +139,22 @@ def test_story_database_reader(tmp_path, database, audience):
         story = client.get(path)
         assert story.status_code == (200 if visible else 404)
         assert (row["title"] in client.get("/stories").text) is visible
+        assert ('href="/stories"' in client.get("/about").text) is visible
+        assert ('href="/stories"' in client.get("/access").text) is (audience == "public")
+        assert '<nav aria-label="Main">' not in client.get("/missing").text
+        assert (
+            client.get("/api/people", params={"q": "We lifted", "scope": "all"}).json()["people"]
+            == []
+        )
+        assert client.get("/api/sources", params={"q": "We lifted"}).json()["sources"] == []
+        assert client.get("/sitemap.xml").status_code == 404
+        assert client.get("/assets/" + asset["id"]).status_code == 404
+        assert client.get("/assets/" + original_id, follow_redirects=False).status_code == 404
+        assert original_id not in client.get("/api/sources/" + asset["source_id"]).text
+        assert (
+            story.headers["vary"] == "Cookie, Authorization"
+            and "noindex" in story.headers["x-robots-tag"]
+        )
         for subject in row["subjects"]:
             assert (path in client.get("/people/" + subject).text) is visible
             assert "We lifted" not in client.get("/api/people/" + subject).text
@@ -116,12 +163,18 @@ def test_story_database_reader(tmp_path, database, audience):
             assert "&lt;i&gt;water&lt;/i&gt;" in story.text and 'src="https://' not in story.text
             assert "<h2>From the workshop letter</h2>" in story.text
             assert "<blockquote>One lamp above the door,\ntwo shadows" in story.text
-            assert row["story"]["figures"][0]["caption"] in story.text
+            assert "&lt;script&gt;privateMark()&lt;/script&gt;" in story.text
+            assert (
+                "<script>privateMark()" not in story.text and 'href="javascript:' not in story.text
+            )
             assert "Workshop artist" in story.text and "#" + page in story.text
             assert all("/people/" + p in story.text for p in row["subjects"])
             scope = "family" if signed_in else "public"
             image = "/portraits/" + scope + "/" + asset["id"]
-            assert image in story.text and client.get(image).content == png()
+            response = client.get(image)
+            assert image in story.text and response.content == png()
+            assert "no-store" in response.headers["cache-control"]
+            assert response.headers["vary"] == "Cookie, Authorization"
     session["approved"] = True
     assert client.get(path + "?public=1").status_code == (200 if audience == "public" else 404)
     second = copy.deepcopy(row)
@@ -130,14 +183,14 @@ def test_story_database_reader(tmp_path, database, audience):
     write_record(corpus, second)
     row["story"].pop("review")
     write_record(corpus, row)
-    stage(STORIES)
+    stage(tmp_path, inputs, admin, STORIES)
     image = "/portraits/family/" + asset["id"]
     assert client.get(path).status_code == 404
     assert client.get("/stories/" + second["id"]).status_code == 200
     assert client.get(image).content == png()
     second["story"].pop("review")
     write_record(corpus, second)
-    stage(STORIES)
+    stage(tmp_path, inputs, admin, STORIES)
     assert client.get(path).status_code == 404 and row["title"] not in client.get("/stories").text
     assert row["title"] not in client.get("/api/people/" + row["subjects"][0]).text
     assert client.get(image).status_code == client.head(image).status_code == 404
@@ -313,3 +366,233 @@ def test_linked_claim_cannot_introduce_an_undeclared_living_person(tmp_path):
     assert row["id"] in str(outputs(tmp_path, inputs, STORIES)[1])
     write_record(corpus, {**claim, "value": {"raw": "Revised letter reader"}})
     assert row["id"] not in str(outputs(tmp_path, inputs, STORIES)[1])
+
+
+@pytest.mark.parametrize("state", ["rejected", "retired", "superseded"])
+def test_shared_page_survives_unselected_profile_claim(tmp_path, state):
+    inputs, row, asset = setup_story(tmp_path, "family", keep_photo_claim=True)
+    corpus = tmp_path / "corpus"
+    original = identifier("assertion", 601, historical=True)
+    claim = json.loads((corpus / "assertion" / (original + ".json")).read_text())
+    if state == "retired":
+        claim.update(retired=True, retirement_reason="Private research correction")
+    elif state == "superseded":
+        claim.update(
+            id=identifier("assertion", 910, historical=True), supersedes=original, status="rejected"
+        )
+    else:
+        claim["status"] = "rejected"
+    write_record(corpus, claim)
+    page = row["story"]["figures"][0]["citation_id"]
+    for doc in outputs(tmp_path, inputs, ENHANCED):
+        assert page not in str(doc)
+    public, family = outputs(tmp_path, inputs, STORIES)
+    assert page not in str(public) and row["id"] in str(family)
+    assert asset["id"] in str(family) and "profile_photo" not in str(family)
+    # A still-reviewed story cannot retain a page when its derivative loses rights.
+    grant_path = next((corpus / "consent").glob("*000000000259.json"))
+    grant = json.loads(grant_path.read_text())
+    write_record(corpus, {**grant, "decision": "withdraw"})
+    denied = outputs(tmp_path, inputs, STORIES)[1]
+    assert all(rid not in str(denied) for rid in (page, asset["id"], asset["source_id"], row["id"]))
+    write_record(corpus, grant)
+    # Withdrawing the authorizing story restores the old pruning decision.
+    row["story"].pop("review")
+    write_record(corpus, row)
+    for doc in outputs(tmp_path, inputs, STORIES):
+        assert all(
+            rid not in str(doc) for rid in (page, asset["id"], asset["source_id"], row["id"])
+        )
+
+
+def test_draft_cannot_retain_profile_only_page(tmp_path):
+    inputs, row, asset = setup_story(tmp_path, "family")
+    corpus = tmp_path / "corpus"
+    cid = row["story"]["figures"][0]["citation_id"]
+    page = json.loads((corpus / "citation" / (cid + ".json")).read_text())
+    write_record(corpus, {**page, "profile_only": True})
+    for reviewed in [True, False]:
+        if reviewed:
+            approve(row, "family", corpus)
+        else:
+            row["story"].pop("review")
+        write_record(corpus, row)
+        for doc in outputs(tmp_path, inputs, STORIES):
+            assert cid not in str(doc) and row["id"] not in str(doc) and asset["id"] not in str(doc)
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "figure_not_portrait",
+        "figure_source_mismatch",
+        "figure_people_not_subjects",
+        "review_audience_mismatch",
+    ],
+)
+def test_story_authoring_diagnostics(tmp_path, rule):
+    inputs, row, asset = setup_story(tmp_path, "family")
+    corpus = tmp_path / "corpus"
+    if rule == "figure_not_portrait":
+        del asset["portrait"]
+        write_record(corpus, asset)
+    elif rule == "figure_source_mismatch":
+        row["story"]["figures"][0]["citation_id"] = identifier("citation", 1, historical=True)
+    elif rule == "figure_people_not_subjects":
+        row["subjects"].pop()
+    else:
+        row["visibility"] = "admin"
+    write_record(corpus, row)
+    validator = CorpusValidator()
+    validator.validate(corpus, tmp_path / "assets")
+    assert "story." + rule in {w.rule_id for w in validator.warnings if w.entity_id == row["id"]}
+    assert row["id"] not in str(outputs(tmp_path, inputs, STORIES))
+
+
+def test_private_review_and_status_commands(tmp_path, database):
+    inputs, row, asset = setup_story(tmp_path, "family")
+    corpus = tmp_path / "corpus"
+    row["story"].pop("review")
+    path = write_record(corpus, row)
+
+    def run(*args):
+        return subprocess.run(
+            [sys.executable, "-m", "genealogy.cli", *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    review = run("story-review", corpus, row["id"], "--audience", "family")
+    assert json.loads(path.read_text()) == row
+    proposed = json.loads(review.stdout)
+
+    def compile_status():
+        result = run(
+            "compile",
+            corpus,
+            tmp_path / "projection.json",
+            "--audience",
+            "family",
+            "--asset-root",
+            tmp_path / "assets",
+            "--inputs",
+            tmp_path / "inputs.json",
+            "--projection-profile",
+            STORIES,
+            "--story-status",
+        )
+        assert row["title"] not in result.stderr
+        return json.loads(result.stderr.splitlines()[-1])[row["id"]], json.loads(
+            (tmp_path / "projection.json").read_text()
+        )
+
+    assert compile_status()[0] == "draft"
+    write_record(corpus, proposed)
+    assert compile_status()[0] == "published"
+    source = json.loads((corpus / "source" / (asset["source_id"] + ".json")).read_text())
+    write_record(corpus, {**source, "title": "Updated workshop description"})
+    state, doc = compile_status()
+    assert state == "stale_review" and row["id"] not in str(doc)
+    write_record(corpus, source)
+    grant = next((corpus / "consent").glob("*000000000259.json"))
+    write_record(corpus, {**json.loads(grant.read_text()), "decision": "withdraw"})
+    assert compile_status()[0] == "withheld_ineligible"
+    stage(
+        tmp_path,
+        inputs,
+        database[0],
+        STORIES,
+        expected_counts={
+            "family_stories_stale_review": 0,
+            "family_stories_withheld_ineligible": 1,
+            "public_stories_withheld_ineligible": 0,
+        },
+    )
+
+
+def test_album_letter_and_catalogue_pagination(tmp_path, database):
+    inputs, _, asset = setup_story(tmp_path, "family")
+    corpus = tmp_path / "corpus"
+    row = json.loads(EXAMPLE.with_name("album-letter.json").read_text())
+    figures = row["story"]["figures"]
+    first_page = json.loads(
+        (corpus / "citation" / (figures[0]["citation_id"] + ".json")).read_text()
+    )
+    first_page.pop("locations")
+    for i in (1, 2):
+        write_record(
+            corpus,
+            {
+                **first_page,
+                "id": identifier("citation", 600 + i, historical=True),
+                "locator": f"Mill album, page {7 + i}",
+            },
+        )
+    for i, figure in enumerate(figures[1:], 1):
+        blob = png(bytes([0, 128, 128 + i]))
+        sha = hashlib.sha256(blob).hexdigest()
+        (tmp_path / "assets" / sha).write_bytes(blob)
+        write_record(
+            corpus,
+            {
+                **asset,
+                "id": figure["asset_id"],
+                "sha256": sha,
+                "byte_size": len(blob),
+                "storage_key": sha,
+                "portrait": {
+                    **asset["portrait"],
+                    "attribution": ["Mill printer", "Notice compositor", "Inset photographer"][
+                        i - 1
+                    ],
+                },
+            },
+        )
+    for grant in (corpus / "consent").glob("*.json"):
+        record = json.loads(grant.read_text())
+        if asset["id"] in record["scope"]:
+            write_record(corpus, {**record, "scope": [f["asset_id"] for f in figures]})
+    approve(row, "family", corpus)
+    write_record(corpus, row)
+    # 25 text-only stories plus the album and the original illustrated letter.
+    for i in range(25):
+        entry = copy.deepcopy(row)
+        entry.update(
+            id=identifier("narrative", 950 + i, historical=True),
+            title=f"Workshop note {i:02d}",
+            body=f"A loose leaf. [[{first_page['id']}]]",
+        )
+        entry["story"]["figures"] = []
+        approve(entry, "family", corpus)
+        write_record(corpus, entry)
+    admin, dsns = database
+    _, family = stage(tmp_path, inputs, admin, STORIES)
+    bad = copy.deepcopy(family)
+    unavailable = next(a for a in bad["assets"] if a["id"] == asset["id"])
+    unavailable["bytes_available"] = False
+    del unavailable["sha256"]
+    with pytest.raises(ValueError, match="invalid story photograph"):
+        validate_output(bad, "family", STORIES)
+    client = TestClient(
+        create_app(
+            store=PostgresStore(*dsns),
+            authorize_family=lambda _: True,
+            portrait_root=tmp_path / "assets",
+        )
+    )
+    html = client.get("/stories/" + row["id"]).text
+    positions = [html.index("/portraits/family/" + f["asset_id"]) for f in figures]
+    assert positions == sorted(positions)
+    assert html.count("Both photographs by the mill printer.") == 1
+    assert positions[1] < html.index("Both photographs by the mill printer.") < positions[2]
+    assert "Notice compositor" in html and "Inset photographer" in html
+    assert (
+        html.count("<blockquote>") == 3 and "Fold the white sheet,\nleave it by the seat." in html
+    )
+    assert all("#" + identifier("citation", n, historical=True) in html for n in (600, 601, 602))
+    first = client.get("/stories").text
+    last = client.get("/stories?offset=25").text
+    assert 'href="?offset=25"' in first and 'href="?offset=0"' in last and "Next page" not in last
+    assert "Workshop note 22" in first and "Workshop note 23" not in first
+    assert "Workshop note 22" not in last and "Workshop note 24" in last

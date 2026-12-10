@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from .model import VISIBILITY_RANK, canonical_bytes
@@ -71,7 +72,7 @@ def review_digest(row: Record, audience: str, indexed: dict[str, Record]) -> str
 
 
 def eligible_story(
-    row: Record, visible: dict[str, Record], photos: dict[str, Record], audience: str
+    row: Record, visible: Mapping[str, Record], photos: dict[str, Record], audience: str
 ) -> bool:
     refs = story_references(row)
     if any(r not in visible for r in refs if not r.startswith("ast_")):
@@ -86,7 +87,10 @@ def eligible_story(
         # A record persona may resolve to an additional living person. This first
         # story contract supports claims with explicit person endpoints only.
         if any(
-            r.startswith("psn_") or (r.startswith("per_") and r not in subjects) for r in endpoints
+            not isinstance(r, str)
+            or r.startswith("psn_")
+            or (r.startswith("per_") and r not in subjects)
+            for r in endpoints
         ):
             return False
     for cid in (ref for ref in refs if ref.startswith("cit_")):
@@ -107,3 +111,31 @@ def eligible_story(
         ):
             return False
     return True
+
+
+def story_status(records: list[Record], document: Record) -> dict[str, str]:
+    """Private operator diagnostics for exactly the compiled audience and snapshot."""
+    audience = document["audience"]
+    indexed = {r["id"]: r for r in records}
+    published = {r["id"] for r in document["narratives"]}
+    result = {}
+    for row in records:
+        if "story" not in row:
+            continue
+        review = row["story"].get("review")
+        if row["id"] in published:
+            status = "published"
+        elif not review:
+            status = "draft"
+        elif (
+            row["retired"]
+            or VISIBILITY_RANK[row["visibility"]] < VISIBILITY_RANK[audience]
+            or VISIBILITY_RANK[review["audience"]] < VISIBILITY_RANK[audience]
+        ):
+            status = "outside_audience"
+        elif review["sha256"] != review_digest(row, review["audience"], indexed):
+            status = "stale_review"
+        else:
+            status = "withheld_ineligible"
+        result[row["id"]] = status
+    return result

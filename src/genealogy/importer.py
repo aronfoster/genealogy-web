@@ -13,6 +13,7 @@ from .projection_contract import (
     BASELINE,
     COLLECTIONS,
     FEATURES,
+    STORIES,
     assertion_subjects,
     descriptor,
     projection_subjects,
@@ -20,6 +21,7 @@ from .projection_contract import (
 )
 from .publication import compile_publications
 from .publication_inputs import PublicationInputs
+from .stories import story_status
 from .validation import CorpusValidator
 
 
@@ -216,8 +218,14 @@ def import_corpus(
                 "SELECT genealogy.activate_generation(%s,%s,%s,%s)",
                 (generation, commit, 1, len(rows)),
             )
-    return {
+    counts = {
         "authority": len(rows),
         "public_assertions": len(public["assertions"]),
         "family_assertions": len(family["assertions"]),
     }
+    if profile == STORIES:
+        for doc in (public, family):
+            statuses = list(story_status(records, doc).values())
+            for status in ("stale_review", "withheld_ineligible"):
+                counts[f"{doc['audience']}_stories_{status}"] = statuses.count(status)
+    return counts

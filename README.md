@@ -83,25 +83,28 @@ Start at `visibility: admin` with no `story.review`. For publication, review the
 record, source text, identifiers, image bytes, labels, captions, credit and audience, including
 how the asset will appear on its source page and at its direct URL. The cited pages and
 sources must independently qualify for that audience, including transcription permission
-and permitted redistribution on a known rights basis. Living people need story-scoped
+and permitted redistribution on a known rights basis. An ordinary page shared with a retired
+profile claim can still support a story. A citation explicitly marked `profile_only` must
+already be visible in the audience’s profile evidence. Living people need story-scoped
 permission. Oral or family testimony also requires informant permission for the citation
 and story. Withhold the whole story if a required item loses eligibility.
 
-After approval, set the agreed visibility. Record the reviewed audience and digest using
-the installed producer against the canonical records, then write the narrative with
-`genealogy.model.write_record`. For example, with `row` the reviewed narrative and `indexed`
-the dictionary of canonical records keyed by ID:
+After editorial approval, set the narrative's visibility to the intended audience in the
+private proposal. A record with no matching receipt stays out of both serving views.
+Run the following against the same validated corpus. The command prints the proposed
+canonical record with its receipt for inspection in the private data change. Its input
+file remains untouched. Use a distinct output file if redirecting stdout.
 
-```python
-from genealogy.stories import review_digest
-
-audience = "family"
-row["visibility"] = audience
-row["story"]["review"] = {
-    "audience": audience,
-    "sha256": review_digest(row, audience, indexed),
-}
+```sh
+genealogy story-review CORPUS NARRATIVE_ID --audience family
 ```
+
+`genealogy validate CORPUS` reports figure/source/depiction inconsistencies and a review
+audience that differs from the record's visibility. Stronger privacy restrictions take effect
+immediately. Compiling with `--projection-profile stories-v1` warns when reviewed stories
+are withheld for that audience. Add `--story-status` for a private stderr report keyed by
+narrative ID, including drafts, stale reviews and rights failures. Imports using this profile
+also report stale and ineligible story counts for each audience. Keep the detailed report private.
 
 The digest detects edits to the story, referenced claims, cited pages, source records and figure assets.
 It records the reviewed revision. Computing it is an editorial step after permission
@@ -109,3 +112,18 @@ is established. Keep drafts out of both serving views. A capable producer omits 
 and their exclusive derivatives when targeting either older profile. Existing narratives
 retain their existing behavior. Select the new profile through the existing descriptor
 and reader acceptance process.
+
+The [synthetic album letter](tests/fixtures/stories/album-letter.json) shows three cited pages,
+two photographs with a single shared caption, a clipping with a separately credited inset,
+and three stanzas. Use an empty figure caption when there is no individual caption, then
+transcribe the shared caption or page credit once in the body beside the figures. Preserve
+an inset as a separately authorized derivative when it needs its own credit. The reader
+displays figures in body order. The private asset manifest retains crop coordinates and
+nesting. Person-to-person relationship claims can be linked when every person endpoint is
+listed; record-persona endpoints are unsupported.
+
+Story titles appear in the audience's catalogue and on associated person profiles. The
+people and source search boxes do not index story prose. Story pages and protected
+photos use private, no-store responses that vary by credentials. The archive requests
+no search-engine indexing. Source links open the existing source page; the story adds
+no original document download or external image URL.

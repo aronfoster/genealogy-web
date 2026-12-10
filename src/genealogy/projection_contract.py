@@ -108,9 +108,11 @@ def validate_output(doc: dict[str, Any], audience: str, profile: str) -> None:
                 for fig in row["story"]["figures"]:
                     asset = by_id.get(fig["asset_id"], {})
                     citation = by_id.get(fig["citation_id"], {})
-                    if not asset.get("portrait_attribution") or asset.get(
-                        "source_id"
-                    ) != citation.get("source_id"):
+                    if (
+                        not asset.get("bytes_available")
+                        or not asset.get("portrait_attribution")
+                        or asset.get("source_id") != citation.get("source_id")
+                    ):
                         raise ValueError("invalid story photograph")
             if any(ref not in by_id for ref in refs):
                 raise ValueError("unclosed projection reference")
