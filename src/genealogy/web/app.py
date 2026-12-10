@@ -284,6 +284,20 @@ def create_app(
                                 for c in sources
                             ]
                     title = data["name"]
+                elif route == "stories":
+                    rows = repository.stories(offset)
+                    title = "Stories"
+                    data = {
+                        "stories": rows[:25],
+                        "next": offset + 25 if len(rows) > 25 else None,
+                        "previous": max(0, offset - 25) if offset else None,
+                    }
+                elif route == "story":
+                    story = repository.get(rid, ["narratives"])
+                    if not story or "story" not in story:
+                        raise NotFound
+                    title = story["title"]
+                    data = presenter.story(story, audience, portrait_root is not None)
                 elif route == "family":
                     data = presenter.family(rid)
                     title = "Family of " + data["focus"]["name"]
@@ -394,6 +408,7 @@ def create_app(
                     public_fallback=getattr(request.state, "public_fallback", False),
                     public_document=True,
                     pagination=pagination,
+                    has_stories=route in {"story", "stories"} or bool(repository.stories(0, 1)),
                     feedback_url="/feedback?" + urlencode({"from": request.url.path})
                     if local_return(request.url.path)
                     else "/feedback",
@@ -500,6 +515,8 @@ def create_app(
     routes = [
         Route("/", page),
         Route("/about", about),
+        Route("/stories", _view(page, "stories")),
+        Route("/stories/{record_id}", _view(page, "story")),
         Route("/me", me),
         Route("/static/site.css", stylesheet),
         Route("/static/{name}.js", script),

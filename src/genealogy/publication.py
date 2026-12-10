@@ -11,9 +11,10 @@ from .model import VISIBILITY_RANK, canonical_bytes
 from .name_policy import NamePolicy, fold
 from .names import select_name
 from .policy import content_refs, effective_visibility, superseded_ids
-from .profile_fields import select_fields
-from .projection_contract import BASELINE, ENHANCED, PROFILES
+from .profile_fields import eligible_photos, select_fields
+from .projection_contract import BASELINE, PROFILES, STORIES
 from .publication_inputs import PublicationInputs
+from .stories import eligible_story
 
 
 def compile_publication(
@@ -75,9 +76,9 @@ def _compile_publication(
     if profile not in PROFILES:
         raise ValueError("unsupported projection profile")
     superseded = superseded_ids(records)
-    fields = select_fields(
-        records, visible, audience, profile, superseded, verified_portraits or {}
-    )
+    stories = [visible.pop(rid) for rid, r in list(visible.items()) if "story" in r]
+    photos = eligible_photos(records, visible, audience, superseded, verified_portraits or {})
+    fields = select_fields(records, visible, photos, profile, superseded, verified_portraits or {})
     # Fixed point: dropping an endpoint can invalidate another endpoint or narrative.
     while True:
         remove = {
@@ -87,6 +88,15 @@ def _compile_publication(
             break
         for rid in remove:
             del visible[rid]
+    # Only a complete approved story can retain its own derivatives. Citations,
+    # sources, assertions and people must already survive ordinary graph closure.
+    if profile == STORIES:
+        for story in stories:
+            if eligible_story(story, visible, photos, audience):
+                visible[story["id"]] = story
+                for figure in story["story"]["figures"]:
+                    aid = figure["asset_id"]
+                    visible[aid] = photos[aid]
     reverse_supersession: dict[str, list[str]] = {}
     conflict_members: dict[str, list[str]] = {}
     for r in visible.values():
@@ -152,6 +162,10 @@ def _compile_publication(
             destination = "places"
         elif kind == "narrative":
             item.update({k: r[k] for k in ("title", "body", "subjects", "assertions")})
+            if "story" in r:
+                item["story"] = {
+                    k: r["story"][k] for k in ("byline", "date_label", "edition", "figures")
+                }
             destination = "narratives"
         elif kind == "asset":
             item.update({k: r[k] for k in ("label", "media_type", "source_id")})
@@ -215,7 +229,7 @@ def _compile_publication(
             forbidden_names.update(
                 x for k, x in r["value"].items() if k in {"raw", "normalized"} and x
             )
-    if profile == ENHANCED:
+    if profile != BASELINE:
         output["projection_profile"] = profile
         output["required_capabilities"] = list(PROFILES[profile])
     assert_no_text_leaks(output, forbidden_ids)

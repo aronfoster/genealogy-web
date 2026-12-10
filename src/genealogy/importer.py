@@ -118,7 +118,10 @@ def import_corpus(
         or target_runtime
         or profile != BASELINE
         or any(
-            r.get("assertion_type") in FEATURES or "portrait" in r or r.get("profile_only")
+            r.get("assertion_type") in FEATURES
+            or "portrait" in r
+            or "story" in r
+            or r.get("profile_only")
             for r in records
         )
     ):

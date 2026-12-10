@@ -46,3 +46,66 @@ marked `profile_only` so their catalog entries disappear when unsupported.
 The thumbnail route serves the same verified derivative at its intrinsic aspect ratio.
 A field's source links lead to its supporting citations in the same audience.
 The original and its storage locator stay outside both serving projections.
+
+## Illustrated stories
+
+The `stories-v1` projection adds illustrated stories to the existing profile capabilities.
+Readers can open the Stories catalogue or follow a link from any associated person.
+The [invented workshop letter](tests/fixtures/stories/workshop-letter.json) is an admin-only
+authoring example. Its [integration tests](tests/test_stories.py) supply the invented people,
+permissions, page citation and photograph, then compile, import and read it.
+
+Keep a single canonical `narrative` with its existing ID, title, body, subjects and assertion
+list. Linked claims must use explicit person endpoints listed in the story. Add `story` only to reader stories. List **every identified person** in the text, byline,
+photos and captions in `subjects`. Keep uncertain readings in the text. Use `byline` and
+`date_label` to preserve the author's wording or say what is unknown. Set `edition` to
+`original`, `transcription` or `edited`. Keep the original document and editorial history
+in the private archive.
+
+| In the Markdown body | In the reader |
+| --- | --- |
+| Blank-line-separated paragraphs and `#` headings | Paragraphs and section headings under the story title |
+| Lines beginning with `>` | Quoted letters or verse with line breaks preserved |
+| `[[cit_…]]` | An internal source link labeled with the source title and page locator |
+| `[[asn_…]]` | A link to the cited claim and its current research status |
+| `[[ast_…]]` on a line of its own | Photograph at that position, with original caption, credit and page citation |
+
+Use complete canonical IDs and at least one page citation in the body. Other Markdown links,
+external images and HTML display as text. For each distinct image provide a `story.figures`
+entry with `asset_id`, `citation_id`, descriptive `alt` and the original `caption`. The
+citation and asset must belong to the same source. The asset uses the existing stripped PNG
+derivative format with `portrait.depicted_people` and `portrait.attribution`. A group photograph
+can illustrate a story without appearing as anyone's profile photo. Every depicted person
+needs an active grant scoped to the derivative. Unidentified subjects or unresolved rights
+belong in the private draft. Leave original scans outside the reader.
+
+Start at `visibility: admin` with no `story.review`. For publication, review the **entire**
+record, source text, identifiers, image bytes, labels, captions, credit and audience, including
+how the asset will appear on its source page and at its direct URL. The cited pages and
+sources must independently qualify for that audience, including transcription permission
+and permitted redistribution on a known rights basis. Living people need story-scoped
+permission. Oral or family testimony also requires informant permission for the citation
+and story. Withhold the whole story if a required item loses eligibility.
+
+After approval, set the agreed visibility. Record the reviewed audience and digest using
+the installed producer against the canonical records, then write the narrative with
+`genealogy.model.write_record`. For example, with `row` the reviewed narrative and `indexed`
+the dictionary of canonical records keyed by ID:
+
+```python
+from genealogy.stories import review_digest
+
+audience = "family"
+row["visibility"] = audience
+row["story"]["review"] = {
+    "audience": audience,
+    "sha256": review_digest(row, audience, indexed),
+}
+```
+
+The digest detects edits to the story, referenced claims, cited pages, source records and figure assets.
+It records the reviewed revision. Computing it is an editorial step after permission
+is established. Keep drafts out of both serving views. A capable producer omits stories
+and their exclusive derivatives when targeting either older profile. Existing narratives
+retain their existing behavior. Select the new profile through the existing descriptor
+and reader acceptance process.

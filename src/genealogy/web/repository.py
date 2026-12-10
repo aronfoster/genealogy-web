@@ -112,6 +112,14 @@ class Repository:
             (category, source_id),
         )
 
+    def stories(self, offset: int, limit: int = 26) -> list[Record]:
+        return self.rows(
+            """SELECT jsonb_build_object('id',id,'title',document->>'title')
+            FROM {ns}.narrative WHERE document ? 'story'
+            ORDER BY lower(document->>'title'),id LIMIT %s OFFSET %s""",
+            (limit, offset),
+        )
+
     def narratives(self, person_id: str) -> list[Record]:
         return self.rows(
             "SELECT document FROM {ns}.narrative WHERE document->'subjects' ? %s ORDER BY id",

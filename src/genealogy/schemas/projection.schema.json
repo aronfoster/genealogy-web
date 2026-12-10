@@ -71,12 +71,22 @@
       }
     },
     "projection_profile": {
-      "const": "profile-v1"
+      "enum": [
+        "profile-v1",
+        "stories-v1"
+      ]
     },
     "required_capabilities": {
-      "const": [
-        "favorite-color",
-        "profile-photo"
+      "enum": [
+        [
+          "favorite-color",
+          "profile-photo"
+        ],
+        [
+          "favorite-color",
+          "profile-photo",
+          "illustrated-stories"
+        ]
       ]
     }
   },
@@ -359,6 +369,30 @@
         },
         "assertions": {
           "$ref": "urn:genealogy:entity#/oneOf/6/properties/assertions"
+        },
+        "story": {
+          "type": "object",
+          "properties": {
+            "byline": {
+              "$ref": "urn:genealogy:entity#/oneOf/6/properties/story/properties/byline"
+            },
+            "date_label": {
+              "$ref": "urn:genealogy:entity#/oneOf/6/properties/story/properties/date_label"
+            },
+            "edition": {
+              "$ref": "urn:genealogy:entity#/oneOf/6/properties/story/properties/edition"
+            },
+            "figures": {
+              "$ref": "urn:genealogy:entity#/oneOf/6/properties/story/properties/figures"
+            }
+          },
+          "required": [
+            "byline",
+            "date_label",
+            "edition",
+            "figures"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

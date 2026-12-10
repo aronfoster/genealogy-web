@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from ..evidence_urls import safe_evidence_url
 from ..names import NAME_LABELS, select_name
+from ..stories import story_blocks
 from .card_dates import card_dates
 from .errors import NotFound, ProjectionInvariantError
 from .person_indicators import attributes, membership
@@ -388,6 +389,55 @@ class Presenter:
                 result["grade"] += " (" + claim["grade"] + ")"
         return result
 
+    def story(self, row: Record, audience: str, images_enabled: bool) -> Record:
+        def page_link(cid: str) -> Record:
+            citation = self.citation(cid)
+            return {
+                "url": record_url("sources", citation["source_id"], cid),
+                "text": citation["source"]["title"] + " · " + citation["locator"],
+            }
+
+        metadata = row["story"]
+        figures = {f["asset_id"]: f for f in metadata["figures"]}
+        blocks = story_blocks(row["body"])
+        for block in blocks:
+            if block["kind"] == "figure":
+                aid = block["id"]
+                figure = figures[aid]
+                asset = self.repo.get(aid, ["assets"])
+                if (
+                    not asset
+                    or not asset.get("portrait_attribution")
+                    or not asset["bytes_available"]
+                ):
+                    raise ProjectionInvariantError
+                block.update(
+                    caption=figure["caption"],
+                    alt=figure["alt"],
+                    credit=asset["portrait_attribution"],
+                    page=page_link(figure["citation_id"]),
+                    url=record_url("portraits/" + audience, aid) if images_enabled else None,
+                )
+            for run in block.get("runs", []):
+                if "id" not in run:
+                    continue
+                rid = run["id"]
+                if rid.startswith("cit_"):
+                    run.update(page_link(rid))
+                else:
+                    claim = self.repo.get(rid, ["assertions", "alternatives", "history"])
+                    if claim is None:
+                        raise ProjectionInvariantError
+                    run.update(
+                        url=record_url("assertions", rid),
+                        text="Related claim — " + STATUS[claim["status"]],
+                    )
+        return {
+            **{k: metadata[k] for k in ("byline", "date_label", "edition")},
+            "blocks": blocks,
+            "people": [self.card(rid) for rid in row["subjects"]],
+        }
+
     def profile(self, person_id: str) -> Record:
         card = self.card(person_id)
         claims = self.repo.claims([person_id])
@@ -419,6 +469,11 @@ class Presenter:
                         {**self.card(other), "identity_state": claim["value"]["identity_state"]}
                     )
         for narrative in self.repo.narratives(person_id):
+            if "story" in narrative:
+                profile.setdefault("stories", []).append(
+                    {"id": narrative["id"], "title": narrative["title"]}
+                )
+                continue
             # Plain text and explicit assertion links; corpus Markdown is never HTML.
             profile["narratives"].append(
                 {
@@ -563,7 +618,9 @@ class Presenter:
             context.append(
                 {
                     "text": "Read: " + narrative["title"],
-                    "url": record_url("people", person_id, narrative["id"]),
+                    "url": record_url("stories", narrative["id"])
+                    if "story" in narrative
+                    else record_url("people", person_id, narrative["id"]),
                 }
             )
         if context:

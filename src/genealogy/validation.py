@@ -19,6 +19,7 @@ from .model import PREFIXES, VISIBILITY_RANK, RecordReadError, canonical_bytes, 
 from .policy import NARRATIVE_REF, content_refs, superseded_ids
 from .portrait import MAX_BYTES, safe_png
 from .projection_contract import FEATURES
+from .stories import story_references
 
 
 @dataclass(frozen=True)
@@ -267,11 +268,20 @@ class CorpusValidator:
                 for target in r["references"]:
                     ref(r, target, tuple(p + "_" for p in PREFIXES.values()))
             elif kind == "narrative":
-                valid = set(NARRATIVE_REF.findall(r["body"]))
-                if any(x not in valid for x in re.findall(r"\[\[([^]]+)\]\]", r["body"])):
-                    fail("narrative.reference_syntax", r)
-                if valid != set(r["assertions"]):
-                    fail("narrative.reference_list", r)
+                if "story" in r:
+                    try:
+                        refs = story_references(r)
+                    except ValueError as exc:
+                        fail("story.references", r, detail=str(exc))
+                        continue
+                    for target in refs:
+                        ref(r, target, ("cit_", "ast_", "per_", "asn_"))
+                else:
+                    valid = set(NARRATIVE_REF.findall(r["body"]))
+                    if any(x not in valid for x in re.findall(r"\[\[([^]]+)\]\]", r["body"])):
+                        fail("narrative.reference_syntax", r)
+                    if valid != set(r["assertions"]):
+                        fail("narrative.reference_list", r)
                 for target in r["subjects"]:
                     ref(r, target, ("per_",))
                 for target in r["assertions"]:
