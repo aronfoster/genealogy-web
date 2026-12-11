@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import binary from "@sparticuz/chromium";
-import AxeBuilder from "@axe-core/playwright";
 import { accessibility } from "../scripts/browser_checks.mjs";
+import { checkBrowserDiagnostics } from "./browser_diagnostics.mjs";
 
 const [owner, reader] = process.argv.slice(2);
 const browser = await chromium.launch({
@@ -36,22 +36,48 @@ try {
       async () => (await (await fetch("/api/access/status")).json()).allowed,
     );
   assert.equal(await allowed(), false);
-  await page.goto(owner);
-  await page.evaluate(async () => {
-    await fetch("/api/bootstrap");
-    const csrf = document.cookie
-      .split("; ")
-      .find((c) => c.startsWith("__Host-owner-csrf="))
-      .split("=")[1];
-    const res = await fetch("/api/exchange", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
-      body: JSON.stringify({ idToken: "owner-login" }),
-    });
-    if (!res.ok) throw Error("owner exchange failed");
+  // Exercise the bundled client's email-link completion and forced refresh.
+  // The verifier accepts only the refreshed token. Provider traffic is local.
+  const email = "steward@example.org";
+  const identity = { localId: "demo-owner", email };
+  await page.route("https://identitytoolkit.googleapis.com/**", (route) => {
+    const endpoint = new URL(route.request().url()).pathname;
+    if (endpoint.endsWith("/accounts:signInWithEmailLink")) {
+      assert.equal(route.request().postDataJSON().email, email);
+      return route.fulfill({
+        json: {
+          ...identity,
+          idToken: "initial-login",
+          refreshToken: "workshop-refresh",
+          expiresIn: "3600",
+        },
+      });
+    }
+    if (endpoint.endsWith("/accounts:lookup"))
+      return route.fulfill({
+        json: { users: [{ ...identity, emailVerified: true }] },
+      });
+    return route.abort();
   });
-  await page.reload();
+  await page.route("https://securetoken.googleapis.com/**", (route) => {
+    assert.equal(
+      new URLSearchParams(route.request().postData()).get("refresh_token"),
+      "workshop-refresh",
+    );
+    return route.fulfill({
+      json: {
+        access_token: "owner-login",
+        refresh_token: "workshop-refresh",
+        expires_in: "3600",
+        user_id: identity.localId,
+      },
+    });
+  });
+  await page.goto(owner + "/?apiKey=demo&mode=signIn&oobCode=workshop");
+  await page.locator("#email").fill(email);
+  await page.getByRole("button", { name: "Complete sign-in" }).click();
   await page.locator("#members button").first().click();
+  assert.equal(new URL(page.url()).search, "");
   await page.locator("#detail").waitFor({ state: "visible" });
   assert.match(
     await page.locator("#requests").innerText(),
@@ -78,20 +104,24 @@ try {
   assert(
     !(await ctx.cookies(owner)).some((c) => c.name.startsWith("__Host-family")),
   );
+  assert.equal(
+    await page.evaluate(async (reader) => {
+      try {
+        await fetch(reader + "/api/access/status", { credentials: "include" });
+        return true;
+      } catch {
+        return false;
+      }
+    }, reader),
+    false,
+  );
   await page.setViewportSize({ width: 390, height: 844 });
   assert.deepEqual((await accessibility(page).analyze()).violations, []);
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await page.locator("#signin").waitFor({ state: "visible" });
-  // Compare the reduced Axe result mode to the full engine on a known-bad page.
-  await page.goto("about:blank");
-  await page.setContent(
-    '<html lang="en"><title>Workshop control</title><main><button></button></main></html>',
-  );
-  const ids = (result) =>
-    result.violations.map((v) => [v.id, v.nodes.map((n) => n.target)]);
-  const control = ids(await new AxeBuilder({ page }).analyze());
-  assert(control.some(([id]) => id === "button-name"));
-  assert.deepEqual(ids(await accessibility(page).analyze()), control);
+  assert.equal(await page.locator("#requests").textContent(), "");
+  assert.equal(await page.evaluate(() => localStorage.length), 0);
+  await checkBrowserDiagnostics(page, browser, owner, reader);
 } finally {
   await browser.close();
 }
