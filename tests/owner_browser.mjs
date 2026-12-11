@@ -104,15 +104,24 @@ try {
   assert(
     !(await ctx.cookies(owner)).some((c) => c.name.startsWith("__Host-family")),
   );
+  const readerStatus = reader + "/api/access/status";
+  // The owner page's connect-src can block the browser before the reader sees
+  // a request. Probe the same endpoint with this session and the owner origin.
+  const denied = await ctx.request.get(readerStatus, {
+    headers: { Origin: owner },
+    maxRedirects: 0,
+  });
+  assert.equal(denied.status(), 403);
+  assert.equal(denied.headers()["access-control-allow-origin"], undefined);
   assert.equal(
-    await page.evaluate(async (reader) => {
+    await page.evaluate(async (url) => {
       try {
-        await fetch(reader + "/api/access/status", { credentials: "include" });
+        await fetch(url, { credentials: "include" });
         return true;
       } catch {
         return false;
       }
-    }, reader),
+    }, readerStatus),
     false,
   );
   await page.setViewportSize({ width: 390, height: 844 });

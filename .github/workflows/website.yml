@@ -49,6 +49,8 @@ jobs:
           .venv/bin/ruff check .
           .venv/bin/mypy src
       - name: Synthetic database, HTTP and released-reader compatibility
+        env:
+          REQUIRE_INSTALLED_WHEEL: "1"
         run: |
           # Catch an editable reinstall before any installed-package evidence is issued.
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv/bin/python" -I - <<'PY'
