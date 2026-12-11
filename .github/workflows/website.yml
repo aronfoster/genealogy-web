@@ -45,11 +45,23 @@ jobs:
           uv pip install --no-deps --reinstall --python .venv/bin/python "$RUNNER_TEMP"/current-dist/*.whl
       - name: Check Python formatting, lint and types
         run: |
-          uv run --locked ruff format --check .
-          uv run --locked ruff check .
-          uv run --locked mypy src
+          .venv/bin/ruff format --check .
+          .venv/bin/ruff check .
+          .venv/bin/mypy src
       - name: Synthetic database, HTTP and released-reader compatibility
+        env:
+          REQUIRE_INSTALLED_WHEEL: "1"
         run: |
+          # Catch an editable reinstall before any installed-package evidence is issued.
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv/bin/python" -I - <<'PY'
+          import sysconfig
+          from pathlib import Path
+          import genealogy
+          module = Path(genealogy.__file__).resolve()
+          site = Path(sysconfig.get_path("purelib")).resolve()
+          assert module.is_relative_to(site), f"Expected the installed wheel, imported {module}"
+          PY
+          )
           if ! command -v nginx >/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y nginx-light

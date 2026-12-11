@@ -55,7 +55,10 @@ function syntheticGapi(storageSupported = true) {
               if (name === "authEvent") authEvent = callback;
             },
             send: (name, data, callback) => {
-              Promise.resolve()
+              const ready = storageSupported
+                ? Promise.resolve()
+                : window.waitForSyntheticPopupResponse();
+              ready
                 .then(() => callback([{ [name]: storageSupported }]))
                 .catch(() => {});
             },
@@ -116,6 +119,13 @@ export async function checkGoogleSignin({
       ...options,
     };
     let navigationRoute;
+    const popupResponse = Promise.withResolvers();
+    const scenarioEnding = Promise.withResolvers();
+    if (current.storageBlocked)
+      await context.exposeFunction(
+        "waitForSyntheticPopupResponse",
+        () => popupResponse.promise,
+      );
     let intercepted;
     const navigation = new Promise((resolve) => {
       intercepted = resolve;
@@ -152,7 +162,10 @@ export async function checkGoogleSignin({
       if (url.origin === "https://apis.google.com") {
         observed.helperRequests++;
         // Deliberately leave the script request pending, like a filtering network.
-        if (current.hangHelper) return;
+        if (current.hangHelper) {
+          await scenarioEnding.promise;
+          return route.abort();
+        }
         return route.fulfill({
           contentType: "application/javascript",
           body: `(${syntheticGapi})(${!current.storageBlocked});`,
@@ -177,15 +190,19 @@ export async function checkGoogleSignin({
           urlResponse: `${helperOrigin}/__/auth/handler`,
           sessionId: "synthetic-session-id",
         };
-        return route.fulfill({
+        // Firebase closes this popup when origin or storage validation rejects.
+        // Deliver its document before returning either synthetic rejection.
+        await route.fulfill({
           contentType: "text/html",
           body: `<!doctype html><title>Synthetic Google popup</title><script>
             window.releaseSyntheticGoogle = () => {
               ${current.cancel ? "window.close();" : `opener.postMessage(${JSON.stringify({ authEvent: event })}, ${JSON.stringify(base)});`}
             };
-            ${current.holdPopup ? "" : "setTimeout(window.releaseSyntheticGoogle, 100);"}
+            ${current.holdPopup || current.unauthorized || current.storageBlocked ? "" : "setTimeout(window.releaseSyntheticGoogle, 100);"}
           </script>`,
         });
+        popupResponse.resolve();
+        return;
       }
       if (url.origin === "https://securetoken.googleapis.com") {
         observed.refreshes++;
@@ -204,12 +221,14 @@ export async function checkGoogleSignin({
       }
       if (url.origin === "https://identitytoolkit.googleapis.com") {
         if (url.pathname.endsWith("/accounts:sendOobCode")) observed.emails++;
-        if (url.pathname.endsWith("/projects"))
+        if (url.pathname.endsWith("/projects")) {
+          if (current.unauthorized) await popupResponse.promise;
           return route.fulfill({
             json: {
               authorizedDomains: current.unauthorized ? [] : ["127.0.0.1"],
             },
           });
+        }
         if (url.pathname.endsWith("/accounts:signInWithIdp")) {
           const data = route.request().postDataJSON();
           assert.equal(data.returnSecureToken, true);
@@ -320,7 +339,10 @@ export async function checkGoogleSignin({
       await failureScreenshots(browser, "test-results/auth");
       throw error;
     } finally {
+      scenarioEnding.resolve();
+      popupResponse.resolve();
       await navigationRoute?.abort().catch(() => {});
+      await context.unrouteAll({ behavior: "wait" });
       await context.close();
     }
   }
