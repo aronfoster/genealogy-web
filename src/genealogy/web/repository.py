@@ -13,6 +13,13 @@ from psycopg import sql
 Audience = Literal["public", "family"]
 Record = dict[str, Any]
 
+PEOPLE_SCOPES = {
+    "tree": ["tree"],
+    "tree_possible": ["tree", "possible"],
+    "possible": ["possible"],
+    "all": [],
+}
+
 
 class Repository:
     def __init__(self, connection: Any, audience: Audience) -> None:
@@ -42,9 +49,23 @@ class Repository:
         )
 
     def search(self, query: str, offset: int, scope: str = "all") -> list[Record]:
+        # The owner picker still requests an unrestricted, name-ordered list.
+        return self.people_page(query, offset, scope, "name_asc")[0]
+
+    def people_page(
+        self, query: str, offset: int, scope: str, sort: str
+    ) -> tuple[list[Record], int]:
         # Every token must match authorized names/record names, dates or places.
         # No source prose, relationship text, private counts, or raw corpus query.
-        return self.rows(
+        field, direction = sort.split("_")
+        event = {"birth": "person.birth", "death": "person.death", "name": None}[field]
+        order = "DESC" if direction == "desc" else "ASC"
+        ordering = (
+            f"year {order} NULLS LAST, approximate, name, id" if event else f"name {order}, id"
+        )
+        # Sort only by a person's own unambiguous, accepted normalized year.
+        # An alternative, bound or unsupported calendar leaves the year unknown.
+        page = self.rows(
             """WITH subjects AS (
               SELECT id AS person_id,id AS subject_id FROM {ns}.person
               UNION
@@ -65,25 +86,50 @@ class Repository:
               LEFT JOIN {ns}.entity e ON e.document->>'subject_id'=s.subject_id
                 AND e.category IN ('assertions','alternatives')
               GROUP BY p.id
-            ) SELECT p.document FROM {ns}.person p JOIN searchable s USING(id)
-            LEFT JOIN {ns}.assertion display
-              ON display.id=p.document->>'display_name_assertion_id'
-            WHERE (%s = 'all' OR p.document->>'family_scope' = 'tree')
-              AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[]) token
-                              WHERE strpos(lower(s.words),lower(token))=0)
-            ORDER BY lower(coalesce(display.document->'value'->>'raw','Name not yet established')),p.id
-            LIMIT 26 OFFSET %s""",
-            (scope, query.split(), offset),
-        )
+            ), events AS (
+              SELECT document->>'subject_id' AS person_id, category,
+                     document->'value'->'date' AS d
+              FROM {ns}.entity
+              WHERE category IN ('assertions','alternatives')
+                AND document->>'assertion_type' = %s
+            ), years AS (
+              SELECT person_id, left(min(d->>'normalized'),4) AS year,
+                     min(coalesce(d->>'precision','exact')) = 'about' AS approximate
+              FROM events GROUP BY person_id
+              HAVING bool_and(category = 'assertions' AND d->>'normalized' IS NOT NULL
+                       AND coalesce(d->>'calendar','gregorian') = 'gregorian'
+                       AND coalesce(d->>'precision','exact') IN ('exact','about'))
+                 AND count(DISTINCT (d->>'normalized', coalesce(d->>'precision','exact'))) = 1
+            ), matches AS (
+              SELECT p.id, p.document, y.year, y.approximate,
+                     lower(coalesce(display.document->'value'->>'raw','Name not yet established')) AS name
+              FROM {ns}.person p JOIN searchable s USING(id)
+              LEFT JOIN {ns}.assertion display
+                ON display.id=p.document->>'display_name_assertion_id'
+              LEFT JOIN years y ON y.person_id=p.id
+              WHERE (%s = 'all' OR p.document->>'family_scope' = ANY(%s::text[]))
+                AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[]) token
+                                WHERE strpos(lower(s.words),lower(token))=0)
+            ) SELECT jsonb_build_object(
+              'total', (SELECT count(*) FROM matches),
+              'people', ARRAY(SELECT document FROM matches ORDER BY """
+            + ordering
+            + " LIMIT 26 OFFSET %s))",
+            (event, scope, PEOPLE_SCOPES[scope], query.split(), offset),
+        )[0]
+        return page["people"], page["total"]
 
-    def sources(self, query: str, kind: str, offset: int) -> list[Record]:
+    def sources(self, query: str, kind: str, offset: int, sort: str = "title_asc") -> list[Record]:
         # Bind kind twice: an empty value selects all types; otherwise require equality.
+        order = "DESC" if sort == "title_desc" else "ASC"
         return self.rows(
             """SELECT document FROM {ns}.source
             WHERE (%s = '' OR document->>'source_kind' = %s)
               AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[]) token
                 WHERE strpos(lower(document->>'title'),lower(token))=0)
-            ORDER BY lower(document->>'title'),id LIMIT 26 OFFSET %s""",
+            ORDER BY lower(document->>'title') """
+            + order
+            + ", id LIMIT 26 OFFSET %s",
             (kind, kind, query.split(), offset),
         )
 

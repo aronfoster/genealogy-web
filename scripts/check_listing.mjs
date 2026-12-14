@@ -403,7 +403,9 @@ export async function checkListings(context, page, base, family) {
   // Search replaces the old listing and returns its own empty/end state.
   await page.locator("#q").fill("no-such-person-zzzz");
   await page.locator("button[type=submit]").click();
-  await page.waitForURL(base + "/people?q=no-such-person-zzzz&scope=tree");
+  await page.waitForURL(
+    base + "/people?q=no-such-person-zzzz&scope=tree&sort=name_asc",
+  );
   await ready();
   assert.equal(await count(), 0);
   if (family) {

@@ -258,6 +258,16 @@ def build(root: Path, *, historical: bool) -> None:
         method="Invented workshop permission",
         scope=[person["id"], name["id"]],
     )
+    # Neither candidate has an accepted path. Only one link is public.
+    for n, visibility in ((88, "public"), (89, "family")):
+        claim(
+            n,
+            "relationship.spouse",
+            {"other_id": rid("person", 40), "raw": "Possible marriage"},
+            status="candidate",
+            grade="D",
+            visibility=visibility,
+        )
     data = b"Glassharbor workshop slip\n"
     (root / "assets").mkdir()
     (root / "assets/slip.txt").write_bytes(data)
