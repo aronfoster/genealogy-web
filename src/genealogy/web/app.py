@@ -417,7 +417,9 @@ def create_app(
                         params["scope"] = scope
                     elif kind:
                         params["kind"] = kind
-                    params["sort"] = sort
+                    # Already-open v5 loaders reject a newly introduced URL parameter.
+                    if "sort" in request.query_params:
+                        params["sort"] = sort
                 pagination = {
                     key: "?" + urlencode({"offset": data[key], **params})
                     for key in ("next", "previous")

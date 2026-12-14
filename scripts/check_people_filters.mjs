@@ -1,4 +1,4 @@
-import { screenshot } from "./browser_checks.mjs";
+import { accessibility, screenshot } from "./browser_checks.mjs";
 import { manualListingOnly } from "./check_navigation.mjs";
 import assert from "node:assert/strict";
 
@@ -48,14 +48,18 @@ export async function checkPeopleFilters(
     );
     await ready();
     await count(0);
-    await page.locator("#scope").selectOption("tree_possible");
-    await page.locator("#sort").selectOption("name_desc");
-    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.locator("#q").press("Tab");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
     await page.waitForURL(
       (url) => url.searchParams.get("scope") === "tree_possible",
     );
     await ready();
     await count(0);
+    assert.equal(await page.locator("#sort").inputValue(), "name_desc");
     await page.locator("#q").fill("member");
     await page.getByRole("button", { name: "Search", exact: true }).click();
     await page.waitForURL(base + combined);
@@ -65,6 +69,9 @@ export async function checkPeopleFilters(
       await page.locator(".cards .badge.alternatives").count(),
       candidates,
     );
+    const card = await page.locator(".cards article").first().ariaSnapshot();
+    assert.equal(card.match(/Possible family connection/g)?.length, 1);
+    assert.deepEqual((await accessibility(page).analyze()).violations, []);
     assert.equal(
       await page.locator(".cards h3 a").first().innerText(),
       `Workshop member 0${87 + candidates}`,
@@ -156,6 +163,20 @@ export async function checkPeopleFilters(
   assert.equal(await page.locator("#scope").inputValue(), "tree_possible");
   assert.equal(await page.locator("#sort").inputValue(), "name_desc");
 
+  // Chromium in CI normally reloads on Back. Also exercise cached form state.
+  await page.locator("#q").fill("another search");
+  await page.locator("#scope").selectOption("possible");
+  await page.locator("#sort").selectOption("birth_asc");
+  await page.evaluate(() =>
+    window.dispatchEvent(
+      new PageTransitionEvent("pageshow", { persisted: true }),
+    ),
+  );
+  await ready();
+  assert.equal(await page.locator("#q").inputValue(), "member");
+  assert.equal(await page.locator("#scope").inputValue(), "tree_possible");
+  assert.equal(await page.locator("#sort").inputValue(), "name_desc");
+
   // An old All-people batch must not append after changing to Family tree.
   await goto("/people?scope=all");
   await manualListingOnly(page);
@@ -188,7 +209,32 @@ export async function checkPeopleFilters(
     .evaluateAll((links) => links.map((a) => a.pathname.split("/").at(-1)));
   assert.deepEqual(actual, expectedIds);
 
-  await goto("/people?scope=tree_possible&sort=death_desc&offset=25");
+  const deep = "/people?scope=tree_possible&sort=death_desc&offset=25";
+  await goto(deep);
+  await manualListingOnly(page);
+  await page.locator("[data-load-more]").click();
+  await count(50);
+  const deepNames = await page.locator(".cards h3 a").allTextContents();
+  const link = page.locator(".cards article").nth(31).locator("h3 a");
+  await link.evaluate((a) => a.scrollIntoView({ block: "center" }));
+  const scroll = await page.evaluate(() => window.scrollY);
+  assert(scroll > 0);
+  const destination = base + (await link.getAttribute("href"));
+  await link.click();
+  await page.waitForURL(destination);
+  await page.goBack();
+  await page.waitForURL(base + deep);
+  await ready();
+  await count(50);
+  assert.deepEqual(
+    await page.locator(".cards h3 a").allTextContents(),
+    deepNames,
+  );
+  assert.match(
+    await page.locator("[data-listing-status]").innerText(),
+    /Showing 26–75 of/,
+  );
+  assert(Math.abs((await page.evaluate(() => window.scrollY)) - scroll) <= 2);
   await manualListingOnly(page);
   await page.route("**/people?*offset=*", async (route) => {
     assert.equal(

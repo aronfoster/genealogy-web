@@ -16,7 +16,12 @@
   let displayOffset = initialOffset;
   let token = listing.dataset.listingToken;
   const sources = listing.dataset.listingKind === "sources";
-  let total = Number(listing.dataset.listingTotal);
+  const readTotal = (node) => {
+    const raw = node.dataset.listingTotal;
+    return /^\d+$/.test(raw) ? Number(raw) : NaN;
+  };
+  let total = readTotal(listing);
+  if (!Number.isSafeInteger(total)) return;
   let next = listing.dataset.nextUrl;
   let offset = initialOffset;
   let pages = 1;
@@ -178,22 +183,28 @@
     const resultToken = result.dataset.listingToken;
     if (!new RegExp("^" + audience + ":[0-9a-f]{64}$").test(resultToken || ""))
       throw Error();
-    const resultTotal = Number(result.dataset.listingTotal);
+    const resultTotal = readTotal(result);
     if (
       result.dataset.listingQuery !== listing.dataset.listingQuery ||
       result.dataset.listingSort !== listing.dataset.listingSort ||
       result.dataset.peopleScope !== listing.dataset.peopleScope ||
       result.dataset.sourceKind !== listing.dataset.sourceKind ||
       !Number.isSafeInteger(resultTotal) ||
-      resultTotal < 0 ||
       (resultToken === token && resultTotal !== total)
     )
       throw Error();
     const rows = [...result.querySelectorAll(".cards > article")];
     const resultOffset = Number(result.dataset.listingOffset);
     const expectedOffset = Number(urlFor(url).searchParams.get("offset"));
-    if (rows.length > 25 || resultOffset !== expectedOffset) throw Error();
     const following = result.dataset.nextUrl;
+    const remaining = Math.max(0, resultTotal - expectedOffset);
+    const hasNextPage = remaining > 25;
+    if (
+      resultOffset !== expectedOffset ||
+      rows.length !== Math.min(25, remaining) ||
+      Boolean(following) !== hasNextPage
+    )
+      throw Error();
     if (
       following &&
       Number(urlFor(following).searchParams.get("offset")) !== resultOffset + 25
@@ -294,8 +305,9 @@
         offset = 0;
         pages = 1;
         paused = true;
-        notice =
-          "The archive changed. Showing the first page; use Load more to continue.";
+        notice = next
+          ? "The archive changed. Showing the first page; use Load more to continue."
+          : "The archive changed. End of results.";
         resetUrl();
         window.scrollTo(0, 0);
         if (restoring) return false;
@@ -477,7 +489,9 @@
     cancel();
     draw();
   });
-  window.addEventListener("pageshow", () => {
+  window.addEventListener("pageshow", (event) => {
+    // A cached document can retain submitted edits over its earlier results.
+    if (event.persisted) listing.querySelector('form[role="search"]')?.reset();
     if (!family) {
       resume();
     }

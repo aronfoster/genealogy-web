@@ -30,7 +30,9 @@ and break ties by ascending ID in both directions.
 The selected order applies to all matching rows in the current audience before
 pagination. Combine `q` with `scope` for people or `kind` for sources. API responses
 include `total`, numeric `next` and `previous` offsets and matching `next_url` and
-`previous_url` links. Missing pages have null links and offsets.
+`previous_url` links. Links retain explicit sorts; an omitted sort uses the default.
+When there is no next or previous step, its offset and URL are null. Beyond the
+last page, `previous` still steps back by 25 (to a minimum of zero).
 
 ## Projection compatibility
 

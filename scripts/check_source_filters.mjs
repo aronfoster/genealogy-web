@@ -232,6 +232,16 @@ export async function checkSourceFilters(
   assert.equal(new URL(page.url()).searchParams.get("kind"), "research_report");
   assert.equal(new URL(page.url()).searchParams.has("offset"), false);
   await page.unroute("**/sources?*offset=*");
+  // Unlike an in-page refresh, returning to a cached listing restores applied values.
+  await page.evaluate(() =>
+    window.dispatchEvent(
+      new PageTransitionEvent("pageshow", { persisted: true }),
+    ),
+  );
+  await ready();
+  assert.equal(await page.locator("#q").inputValue(), "");
+  assert.equal(await page.locator("#kind").inputValue(), "research_report");
+  assert.equal(await page.locator("#sort").inputValue(), "title_desc");
   // No-JS readers retain the same filter and bounded pagination contract.
   const plain = await context.newPage();
   const noJS = await context.newCDPSession(plain);

@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{ title }} · {{ site_name }}</title><meta name="description" content="Family history, its records, and the questions still being resolved.">
+{# Non-listing HTML must match the released profile byte for byte. -#}
 <link rel="stylesheet" href="/static/site.css?v={{ 11 if view in ['home','people','sources'] else 10 }}">
 {% if not static_error %}<script src="/static/navigation.js?v=4" defer></script>{% endif %}
 {% if family_access %}<script src="/static/family-session.js?v=4" defer></script>{% endif %}

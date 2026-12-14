@@ -12,7 +12,7 @@ from genealogy.importer import import_corpus
 from genealogy.input_options import load_publication_inputs
 from genealogy.model import read_records, write_record
 from genealogy.web.app import create_app
-from genealogy.web.repository import PostgresStore
+from genealogy.web.repository import PostgresStore, Repository
 
 
 def person(n):
@@ -27,7 +27,7 @@ def readers(tmp_path, database):
     corpus = tmp_path / "corpus"
     records = [row for _, row in read_records(corpus)]
     # Case-insensitive ties straddle a page boundary in either direction.
-    names = {person(n): n for n in range(15, 57)}
+    names = {person(n): n for n in range(10, 57)}
     titles = {identifier("source", n): n for n in range(3, 37)}
     for row in records:
         if row["id"] in titles:
@@ -51,6 +51,12 @@ def readers(tmp_path, database):
 
     template = next(r for r in records if r.get("assertion_type") == "person.death")
     for n, year, precision in (
+        (10, 1700, "after"),
+        (11, 1700, "between"),
+        (12, 1700, "exact"),  # unknown calendar
+        (13, 1700, "exact"),  # candidate only
+        (14, 1700, "exact"),  # accepted plus a competing candidate
+        (14, 1710, "exact"),
         (15, 1790, "about"),
         (16, 1790, "exact"),
         (17, 1750, "exact"),
@@ -65,8 +71,8 @@ def readers(tmp_path, database):
         date = {"raw": str(year), "precision": precision}
         if n != 20:
             date["normalized"] = f"{year}-03-12"
-        if n == 21:
-            date["calendar"] = "julian"
+        if n in (12, 21):
+            date["calendar"] = "unknown" if n == 12 else "julian"
         birth = dict(
             template,
             subject_id=person(n),
@@ -75,6 +81,8 @@ def readers(tmp_path, database):
             value={"date": date},
             visibility="family" if n == 22 else "public",
         )
+        if n == 13 or (n == 14 and year == 1710):
+            birth["status"] = "candidate"
         if n == 24:
             birth.update(status="conflicting", conflict_group="cfg_workshop-disputed-year")
         write_record(corpus, birth)
@@ -99,6 +107,9 @@ def test_scopes_are_audience_local_and_never_promote_candidates(readers):
     for client, possible in zip(readers, ([88], [88, 89]), strict=True):
         default = client.get("/api/people").json()
         assert (default["scope"], default["sort"], default["total"]) == ("tree", "name_asc", 87)
+        assert "sort" not in parse_qs(urlsplit(default["next_url"]).query)
+        sources = client.get("/api/sources").json()
+        assert "sort" not in parse_qs(urlsplit(sources["next_url"]).query)
         assert client.get("/api/people?q=088").json()["total"] == 0
         combined = client.get("/api/people?scope=tree_possible&sort=name_desc").json()
         assert combined["total"] == 87 + len(possible)
@@ -123,7 +134,7 @@ def test_scopes_are_audience_local_and_never_promote_candidates(readers):
 
 def test_years_keep_uncertainty_and_unknowns_last(readers):
     for family, client in enumerate(readers):
-        unknown = [19, 20, 21, 23, 24] if family else list(range(19, 25))
+        unknown = [10, 11, 12, 13, 14] + ([19, 20, 21, 23, 24] if family else list(range(19, 25)))
         earliest = [22] if family else []
         for sort, known in (
             ("birth_asc", earliest + [17, 16, 15, 18]),
@@ -165,6 +176,25 @@ def test_stable_pages_and_literal_filters(readers):
                 assert family.get(url, params=params).json()["total"] == first["total"] + 1
             beyond = public.get(url, params=dict(params, offset=100)).json()
             assert not beyond[listing] and beyond["total"] == first["total"]
+            assert beyond["previous"] == 75
+            assert parse_qs(urlsplit(beyond["previous_url"]).query)["offset"] == ["75"]
+            assert beyond["next"] is beyond["next_url"] is None
+
+
+def test_owner_search_returns_name_ordered_person_documents(readers, database):
+    _, dsns = database
+    with PostgresStore(*dsns).open("family") as repo:
+        assert repo.search("Wayfarer", 0) == [repo.get(person(90), ["people"])]
+        rows = repo.search("tally", 0) + repo.search("tally", 26)
+        assert [r["id"] for r in rows] == [person(n) for n in range(25, 57)]
+
+
+def test_invalid_repository_sorts():
+    repo = Repository(None, "public")
+    with pytest.raises(ValueError):
+        repo.people_page("", 0, "tree", "name_up")
+    with pytest.raises(ValueError):
+        repo.sources("", "", 0, "title_down")
 
 
 def test_invalid_listing_options_rejected_before_access():
@@ -173,7 +203,8 @@ def test_invalid_listing_options_rejected_before_access():
     )
     for path in ("/", "/people", "/api/people", "/sources", "/api/sources"):
         invalid = "birth_asc" if "sources" in path else "title_desc"
-        for sort in ("", invalid, "unknown", "name_desc&sort=name_asc"):
+        field = "title" if "sources" in path else "name"
+        for sort in ("", invalid, "unknown", f"{field}_desc&sort={field}_asc"):
             assert client.get(f"{path}?sort={sort}").status_code == 400
         if "sources" not in path:
             for scope in ("", "other", "tree&scope=all"):

@@ -9,7 +9,7 @@
 {% macro result_status(rows, kind) %}
 <p role="status" aria-live="polite" data-listing-status>Showing {% if data.offset and rows %}{{ data.offset + 1 }}–{{ data.offset + (rows | length) }}{% else %}{{ rows | length }}{% endif %} of {{ data.total }} {{ kind }}.</p>
 {% endmacro %}
-{% block scripts %}{% if view in ['home','people','sources'] and not public_fallback %}<script src="/static/listing.js?v=6" defer></script>{% endif %}{% endblock %}
+{% block scripts %}{% if view in ['home','people','sources'] and not public_fallback %}<script src="/static/listing.js?v=7" defer></script>{% endif %}{% endblock %}
 {% block content %}
 {% if view in ['home','people','sources'] %}<div data-listing data-listing-token="{{ data.token }}" data-listing-audience="{{ data.audience }}" data-listing-offset="{{ data.offset }}" data-next-url="{{ pagination.next | default('') }}" data-listing-kind="{{ 'sources' if view == 'sources' else 'people' }}" data-listing-total="{{ data.total }}" data-listing-query="{{ data.query }}" data-listing-sort="{{ data.sort }}"{% if view == 'sources' %} data-source-kind="{{ data.kind }}"{% else %} data-people-scope="{{ data.scope }}"{% endif %}>{% endif %}
 {% if view in ['home','people'] %}

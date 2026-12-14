@@ -465,6 +465,42 @@ export async function checkListings(context, page, base, family) {
   );
   await page.unroute("**/people?*offset=*");
   console.log("PASS: listing generation restart");
+  // A new publication with a single page: reject an empty total before
+  // restarting, then recover on retry without advertising a hidden button.
+  await goto("/people");
+  await pause();
+  let malformed = true;
+  await page.route("**/people?*offset=*", async (route) => {
+    const url = route.request().url();
+    // Use an empty page for the offset now beyond the end.
+    const response = await route.fetch({
+      url: url.replace("offset=25", "offset=100"),
+    });
+    const body = (await response.text())
+      .replace('data-listing-offset="100"', 'data-listing-offset="25"')
+      .replace(
+        /data-listing-total="\d+"/,
+        `data-listing-total="${malformed ? "" : 25}"`,
+      )
+      .replace(/data-next-url="[^"]*"/, 'data-next-url=""')
+      .replace(
+        /data-listing-token="[^"]+"/,
+        `data-listing-token="${family ? "family" : "public"}:${"f".repeat(64)}"`,
+      );
+    await route.fulfill({ response, body });
+  });
+  await page.locator("[data-load-more]").click();
+  await statusIncludes("Retry loading");
+  assert.equal(await count(), 25);
+  malformed = false;
+  await page.locator("[data-load-more]").click();
+  await statusIncludes("Showing 25 of 25 people. The archive changed.");
+  assert.doesNotMatch(
+    await page.locator("[data-listing-status]").innerText(),
+    /Load more/,
+  );
+  assert(await page.locator("[data-load-more]").isHidden());
+  await page.unroute("**/people?*offset=*");
   // A publication changing between the Back document and its replayed batch
   // restarts at the top with a durable notice rather than a stale loading message.
   await goto("/people");
