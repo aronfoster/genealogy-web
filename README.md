@@ -8,6 +8,32 @@ First-party software uses the [MIT license](LICENSE). The
 [attribution record](src/genealogy/notices/ATTRIBUTION.txt) identifies the
 bundled libraries, fonts and statistical data and their respective terms.
 
+## Browsing people and sources
+
+Home, `/people` and `/api/people` start with the established family tree, including
+spouses and adopted children. Use `scope=tree_possible` to include people with a
+possible connection, `possible` for those people alone, or `all` to include other
+people in records. Possible connections are marked on cards. Changing the scope
+does not establish a relationship or change the underlying tree.
+
+People support `sort=name_asc` (default), `name_desc`, `birth_asc`, `birth_desc`,
+`death_asc` and `death_desc`. Year sorting uses the person's own accepted,
+normalized dates with a Gregorian or unspecified calendar. Within a year, exact
+dates precede approximate ones. Missing, conflicting, alternative, bounded,
+raw-only and unsupported dates sort last in either direction. Year ties use
+display name A–Z, then ID.
+
+`/sources` and `/api/sources` support `sort=title_asc` (default) and `title_desc`.
+The catalogue has no structured source date. Name and title sorts ignore case
+and break ties by ascending ID in both directions.
+
+The selected order applies to all matching rows in the current audience before
+pagination. Combine `q` with `scope` for people or `kind` for sources. API responses
+include `total`, numeric `next` and `previous` offsets and matching `next_url` and
+`previous_url` links. Links retain explicit sorts; an omitted sort uses the default.
+When there is no next or previous step, its offset and URL are null. Beyond the
+last page, `previous` still steps back by 25 (to a minimum of zero).
+
 ## Projection compatibility
 
 The compiler validates canonical schema version 1 and produces separate public

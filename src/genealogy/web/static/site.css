@@ -525,11 +525,13 @@ section {
 [data-listing-sentinel] { height: 1px; }
 [hidden] { display: none !important; }
 
-.source-filters { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto auto; align-items: end; gap: 1rem; }
+[data-listing] .hero { max-width: none; padding-bottom: 0; }
+.source-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1fr) auto auto; align-items: end; gap: 1rem; }
 .source-filters input, .source-filters select { box-sizing: border-box; width: 100%; min-width: 0; margin-top: .5rem; }
 .source-filters select { border: 1px solid #858c81; background: var(--surface); color: var(--ink); border-radius: 6px; padding: 13px; font: inherit; }
 .source-filters a { display: inline-flex; align-items: center; min-height: 44px; }
-@media (max-width: 800px) { .source-filters { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 1100px) { .source-filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1fr); } }
+@media (max-width: 880px) { .source-filters { grid-template-columns: minmax(0, 1fr); } }
 @media print { [data-source-filters], [data-listing-status] { display: none; } }
 
 /* Shared person/graph semantics. Uncertainty never changes a card's border. */

@@ -13,6 +13,13 @@ from psycopg import sql
 Audience = Literal["public", "family"]
 Record = dict[str, Any]
 
+PEOPLE_SCOPES = {
+    "tree": ["tree"],
+    "tree_possible": ["tree", "possible"],
+    "possible": ["possible"],
+    "all": [],
+}
+
 
 class Repository:
     def __init__(self, connection: Any, audience: Audience) -> None:
@@ -42,48 +49,98 @@ class Repository:
         )
 
     def search(self, query: str, offset: int, scope: str = "all") -> list[Record]:
+        # The owner picker still requests an unrestricted, name-ordered list.
+        return self.people_page(query, offset, scope, "name_asc")[0]
+
+    def people_page(
+        self, query: str, offset: int, scope: str, sort: str
+    ) -> tuple[list[Record], int]:
         # Every token must match authorized names/record names, dates or places.
         # No source prose, relationship text, private counts, or raw corpus query.
-        return self.rows(
-            """WITH subjects AS (
-              SELECT id AS person_id,id AS subject_id FROM {ns}.person
+        field, _, direction = sort.partition("_")
+        if field not in {"birth", "death", "name"} or direction not in {"asc", "desc"}:
+            raise ValueError("Invalid people sort")
+        order = "DESC" if direction == "desc" else "ASC"
+        params: tuple[Any, ...] = (scope, PEOPLE_SCOPES[scope], query.split())
+        years = ""
+        ordering = f"name {order}, id"
+        if field != "name":
+            # Only date sorts need an event scan, even on a generic plan.
+            # Use the person's own accepted year, never a record alias or alternative.
+            # Null out disputed years here: filtering groups with HAVING made
+            # PostgreSQL estimate one row and repeatedly scan all years per match.
+            years = """ LEFT JOIN (
+              SELECT person_id,
+                     CASE WHEN bool_and(category = 'assertions' AND d->>'normalized' IS NOT NULL
+                            AND coalesce(d->>'calendar','gregorian') = 'gregorian'
+                            AND coalesce(d->>'precision','exact') IN ('exact','about'))
+                         AND count(DISTINCT (d->>'normalized', coalesce(d->>'precision','exact'))) = 1
+                       THEN left(min(d->>'normalized'),4) END AS year,
+                     min(coalesce(d->>'precision','exact')) = 'about' AS approximate
+              FROM (
+                SELECT document->>'subject_id' AS person_id, category,
+                       document->'value'->'date' AS d
+                FROM {ns}.entity
+                WHERE category IN ('assertions','alternatives')
+                  AND document->>'assertion_type' = %s
+              ) events GROUP BY person_id
+            ) years ON years.person_id=matches.id"""
+            params += ("person." + field,)
+            ordering = f"year {order} NULLS LAST, (year IS NOT NULL AND approximate), name, id"
+        page = self.rows(
+            """WITH people AS (SELECT id, document FROM {ns}.person), subjects AS (
+              SELECT id AS person_id,id AS subject_id FROM people
               UNION
               SELECT p.id, CASE WHEN a.document->>'subject_id'=p.id
                 THEN a.document->'value'->>'other_id' ELSE a.document->>'subject_id' END
-              FROM {ns}.person p JOIN {ns}.assertion_subject s ON s.ref_id=p.id
+              FROM people p JOIN {ns}.assertion_subject s ON s.ref_id=p.id
               JOIN {ns}.assertion a ON a.id=s.assertion_id
               WHERE a.document->>'assertion_type'='identity.same_person'
             ), searchable AS (
-              SELECT p.id, coalesce(string_agg(
+              SELECT s.person_id AS id, coalesce(string_agg(
                 CASE WHEN e.document->>'assertion_type'='person.name'
                   THEN concat_ws(' ', e.document->'value'->>'raw',
                     e.document->'value'->>'normalized') ELSE concat_ws(' ',
                     e.document->'value'->'date'->>'raw',
                     e.document->'value'->'date'->>'normalized',
                     e.document->'value'->>'raw_place') END,' '),'') AS words
-              FROM {ns}.person p LEFT JOIN subjects s ON s.person_id=p.id
+              FROM subjects s
               LEFT JOIN {ns}.entity e ON e.document->>'subject_id'=s.subject_id
                 AND e.category IN ('assertions','alternatives')
-              GROUP BY p.id
-            ) SELECT p.document FROM {ns}.person p JOIN searchable s USING(id)
-            LEFT JOIN {ns}.assertion display
-              ON display.id=p.document->>'display_name_assertion_id'
-            WHERE (%s = 'all' OR p.document->>'family_scope' = 'tree')
-              AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[]) token
-                              WHERE strpos(lower(s.words),lower(token))=0)
-            ORDER BY lower(coalesce(display.document->'value'->>'raw','Name not yet established')),p.id
-            LIMIT 26 OFFSET %s""",
-            (scope, query.split(), offset),
-        )
+              GROUP BY s.person_id
+            ), matches AS (
+              SELECT p.id, p.document,
+                     lower(coalesce(display.document->'value'->>'raw','Name not yet established')) AS name
+              FROM people p JOIN searchable s USING(id)
+              LEFT JOIN {ns}.assertion display
+                ON display.id=p.document->>'display_name_assertion_id'
+              WHERE (%s = 'all' OR p.document->>'family_scope' = ANY(%s::text[]))
+                AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[]) token
+                                WHERE strpos(lower(s.words),lower(token))=0)
+            ) SELECT jsonb_build_object(
+              'total', (SELECT count(*) FROM matches),
+              'people', ARRAY(SELECT document FROM matches"""
+            + years
+            + " ORDER BY "
+            + ordering
+            + " LIMIT 26 OFFSET %s))",
+            (*params, offset),
+        )[0]
+        return page["people"], page["total"]
 
-    def sources(self, query: str, kind: str, offset: int) -> list[Record]:
+    def sources(self, query: str, kind: str, offset: int, sort: str = "title_asc") -> list[Record]:
+        if sort not in {"title_asc", "title_desc"}:
+            raise ValueError("Invalid source sort")
         # Bind kind twice: an empty value selects all types; otherwise require equality.
+        order = "DESC" if sort == "title_desc" else "ASC"
         return self.rows(
             """SELECT document FROM {ns}.source
             WHERE (%s = '' OR document->>'source_kind' = %s)
               AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[]) token
                 WHERE strpos(lower(document->>'title'),lower(token))=0)
-            ORDER BY lower(document->>'title'),id LIMIT 26 OFFSET %s""",
+            ORDER BY lower(document->>'title') """
+            + order
+            + ", id LIMIT 26 OFFSET %s",
             (kind, kind, query.split(), offset),
         )
 

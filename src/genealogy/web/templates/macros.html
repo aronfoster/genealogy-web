@@ -1,6 +1,7 @@
 {% from "person_indicators.html" import indicators %}
-{% macro person(p, tree=false) %}
+{% macro person(p, tree=false, listing=false) %}
 <article class="person-card"><div class="person-heading"><h3><a href="{{ record_url('family', p.id) if tree else profile_url(p) }}">{{ p.name }}</a></h3>{{ indicators(p) }}{% if p.kind != 'Person' %}<p class="eyebrow">{{ p.kind }}</p>{% endif %}</div>
+{% if listing and p.membership and p.membership.scope == 'possible' %}<p aria-hidden="true"><span class="badge alternatives">{{ p.membership.label }}</span></p>{% endif -%}
 {% if p.matched_names %}{% for n in p.matched_names %}<p class="muted">Matched {{ "record name" if n.record_name else "name" }}: <a href="{{ record_url('assertions', n.id) }}">{{ n.name }}</a>{% if n.status != 'Current conclusion' %} · {{ n.status }}{% endif %}</p>{% endfor %}
 {% else %}{% for n in (p.name_details | default([]) | rejectattr('name', 'equalto', p.name) | list)[:1] %}{% if n.name != p.name %}<p class="muted">{{ n.label }}: {{ n.name }}</p>{% endif %}{% endfor %}{% endif %}
 {% if p.name_context %}<p class="muted">{{ p.name_context }}</p>{% endif %}

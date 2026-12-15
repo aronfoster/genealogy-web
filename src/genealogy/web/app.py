@@ -36,7 +36,7 @@ from genealogy.portrait import MAX_BYTES, safe_png
 
 from .errors import NotFound
 from .presentation import Presenter
-from .repository import Audience, PostgresStore, Record
+from .repository import PEOPLE_SCOPES, Audience, PostgresStore, Record
 from .source_filters import SOURCE_KIND_LABELS, SOURCE_KINDS
 from .urls import record_url
 
@@ -50,6 +50,16 @@ TEMPLATES = Environment(
 
 
 TEMPLATES.globals.update(site_name="Family archive", admin_contact="the archive administrator")
+
+PEOPLE_SORTS = {
+    "name_asc": "Name A–Z",
+    "name_desc": "Name Z–A",
+    "birth_asc": "Birth year, earliest first",
+    "birth_desc": "Birth year, latest first",
+    "death_asc": "Death year, earliest first",
+    "death_desc": "Death year, latest first",
+}
+SOURCE_SORTS = {"title_asc": "Title A–Z", "title_desc": "Title Z–A"}
 
 
 def render(template: str, *, status: int = 200, **context: Any) -> HTMLResponse:
@@ -209,12 +219,17 @@ def create_app(
         rid = request.path_params.get("record_id", "")
         q = request.query_params.get("q", "").strip()
         kind = request.query_params.get("kind", "") if route == "sources" else ""
-        scope = request.query_params.get("scope", "tree") if route in {"home", "people"} else "tree"
+        people = route in {"home", "people"}
+        scope = request.query_params.get("scope", "tree") if people else "tree"
+        sorts = PEOPLE_SORTS if people else SOURCE_SORTS if route == "sources" else {}
+        sort = request.query_params.get("sort", next(iter(sorts), ""))
         offset_text = request.query_params.get("offset", "0")
         if (
             len(q) > 200
             or (kind and kind not in SOURCE_KINDS)
-            or scope not in {"tree", "all"}
+            or scope not in PEOPLE_SCOPES
+            or (people and len(request.query_params.getlist("scope")) > 1)
+            or (sorts and (sort not in sorts or len(request.query_params.getlist("sort")) > 1))
             or not offset_text.isascii()
             or not offset_text.isdigit()
             or len(offset_text) > 6
@@ -247,12 +262,13 @@ def create_app(
             with store.open(audience) as repository:
                 presenter = Presenter(repository, hosted_copies_enabled=bool(asset_url))
                 data: Record
-                if route in {"home", "people"}:
-                    rows = repository.search(q, offset, scope)
+                if people:
+                    rows, total = repository.people_page(q, offset, scope, sort)
                     data = {
                         "people": [presenter.browsing_card(r["id"], q) for r in rows[:25]],
                         "query": q,
                         "scope": scope,
+                        "total": total,
                         "next": offset + 25 if len(rows) > 25 else None,
                         "previous": max(0, offset - 25) if offset else None,
                     }
@@ -317,7 +333,7 @@ def create_app(
                     data = presenter.claim(claim)
                     title = data["label"]
                 elif route == "sources":
-                    rows = repository.sources(q, kind, offset)
+                    rows = repository.sources(q, kind, offset, sort)
                     counts = {r["value"]: r["count"] for r in repository.source_kind_counts(q)}
                     all_total = sum(counts.values())
                     if kind:
@@ -387,23 +403,33 @@ def create_app(
                     return RedirectResponse(url, status_code=303)
                 else:
                     raise NotFound
-                if route in {"home", "people", "sources"}:
-                    data.update(token=repository.listing_token(), audience=audience, offset=offset)
-                pagination = {}
-                for key in ("next", "previous"):
-                    if data.get(key) is not None:
-                        params = {"offset": data[key]}
-                        if route in {"home", "people", "sources"} and q:
-                            params["q"] = q
-                        if route == "sources" and kind:
-                            params["kind"] = kind
-                        if route in {"home", "people"}:
-                            params["scope"] = scope
-                        pagination[key] = "?" + urlencode(params)
-                if route == "sources":
+                params = {}
+                if sorts:
+                    data.update(
+                        token=repository.listing_token(),
+                        audience=audience,
+                        offset=offset,
+                        sort=sort,
+                    )
+                    if q:
+                        params["q"] = q
+                    if people:
+                        params["scope"] = scope
+                    elif kind:
+                        params["kind"] = kind
+                    # Already-open v5 loaders reject a newly introduced URL parameter.
+                    if "sort" in request.query_params:
+                        params["sort"] = sort
+                pagination = {
+                    key: "?" + urlencode({"offset": data[key], **params})
+                    for key in ("next", "previous")
+                    if data.get(key) is not None
+                }
+                if sorts:
+                    api_path = "/api/people" if people else "/api/sources"
                     for key in ("next", "previous"):
                         data[key + "_url"] = (
-                            "/api/sources" + pagination[key] if key in pagination else None
+                            api_path + pagination[key] if key in pagination else None
                         )
                 if api:
                     return JSONResponse(data)
@@ -417,6 +443,8 @@ def create_app(
                     public_fallback=getattr(request.state, "public_fallback", False),
                     public_document=True,
                     pagination=pagination,
+                    first_page="?" + urlencode(params),
+                    sort_options=sorts,
                     has_stories=route == "story" or repository.has_stories(),
                     feedback_url="/feedback?" + urlencode({"from": request.url.path})
                     if local_return(request.url.path)

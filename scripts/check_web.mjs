@@ -295,7 +295,9 @@ try {
         .getByLabel("Search names, dates or places")
         .fill(expected.query);
       await page.getByRole("button", { name: "Search", exact: true }).click();
-      await page.waitForURL("**/people?" + historicalQuery + "&scope=tree");
+      await page.waitForURL(
+        "**/people?" + historicalQuery + "&scope=tree&sort=name_asc",
+      );
       await page.locator(".person-card").first().waitFor();
       assert.equal(
         await page.locator(".person-card").count(),

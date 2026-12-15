@@ -16,7 +16,12 @@
   let displayOffset = initialOffset;
   let token = listing.dataset.listingToken;
   const sources = listing.dataset.listingKind === "sources";
-  let total = sources ? Number(listing.dataset.listingTotal) : null;
+  const readTotal = (node) => {
+    const raw = node.dataset.listingTotal;
+    return /^\d+$/.test(raw) ? Number(raw) : NaN;
+  };
+  let total = readTotal(listing);
+  if (!Number.isSafeInteger(total)) return;
   let next = listing.dataset.nextUrl;
   let offset = initialOffset;
   let pages = 1;
@@ -83,7 +88,9 @@
       count && displayOffset
         ? `${displayOffset + 1}–${displayOffset + count}`
         : count;
-    const summary = sources ? `Showing ${shown} of ${total} sources. ` : "";
+    const summary = ready
+      ? `Showing ${shown} of ${total} ${listing.dataset.listingKind}. `
+      : "";
     status.textContent =
       summary + (message || notice || (!next ? "End of results." : ""));
   };
@@ -102,6 +109,10 @@
       b = new URLSearchParams(base.search);
     a.delete("offset");
     b.delete("offset");
+    for (const params of [a, b]) {
+      if (!params.has("sort"))
+        params.set("sort", sources ? "title_asc" : "name_asc");
+    }
     if ((a.get("q") || "").trim() === (b.get("q") || "").trim()) {
       a.delete("q");
       b.delete("q");
@@ -170,34 +181,34 @@
       throw Error();
     }
     const resultToken = result.dataset.listingToken;
-    if (
-      !sources &&
-      (result.dataset.peopleScope !== listing.dataset.peopleScope ||
-        result.dataset.listingQuery !== listing.dataset.listingQuery)
-    )
-      throw Error();
     if (!new RegExp("^" + audience + ":[0-9a-f]{64}$").test(resultToken || ""))
       throw Error();
-    const resultTotal = sources ? Number(result.dataset.listingTotal) : null;
+    const resultTotal = readTotal(result);
     if (
-      sources &&
-      (result.dataset.listingQuery !== listing.dataset.listingQuery ||
-        result.dataset.sourceKind !== listing.dataset.sourceKind ||
-        !Number.isSafeInteger(resultTotal) ||
-        resultTotal < 0)
+      result.dataset.listingQuery !== listing.dataset.listingQuery ||
+      result.dataset.listingSort !== listing.dataset.listingSort ||
+      result.dataset.peopleScope !== listing.dataset.peopleScope ||
+      result.dataset.sourceKind !== listing.dataset.sourceKind ||
+      !Number.isSafeInteger(resultTotal) ||
+      (resultToken === token && resultTotal !== total)
     )
       throw Error();
     const rows = [...result.querySelectorAll(".cards > article")];
     const resultOffset = Number(result.dataset.listingOffset);
     const expectedOffset = Number(urlFor(url).searchParams.get("offset"));
-    if (rows.length > 25 || resultOffset !== expectedOffset) throw Error();
     const following = result.dataset.nextUrl;
+    const remaining = Math.max(0, resultTotal - expectedOffset);
+    const hasNextPage = remaining > 25;
+    if (
+      resultOffset !== expectedOffset ||
+      rows.length !== Math.min(25, remaining) ||
+      Boolean(following) !== hasNextPage
+    )
+      throw Error();
     if (
       following &&
       Number(urlFor(following).searchParams.get("offset")) !== resultOffset + 25
     )
-      throw Error();
-    if (sources && resultToken === token && resultTotal !== total)
       throw Error();
     return {
       rows,
@@ -206,7 +217,7 @@
       offset: resultOffset,
       total: resultTotal,
       filters: result.querySelector("[data-source-filters]"),
-      empty: result.querySelector("[data-source-empty]"),
+      info: result.querySelector("[data-listing-info]"),
     };
   };
   const rowKey = (row) => row.querySelector("h2 a, h3 a")?.getAttribute("href");
@@ -241,9 +252,14 @@
         );
         token = result.token;
         displayOffset = 0;
+        total = result.total;
+        listing.dataset.listingOffset = "0";
+        listing.dataset.listingTotal = String(total);
+        if (result.info)
+          listing
+            .querySelector("[data-listing-info]")
+            ?.replaceWith(document.importNode(result.info, true));
         if (sources) {
-          total = result.total;
-          listing.dataset.listingTotal = String(total);
           // Counts refresh from the applied query; preserve edits not yet submitted.
           const oldForm = listing.querySelector("[data-source-filters]");
           const focused = oldForm?.contains(document.activeElement)
@@ -253,37 +269,24 @@
             focused?.id === "q"
               ? [focused.selectionStart, focused.selectionEnd]
               : null;
-          for (const id of ["q", "kind"]) {
-            const oldControl = oldForm?.querySelector(`#${id}`);
-            const newControl = result.filters?.querySelector(`#${id}`);
-            if (!oldControl || !newControl) continue;
-            if (
-              id === "kind" &&
-              ![...newControl.options].some(
-                (option) => option.value === oldControl.value,
-              )
-            ) {
-              const option = oldControl.selectedOptions[0].cloneNode(true);
-              option.textContent = option.textContent.replace(
-                /\(\d+\)$/,
-                "(0)",
-              );
-              newControl.append(option);
-            }
-            newControl.value = oldControl.value;
+          const oldKind = oldForm?.querySelector("#kind");
+          const newKind = result.filters?.querySelector("#kind");
+          if (
+            oldKind &&
+            newKind &&
+            ![...newKind.options].some(
+              (option) => option.value === oldKind.value,
+            )
+          ) {
+            const option = oldKind.selectedOptions[0].cloneNode(true);
+            option.textContent = option.textContent.replace(/\(\d+\)$/, "(0)");
+            newKind.append(option);
           }
-          for (const [selector, node] of [
-            ["[data-source-filters]", result.filters],
-            ["[data-source-empty]", result.empty],
-          ]) {
-            if (node)
-              listing
-                .querySelector(selector)
-                ?.replaceWith(document.importNode(node, true));
-          }
+          if (result.filters)
+            oldForm?.replaceWith(document.importNode(result.filters, true));
           // Apply to the imported controls: cloning a select can restore its
           // original selected attribute instead of its unsubmitted selection.
-          for (const id of ["q", "kind"]) {
+          for (const id of ["q", "kind", "sort"]) {
             const oldControl = oldForm?.querySelector(`#${id}`);
             const control = listing.querySelector(
               `[data-source-filters] #${id}`,
@@ -302,8 +305,9 @@
         offset = 0;
         pages = 1;
         paused = true;
-        notice =
-          "The archive changed. Showing the first page; use Load more to continue.";
+        notice = next
+          ? "The archive changed. Showing the first page; use Load more to continue."
+          : "The archive changed. End of results.";
         resetUrl();
         window.scrollTo(0, 0);
         if (restoring) return false;
@@ -370,8 +374,7 @@
         saved.audience === listing.dataset.listingAudience &&
         Number.isInteger(count) &&
         count > 1 &&
-        count <= 20 &&
-        initialOffset === 0
+        count <= 20
       ) {
         restoring = true;
         listing.classList.add("listing-restoring");
@@ -486,7 +489,9 @@
     cancel();
     draw();
   });
-  window.addEventListener("pageshow", () => {
+  window.addEventListener("pageshow", (event) => {
+    // A cached document can retain submitted edits over its earlier results.
+    if (event.persisted) listing.querySelector('form[role="search"]')?.reset();
     if (!family) {
       resume();
     }

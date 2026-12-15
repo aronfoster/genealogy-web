@@ -1,12 +1,37 @@
 {% extends "base.html" %}{% from "macros.html" import person, claim, citation, relationships %}
 {% from "person_indicators.html" import indicators %}
-{% block scripts %}{% if view in ['home','people','sources'] and not public_fallback %}<script src="/static/listing.js?v=5" defer></script>{% endif %}{% endblock %}
+{% macro sort_control() %}
+<div><label for="sort">Sort by</label>
+<select id="sort" name="sort"{% if view != 'sources' %} aria-describedby="people-sort-hint"{% endif %}>
+{% for value, label in sort_options.items() %}<option value="{{ value }}"{% if value == data.sort %} selected{% endif %}>{{ label }}</option>{% endfor %}
+</select></div>
+{% endmacro %}
+{% macro result_status(rows, kind) %}
+<p role="status" aria-live="polite" data-listing-status>Showing {% if data.offset and rows %}{{ data.offset + 1 }}–{{ data.offset + (rows | length) }}{% else %}{{ rows | length }}{% endif %} of {{ data.total }} {{ kind }}.</p>
+{% endmacro %}
+{% block scripts %}{% if view in ['home','people','sources'] and not public_fallback %}<script src="/static/listing.js?v=7" defer></script>{% endif %}{% endblock %}
 {% block content %}
-{% if view in ['home','people','sources'] %}<div data-listing data-listing-token="{{ data.token }}" data-listing-audience="{{ data.audience }}" data-listing-offset="{{ data.offset }}" data-next-url="{{ pagination.next | default('') }}" data-listing-kind="{{ 'sources' if view == 'sources' else 'people' }}"{% if view == 'sources' %} data-listing-total="{{ data.total }}" data-listing-query="{{ data.query }}" data-source-kind="{{ data.kind }}"{% else %} data-people-scope="{{ data.scope }}" data-listing-query="{{ data.query }}"{% endif %}>{% endif %}
+{% if view in ['home','people','sources'] %}<div data-listing data-listing-token="{{ data.token }}" data-listing-audience="{{ data.audience }}" data-listing-offset="{{ data.offset }}" data-next-url="{{ pagination.next | default('') }}" data-listing-kind="{{ 'sources' if view == 'sources' else 'people' }}" data-listing-total="{{ data.total }}" data-listing-query="{{ data.query }}" data-listing-sort="{{ data.sort }}"{% if view == 'sources' %} data-source-kind="{{ data.kind }}"{% else %} data-people-scope="{{ data.scope }}"{% endif %}>{% endif %}
 {% if view in ['home','people'] %}
 <section class="hero"><p class="eyebrow">The {{ site_name }}</p><h1>{{ title }}</h1>{% if view == 'home' %}<p class="lede">Meet the people behind the names. Follow their families, read the records, and explore what we know—and what remains a question.</p>{% endif %}
-<form action="/people" method="get" role="search"><div class="source-filters"><div><label for="q">Search names, dates or places</label><input id="q" name="q" type="search" maxlength="200" value="{{ data.query }}" placeholder="Enter a name, year or place"></div><div><label for="scope">Show people</label><select id="scope" name="scope" aria-describedby="people-scope-hint"><option value="tree"{% if data.scope == "tree" %} selected{% endif %}>Family tree</option><option value="all"{% if data.scope == "all" %} selected{% endif %}>All people</option></select></div><button type="submit">Search</button><a href="/people" data-clear-filters>Reset filters</a></div><p id="people-scope-hint">Family tree includes relatives, spouses and adopted children. Choose All people to include other people mentioned in records.</p></form></section>
-{% if data.people %}<h2>People in the archive</h2><p>Names can recur across generations. Compare dates and records before choosing a person. <a href="/about#person-indicators">What the card symbols mean</a>.</p><div class="cards">{% for p in data.people %}{{ person(p) }}{% endfor %}</div>{% else %}<h2>No matching people</h2><p>Try another name, date or spelling, or choose All people.</p><div class="cards"></div>{% endif %}
+<form action="/people" method="get" role="search" autocomplete="off"><div class="source-filters">
+<div><label for="q">Search names, dates or places</label><input id="q" name="q" type="search" maxlength="200" value="{{ data.query }}" placeholder="Enter a name, year or place"></div>
+<div><label for="scope">Show people</label><select id="scope" name="scope" aria-describedby="people-scope-hint">
+<option value="tree"{% if data.scope == "tree" %} selected{% endif %}>Family tree</option>
+<option value="tree_possible"{% if data.scope == "tree_possible" %} selected{% endif %}>Family tree + possible connections</option>
+<option value="possible"{% if data.scope == "possible" %} selected{% endif %}>Possible connections only</option>
+<option value="all"{% if data.scope == "all" %} selected{% endif %}>All people</option></select></div>
+{{ sort_control() }}
+<button type="submit">Search</button><a href="/people" data-clear-filters>Reset filters</a></div>
+<p id="people-scope-hint">Family tree includes relatives, spouses and adopted children. Possible connections are unconfirmed. Choose All people to include other people mentioned in records.</p>
+<p class="muted" id="people-sort-hint">Year sorting includes approximate years after exact ones in the same year. Missing, disputed or unstructured dates come last.</p></form></section>
+{{ result_status(data.people, 'people') }}
+<div data-listing-info>
+{% if data.people %}<h2>People in the archive</h2><p>Names can recur across generations. Compare dates and records before choosing a person. <a href="/about#person-indicators">What the card symbols mean</a>.</p>
+{% elif data.total %}<h2>No more people on this page</h2><p><a href="{{ first_page }}">Return to the first page</a>.</p>
+{% else %}<h2>No matching people</h2><p>Try another name, date or spelling{% if data.scope != 'all' %}, or choose All people{% endif %}.</p>{% endif %}
+</div>
+<div class="cards">{% for p in data.people %}{{ person(p, listing=true) }}{% endfor %}</div>
 {% elif view in ['person','persona'] %}
 <div class="person-heading"><h1>{{ data.name }}</h1>{{ indicators(data) }}<p class="eyebrow">{{ data.kind }}</p></div>{% if data.name_context %}<p class="lede">{{ data.name_context }}</p>{% endif %}<div class="life">{% for d in data.dates %}<p>{{ d.label }}: {{ d.text }}{% if d.uncertain %} <span class="badge alternatives">{{ d.status }}</span>{% endif %}</p>{% endfor %}</div>
 {% macro field_sources(sources) -%}{% for s in sources %}<a href="{{ s.url }}">Source: {{ s.title }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{%- endmacro %}{% if data.favorite_color %}<p>Favorite color: {{ data.favorite_color }} {{ field_sources(data.favorite_color_sources) }}</p>{% endif %}{% if data.profile_photo %}<figure class="profile-portrait"><img src="{{ data.profile_photo.url }}" alt="Portrait of {{ data.name }}"{% if data.profile_photo.width %} width="{{ data.profile_photo.width }}" height="{{ data.profile_photo.height }}"{% endif %}><figcaption>{{ data.profile_photo.attribution }} {{ field_sources(data.profile_photo_sources) }}</figcaption></figure>{% endif %}{% if view == 'person' %}<p>{% if data.has_family %}<a class="button" href="{{ record_url('family', data.id) }}">Explore nearby family</a>{% else %}<a class="button" href="/people{% if not (data.membership and data.membership.scope == 'tree') %}?scope=all{% endif %}">Browse people in the archive</a>{% endif %}</p>{% else %}<p class="lede">A name on a particular record. Identity connections are research conclusions, shown separately below.</p>{{ citation(data.record_citation, heading_level=2) }}{% endif %}
@@ -23,12 +48,14 @@
 {{ relationships(data) }}{% if not data.groups and not data.uncertain and not data.other_connections %}<p>No relationships to display in this view.</p>{% endif %}
 {% elif view == 'assertion' %}<p class="eyebrow">A claim and its records</p><h1>{{ title }}</h1>{{ claim(data, true) }}
 {% elif view == 'sources' %}<p class="eyebrow">The evidence behind the stories</p><h1>{{ title }}</h1><p class="lede">Inspect citations, record subjects, and available source material.</p>
-<form action="/sources" method="get" role="search" data-source-filters>
-<div class="source-filters"><div><label for="q">Search source titles</label><input id="q" name="q" type="search" maxlength="200" value="{{ data.query }}" placeholder="Words in the source title"></div><div><label for="kind">Source type</label><select id="kind" name="kind" aria-describedby="source-type-hint"><option value="">All types ({{ data.all_total }})</option>{% for option in data.kinds %}<option value="{{ option.value }}"{% if data.kind == option.value %} selected{% endif %}>{{ option.label }} ({{ option.count }})</option>{% endfor %}</select></div><button type="submit">Apply filters</button><a href="/sources" data-clear-filters>Clear filters</a></div>
+<form action="/sources" method="get" role="search" autocomplete="off" data-source-filters>
+<div class="source-filters"><div><label for="q">Search source titles</label><input id="q" name="q" type="search" maxlength="200" value="{{ data.query }}" placeholder="Words in the source title"></div><div><label for="kind">Source type</label><select id="kind" name="kind" aria-describedby="source-type-hint"><option value="">All types ({{ data.all_total }})</option>{% for option in data.kinds %}<option value="{{ option.value }}"{% if data.kind == option.value %} selected{% endif %}>{{ option.label }} ({{ option.count }})</option>{% endfor %}</select></div>
+{{ sort_control() }}
+<button type="submit">Apply filters</button><a href="/sources" data-clear-filters>Clear filters</a></div>
 <p id="source-type-hint">Research notes often quote newspapers, census and probate records; search titles to find them.</p>
 </form>
-<p role="status" aria-live="polite" data-listing-status>Showing {% if data.offset and data.sources %}{{ data.offset + 1 }}–{{ data.offset + (data.sources | length) }}{% else %}{{ data.sources | length }}{% endif %} of {{ data.total }} sources.</p>
-<p data-source-empty{% if data.sources %} hidden{% endif %}>{% if data.total %}No more sources on this page. <a href="?{% if data.query %}q={{ data.query | urlencode }}&amp;{% endif %}{% if data.kind %}kind={{ data.kind | urlencode }}{% endif %}">Return to the first page</a>.{% else %}No sources{% if data.query %} match “{{ data.query }}”{% endif %}{% if data.kind %} in {{ data.kind_label }}{% endif %}. <a href="/sources">Clear filters</a>.{% endif %}</p>
+{{ result_status(data.sources, 'sources') }}
+<p data-listing-info data-source-empty{% if data.sources %} hidden{% endif %}>{% if data.total %}No more sources on this page. <a href="{{ first_page }}">Return to the first page</a>.{% else %}No sources{% if data.query %} match “{{ data.query }}”{% endif %}{% if data.kind %} in {{ data.kind_label }}{% endif %}. <a href="/sources">Clear filters</a>.{% endif %}</p>
 <div class="cards">{% for s in data.sources %}<article class="person-card"><p class="eyebrow">{{ source_kind_labels[s.source_kind] }}</p><h2><a href="{{ record_url('sources', s.id) }}">{{ s.title }}</a></h2>{% if s.reader_description %}<p>{{ s.reader_description }}</p>{% endif %}</article>{% endfor %}</div>
 {% elif view == 'source' %}
 <p class="eyebrow">{{ source_kind_labels.get(data.source_kind, "Source") }}</p><h1>{{ title }}</h1>
@@ -39,7 +66,7 @@
 {% if data.assets %}<section><h2>Site-held source material</h2>{% for a in data.assets %}<article class="person-card" id="{{ a.id }}"><h3>{{ a.label }}</h3><p>{{ a.media_type }}</p>{% if a.can_open %}<a class="button" href="{{ a.url or record_url('assets', a.id) }}">Open site-hosted copy — {{ a.label }}</a>{% else %}<p>Source material is not embedded here.</p>{% if not a.bytes_available %}<p>Redistribution permission has not been established.</p>{% endif %}{% endif %}</article>{% endfor %}</section>{% endif %}{% endif %}
 
 {% if view in ['home','people','sources'] %}
-<div data-listing-controls hidden><button type="button" data-load-more>Load more</button>{% if view != 'sources' %}<p role="status" aria-live="polite" data-listing-status></p>{% endif %}<div data-listing-sentinel aria-hidden="true"></div></div>
+<div data-listing-controls hidden><button type="button" data-load-more>Load more</button><div data-listing-sentinel aria-hidden="true"></div></div>
 {% endif %}
 {% if pagination %}<nav class="pagination" aria-label="Pages">{% if pagination.previous %}<a class="button" href="{{ pagination.previous }}">Previous page</a>{% endif %}{% if pagination.next %}<a class="button" href="{{ pagination.next }}">Next page</a>{% endif %}</nav>{% endif %}
 {% if view in ['home','people','sources'] %}</div>{% endif %}
