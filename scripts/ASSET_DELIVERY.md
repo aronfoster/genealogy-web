@@ -54,6 +54,26 @@ investigation. Success means the host verified a generation-bound download
 and installed the source configuration. Record the rotation deadline and
 use the installation's normal approved updater for delivery and deployment.
 
+### Lost SSH responses
+
+The workstation waits up to ten minutes per SSH call. If the call times out,
+the generic command or provider error can appear while the host still holds
+its operation locks. A missing response leaves the outcome unknown. Wait
+for the host operation to finish. Do not delete locks, remove the staged
+key or start the updater. Retry without `--grant` to finish an existing
+binding without another IAM write. An absent binding during preparation
+requires confirming that the first operation has ended and that access
+is still authorized before attempting a grant.
+
+### Installed adapter
+
+This command targets installations with a separate operator checkout.
+The reader wheel does not install the host adapter. Review the adapter blob
+before pinning it. Its `source_failure` maps 401 and 403 to errors starting
+with `Private asset authentication failed` and `Private asset permission denied`.
+Only those errors allow a bounded retry. Check those mappings when the
+adapter changes. Unknown errors stop the download without publishing the source.
+
 ## Tests
 
 Run `python -m pytest tests/test_resume_asset_delivery.py` with the locked

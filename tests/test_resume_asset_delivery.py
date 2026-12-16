@@ -577,3 +577,167 @@ def test_multi_object_inventory():
         check(items=objects, nextPageToken="more")
     with pytest.raises(setup.Stop):
         check(items=objects + objects[:1])
+
+
+@pytest.mark.parametrize(
+    "fault,expected_phase",
+    [
+        ("none", "inventory"),
+        ("wrong-blob", "host"),
+        ("wrong-directory-mode", "host"),
+        ("other-current", "release"),
+        ("pending", "release"),
+        ("split", "release"),
+        ("operation", "release"),
+        ("mismatched-config", "release"),
+        ("wrong-host", "host"),
+        ("busy", "host"),
+        ("missing-asset", "inventory"),
+    ],
+)
+def test_host_run_with_installed_layout(tmp_path, monkeypatch, fault, expected_phase):
+    """Use real paths and the receiver's lock order with a simulated root and adapter."""
+    base = tmp_path / "operator"
+    state = base / "provision/updates"
+    state.mkdir(parents=True)
+    base.chmod(0o755 if fault == "wrong-directory-mode" else 0o700)
+    root = tmp_path / "service"
+    job = dict(
+        Q,
+        action="prepare",
+        runtime_commit="c" * 40,
+        corpus_commit="d" * 40,
+        domain="example.invalid",
+        build_year=2001,
+        installed=3,
+    )
+    release = root / "releases" / job["runtime_commit"]
+    scripts = release / "checkout/scripts"
+    scripts.mkdir(mode=0o700, parents=True)
+    for path in (root, base / "provision", release / "checkout"):
+        path.chmod(0o700)
+    (root / "current").symlink_to(root if fault == "other-current" else release)
+    (base / "config.json").write_text(
+        json.dumps(dict(job, build_year=2000) if fault == "mismatched-config" else job)
+    )
+    (release / "release.json").write_text(json.dumps(job))
+    (root / "operation.json").write_text(
+        json.dumps(
+            dict(
+                runtime_commit=job["runtime_commit"],
+                phase="unfinished"
+                if fault == "operation"
+                else "locally_ready_live_acceptance_pending",
+            )
+        )
+    )
+    (state / "pending.json").write_text(
+        json.dumps(dict(phase="started" if fault == "pending" else "completed"))
+    )
+    if fault == "split":
+        (state / "split-pending.json").touch()
+    raw = b"# synthetic adapter\n"
+    (scripts / "private_assets.py").write_bytes(raw)
+    job["adapter"] = (
+        "f" * 40
+        if fault == "wrong-blob"
+        else hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+    )
+
+    events = []
+
+    def lock(path):
+        if fault == "busy":
+            raise ValueError("busy")
+        events.append(path)
+        return nullcontext()
+
+    stub = SimpleNamespace(
+        audit=lambda corpus, assets: dict(
+            status="completed", verified=2 if fault == "missing-asset" else 3
+        )
+    )
+    core = SimpleNamespace(locked=lock, private_read=Path.read_bytes)
+    monkeypatch.setitem(sys.modules, "private_assets", stub)
+    monkeypatch.setitem(sys.modules, "provisioning", SimpleNamespace(core=core))
+    monkeypatch.setitem(sys.modules, "provisioning.core", core)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(receiver, "BASE", base)
+    monkeypatch.setattr(receiver, "ROOT", root)
+    monkeypatch.setattr(receiver, "ASSETS", tmp_path / "assets")
+    monkeypatch.setattr(receiver, "phase", "host")
+    monkeypatch.setattr(receiver, "isolation", lambda q: events.append("isolated"))
+    monkeypatch.setattr(receiver, "receive", lambda *a: events.append("received"))
+    # Simulate effective uid and ownership without changing the runner's uid or umask.
+    monkeypatch.setattr(
+        receiver, "os", SimpleNamespace(geteuid=lambda: 0, umask=lambda _: None, path=os.path)
+    )
+    monkeypatch.setattr(
+        receiver,
+        "socket",
+        SimpleNamespace(gethostname=lambda: "other" if fault == "wrong-host" else Q["instance"]),
+    )
+    real_lstat = Path.lstat
+
+    def owned(path):
+        info = real_lstat(path)
+        return (
+            SimpleNamespace(st_mode=info.st_mode, st_uid=0)
+            if path.is_relative_to(tmp_path)
+            else info
+        )
+
+    monkeypatch.setattr(Path, "lstat", owned)
+    with pytest.raises(ValueError) if fault != "none" else nullcontext():
+        receiver.run(job)
+    assert receiver.phase == expected_phase
+    if fault == "none":
+        assert events == [
+            base / "provision/operation.lock",
+            root / "deploy.lock",
+            "isolated",
+            "received",
+        ]
+    else:
+        assert "received" not in events
+
+
+@pytest.mark.parametrize(
+    "result,code,error",
+    [
+        (b'{"stop":"download"}', 1, "Host stopped at download"),
+        (b'{"stop":"unexpected detail"}', 1, "Host did not confirm"),
+        (b'{"ok":"install"}', 1, "Host did not confirm"),
+        (b'{"ok":"prepare"}', 0, "Host did not confirm"),
+        (b"", 1, "No response"),
+        (b'{"ok":"install"}', 0, None),
+    ],
+)
+def test_host_reply(monkeypatch, result, code, error):
+    reply = SimpleNamespace(stdout=result, returncode=code)
+    monkeypatch.setattr(setup.subprocess, "run", lambda *a, **kw: reply)
+    with pytest.raises(setup.Stop, match=error) if error else nullcontext():
+        setup.host("# stub", dict(Q, runtime_commit="c" * 40), "install")
+
+
+def test_host_install_timeout_never_retries_ssh_or_grant(env, monkeypatch):
+    api, remote, _ = env
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append("ssh")
+        raise setup.subprocess.TimeoutExpired(cmd="ssh", timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(setup.subprocess, "run", timeout)
+
+    def interrupted(job, action):
+        if action == "prepare":
+            remote(job, action)
+        else:
+            setup.host("# stub", dict(job, runtime_commit="c" * 40), action)
+
+    with pytest.raises((setup.subprocess.TimeoutExpired, setup.Stop)):
+        setup.resume(api, interrupted, Q, BATCH, EXPECTED, True)
+    assert calls == ["ssh"] and api.writes == 1
+    setup.resume(api, remote, Q, BATCH, EXPECTED, False)
+    assert api.writes == 1
