@@ -334,14 +334,20 @@ def test_launcher_and_legacy_approval(sample, monkeypatch):
         with pytest.raises(ValueError):
             instance.sources(config, authority, {}, 2)
 
-    module = SimpleNamespace(Controller=Registration, main=issue, read=lambda _: anchors)
+    monkeypatch.setattr("release_documents.read", lambda _: anchors)
+    module = SimpleNamespace(Controller=Registration, main=issue)
     monkeypatch.setitem(sys.modules, "split_registration", module)
     admission.main()
     assert module.Controller is Registration
 
 
 @pytest.fixture
-def handoff(tmp_path):
+def review_inputs():
+    return {}
+
+
+@pytest.fixture
+def handoff(tmp_path, review_inputs):
     import release_review
 
     key = Ed25519PrivateKey.generate()
@@ -387,6 +393,8 @@ def handoff(tmp_path):
             f"event={run['event']}&head_sha={run['head_sha']}&per_page=100"
         )
         api[path] = dict(total_count=1, workflow_runs=[run])
+
+    review_inputs.update(register=register, request=request)
 
     def invoke(mode, get=api.__getitem__):
         return release_review.review(get, register, "data", request, mode)
@@ -562,7 +570,7 @@ def test_review_cli_reads_explicit_register(tmp_path, monkeypatch, capsys):
         assert api == "example/site" and role == "software" and mode == "prepare"
         return {"unsigned": True}
 
-    monkeypatch.setitem(sys.modules, "split_registration", SimpleNamespace(read=read))
+    monkeypatch.setattr(release_review, "read", read)
     monkeypatch.setattr(release_review, "github", lambda repo: repo)
     monkeypatch.setattr(release_review, "review", check)
     monkeypatch.setattr(
@@ -580,7 +588,7 @@ def test_review_cli_rejects_bad_register_before_read(options, monkeypatch):
     import release_review
 
     monkeypatch.setattr(sys, "argv", ["release_review", "prepare", "software", "request", *options])
-    monkeypatch.setitem(sys.modules, "split_registration", SimpleNamespace(read=pytest.fail))
+    monkeypatch.setattr(release_review, "read", pytest.fail)
     with pytest.raises(SystemExit) as error:
         release_review.main()
     assert error.value.code == 2
@@ -603,3 +611,218 @@ def test_premerge_rejects_postmerge_entry(handoff, mode):
     entry["commit"] = "0" * 40
     with pytest.raises(ValueError, match="release evidence mismatch"):
         invoke(mode)
+
+
+@pytest.fixture
+def installed(tmp_path):
+    import hashlib
+    import os
+    import shutil
+    import subprocess
+    import sysconfig
+    import venv
+    from pathlib import Path
+
+    import release_tools
+    import resume_asset_delivery as loader
+
+    import genealogy
+
+    site = Path(sysconfig.get_path("purelib"))
+    package = site / "genealogy"
+    if not Path(genealogy.__file__).is_relative_to(package):
+        if os.environ.get("REQUIRE_INSTALLED_WHEEL") == "1":
+            pytest.fail("Expected installed wheel")
+        pytest.skip("Requires installed wheel")
+    pin = loader.package_digest(package)
+    scripts = Path(release_tools.__file__).parent
+    root = tmp_path / "installation"
+    venv.EnvBuilder(with_pip=False).create(root)
+    python = root / "bin/python"
+    lib = Path(
+        check_output(
+            [python, "-I", "-c", "import sysconfig;print(sysconfig.get_path('purelib'))"], text=True
+        ).strip()
+    )
+    # Use locked third-party dependencies, with our own disposable wheel copy first.
+    (lib / "dependencies.pth").write_text(str(site) + "\n")
+    shutil.copytree(package, lib / "genealogy", ignore=shutil.ignore_patterns("__pycache__"))
+    for module in ("release_tools", "resume_asset_delivery"):
+        shutil.copyfile(scripts / (module + ".py"), lib / (module + ".py"))
+    (tmp_path / "split_registration.py").write_text("raise AssertionError")
+    (tmp_path / "release_documents.py").write_text("raise AssertionError")
+
+    def install(role):
+        directory = root / role
+        directory.mkdir(mode=0o700)
+        manifest = hashlib.sha256()
+        for name in release_tools.ROLES[role]:
+            file = directory / (name + ".py")
+            shutil.copyfile(scripts / file.name, file)
+            file.chmod(0o600)
+            manifest.update(
+                f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n".encode()
+            )
+
+        def run(*args, success=True, installation_error=False):
+            result = subprocess.run(
+                [
+                    python,
+                    "-I",
+                    "-B",
+                    "-m",
+                    "release_tools",
+                    role,
+                    directory,
+                    manifest.hexdigest(),
+                    pin,
+                    *args,
+                ],
+                cwd=tmp_path,
+                env={"PYTHONPATH": str(tmp_path), "PATH": str(tmp_path)},
+                capture_output=True,
+                timeout=60,
+            )
+            if success:
+                assert result.returncode == 0, result.stderr
+            else:
+                assert result.returncode == 2 and not result.stdout
+                expected = (
+                    b"Release installation check failed"
+                    if installation_error
+                    else (
+                        b"Release review failed" if role == "review" else b"Owner approval failed"
+                    )
+                )
+                assert expected in result.stderr
+                assert b"Traceback" not in result.stderr and b"private-marker" not in result.stderr
+            return result.stdout
+
+        return run, directory, lib / "genealogy"
+
+    return install
+
+
+def protected(path, data):
+    path.write_bytes(data)
+    path.chmod(0o600)
+    return path
+
+
+def test_installed_review(installed, handoff, review_inputs, tmp_path):
+    import json
+
+    _, finish, key, entry, api = handoff
+    run, directory, package = installed("review")
+    assert not (directory / "release_owner.py").exists()
+    gh = tmp_path / "gh"
+    gh.write_text(f"""#!{sys.executable} -I
+import json,sys
+assert sys.argv[1:6] == ['api','--hostname','github.com','--method','GET']
+assert sys.argv[6].startswith('repos/example/review/')
+with open('api.json') as f:
+    print(json.dumps(json.load(f)[sys.argv[6].removeprefix('repos/example/review/')]))
+""")
+    gh.chmod(0o700)
+    register = protected(tmp_path / "register", admission.encode(review_inputs["register"]))
+    request = tmp_path / "request"
+    review_inputs["request"]["padding"] = "a" * 70000
+
+    def check(mode):
+        protected(tmp_path / "api.json", admission.encode(api))
+        protected(request, admission.encode(review_inputs["request"]))
+        return json.loads(run(mode, "data", request, "--register", register))
+
+    prepared = check("prepare")
+    assert prepared["unsigned"]
+    entry["signature"] = key.sign(bytes.fromhex(prepared["message_hex"])).hex()
+    assert check("before")["mode"] == "before"
+    finish()
+    assert check("after")["main"] == entry["commit"]
+    args = ("after", "data", request, "--register", register)
+    gh.write_text(
+        f"#!{sys.executable} -I\nimport sys\nopen('called','w').close()\nsys.exit('private-marker')\n"
+    )
+    called = tmp_path / "called"
+    run(*args, success=False)
+    assert called.exists()
+    called.unlink()
+    for raw in (b'{"a":1,"a":2}', b"[]", b'{"k":NaN}', b"private-marker", b" " * 4194305):
+        protected(request, raw)
+        run(*args, success=False)
+        assert not called.exists()
+    protected(request, admission.encode(review_inputs["request"]))
+    request.chmod(0o644)
+    run(*args, success=False)
+    assert not called.exists()
+    request.chmod(0o600)
+    gh.unlink()
+    run(*args, success=False)
+    module = directory / "release_review.py"
+    original = module.read_bytes()
+    poison = b"raise SystemExit(0)"
+    module.write_bytes(poison)
+    run(*args, success=False, installation_error=True)
+    module.write_bytes(original)
+    init = package / "__init__.py"
+    original = init.read_bytes()
+    init.write_bytes(poison)
+    run(*args, success=False, installation_error=True)
+    init.write_bytes(original)
+    (directory / "release_documents.py").unlink()
+    run(*args, success=False, installation_error=True)
+
+
+def test_installed_owner(installed, tmp_path):
+    import hashlib
+    import json
+
+    from genealogy.model import canonical_bytes
+
+    run, directory, _ = installed("approve")
+    assert not (directory / "release_review.py").exists()
+    key = Ed25519PrivateKey.generate()
+    secret = protected(tmp_path / "owner", key.private_bytes_raw())
+    raw = canonical_bytes({"example": "café"})
+    request = protected(tmp_path / "request", raw)
+    output = tmp_path / "approval"
+
+    def sign(data=raw, success=False):
+        run(
+            "--owner-key",
+            secret,
+            "--request",
+            request,
+            "--approval",
+            output,
+            "--reviewed-sha256",
+            hashlib.sha256(data).hexdigest(),
+            success=success,
+        )
+
+    sign(b"different")
+    for malformed in (raw.rstrip(), b'{"a":1,"a":2}\n', b"[]\n", b'{"a":Infinity}\n'):
+        protected(request, malformed)
+        sign(malformed)
+    protected(request, raw)
+    secret.chmod(0o644)
+    sign()
+    secret.chmod(0o600)
+    link = tmp_path / "alias"
+    link.symlink_to(secret)
+    secret, link = link, secret
+    sign()
+    secret, link = link, secret
+    assert not output.exists()
+    sign(success=True)
+    approval = json.loads(output.read_bytes())
+    assert approval["request"] == json.loads(raw)
+    assert output.read_bytes() == canonical_bytes(approval)
+    assert output.stat().st_mode & 0o777 == 0o600
+    key.public_key().verify(
+        bytes.fromhex(approval["signature"]), b"genealogy/split-owner-approval/v1\0" + raw
+    )
+    sign(success=True)
+    protected(output, b"private-marker")
+    sign()
+    assert output.read_bytes() == b"private-marker"

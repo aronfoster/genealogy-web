@@ -78,12 +78,14 @@ def check_root(root: Path) -> None:
     check_owner(root)
 
 
-def verify_tools(directory: Path, expected: str) -> dict[str, bytes]:
+def verify_tools(
+    directory: Path, expected: str, *, files: tuple[str, ...] = FILES
+) -> dict[str, bytes]:
     check_root(directory.parent)
     check_owner(directory)
     sources = {}
     manifest = hashlib.sha256()
-    for name in FILES:
+    for name in files:
         path = directory / (name + ".py")
         check(path.resolve(strict=True) == path and path.is_file(), "Unsafe tool path")
         check_owner(path)
@@ -110,9 +112,15 @@ def package_digest(root: Path) -> str:
     return manifest.hexdigest()
 
 
-def load_tools(directory: Path, sources: dict[str, bytes], package_pin: str) -> None:
+def load_tools(
+    directory: Path,
+    sources: dict[str, bytes],
+    package_pin: str,
+    *,
+    modules: tuple[str, ...] = MODULES,
+) -> None:
     check(
-        sys.flags.isolated and not set(MODULES).intersection(sys.modules),
+        sys.flags.isolated and not set(modules).intersection(sys.modules),
         "Need a clean isolated interpreter",
     )
     check(
@@ -131,7 +139,7 @@ def load_tools(directory: Path, sources: dict[str, bytes], package_pin: str) -> 
     # Ignore existing .pyc files in the operator environment.
     sys.dont_write_bytecode = True
     sys.pycache_prefix = str(Path(os.devnull) / "no-cache")
-    for name in MODULES:
+    for name in modules:
         module = ModuleType(name)
         module.__file__ = str(directory / (name + ".py"))
         sys.modules[name] = module

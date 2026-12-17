@@ -257,10 +257,12 @@ def admitted_controller(controller: type[Any], read_anchors: Callable[[], Doc]) 
 
 def main() -> None:
     """Dedicated process using the installed, independently trusted registration CLI."""
+    from release_documents import read
+
     registration: Any = importlib.import_module("split_registration")
     original = registration.Controller
     registration.Controller = admitted_controller(
-        original, lambda: registration.read(Path("/etc/genealogy/accepted-release.json"))
+        original, lambda: read(Path("/etc/genealogy/accepted-release.json"))
     )
     try:
         registration.main()

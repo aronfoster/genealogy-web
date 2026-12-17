@@ -108,17 +108,105 @@ checks, restage against the new tips and obtain fresh owner approval.
    the verified tree with the installation evidence. The repository anchor
    stores a commit ID, while `accepted_recovery` stores a commit and tree.
 
+## Separate review and owner installations
+
+These two roles run independently without registration or a private checkout.
+Use different protected Linux environments. Neither gets an issuance key.
+The reviewer uses a trusted read-only `gh` on a fixed PATH. The owner uses
+only a separate approval key. Neither reads site settings. Keep inputs and
+outputs in private directories outside both checkouts and the installation.
+
+Install the locked dependencies and reviewed non-editable public wheel in
+each dedicated environment. Install `release_tools.py` and
+`resume_asset_delivery.py` in its site-packages as trusted bootstrap code.
+The latter supplies only the existing verified loader. Never run archive
+setup for this procedure. Independently authenticate both bootstrap files,
+interpreter, startup files, caches and dependencies before invocation.
+Keep the installation and ancestors immutable to candidates and the site.
+Changing the shared loader changes its digest for future installations.
+
+Copy only the selected row of .py files to a separate absolute directory
+`TOOLS` outside the import path, owned by root or the operator, with no
+group or other writes. Preserve this order for the manifest.
+
+| Role | Files |
+| --- | --- |
+| review | operation_files.py release_documents.py operator_settings.py release_admission.py release_review.py |
+| approve | operation_files.py release_documents.py asset_transfer.py release_owner.py |
+
+Derive independent pins from approved reference artifacts, never from
+the proposed installation. In Bash set `FILES` to the space-separated row
+above and `REFERENCE_PACKAGE` to the unpacked wheel's genealogy directory.
+
+```bash
+set -euo pipefail
+export LC_ALL=C
+TOOLS_SHA256=$(cd scripts && sha256sum $FILES | sha256sum | cut -d' ' -f1)
+PACKAGE_SHA256=$(
+  cd "$REFERENCE_PACKAGE"
+  find . -type f ! -path '*/__pycache__/*' -printf '%P\0' |
+    sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+)
+```
+
+Use the trusted environment's absolute `PYTHON` outside the checkout.
+For review define this shell function with the review pins.
+
+```sh
+release_review() {
+  "$PYTHON" -I -B -m release_tools review "$TOOLS" "$TOOLS_SHA256" "$PACKAGE_SHA256" "$@"
+}
+```
+
+On the separate owner machine use the approve pins. Independently inspect
+the entire canonical request, including the admission evidence, then bind
+its exact SHA-256 including the final newline. Only after explicit approval
+use the following command with private files owned by the operator (0600).
+
+```sh
+"$PYTHON" -I -B -m release_tools approve "$TOOLS" "$TOOLS_SHA256" "$PACKAGE_SHA256" \
+  --request "$REQUEST" --reviewed-sha256 "$REVIEWED_SHA256" \
+  --owner-key "$OWNER_KEY" --approval "$APPROVAL"
+```
+
+An identical retry is safe. A conflicting output stops the command.
+This produces the registration owner envelope only. The controller must
+still independently verify the request, signature, enrollment and evidence.
+
+## Remaining installation dependencies
+
+* **Isolated controller.** Install release_documents and operation_files
+  alongside release_admission. Propose and issue still import
+  split_registration.Controller and its CLI. Staging (split_staging)
+  and registration need candidate, check_split_projection, record_ci,
+  publication_process, private_assets, provisioning.core, split_proof,
+  split_records, split_compatibility, split_slots and updater_bootstrap.
+  Compatibility reaches split_gateway and backup. Registration uses
+  split_issuer for evidence collection and sealing, split_receipts for
+  registration and verification, and split_bundle for signed delivery.
+  The bundle also imports deploy. Keep all signing access confined to the
+  approved off-host admission process, including during retries.
+* **Host admin.** split_update receives via split_bundle and checks
+  split_receipts, split_policy and split_slots. It still needs backup,
+  deploy, provisioning.core and an accepted admin package with canonical
+  serialization and strict JSON. Slot helpers also import the updater
+  and projection checks. Use verification keys only. The serving reader
+  needs neither this toolchain nor access to protected installation files.
+
+Keep existing copies until pinned adoption and restore are independently
+proven. Installed command tests cannot establish release eligibility.
+
 ## Read-only review command
 
-Use a trusted off-host reader with the installed admission and registration
-modules, a trusted GitHub CLI authenticated for read-only access to the
+Use a trusted off-host reader with the review installation above, a trusted GitHub CLI authenticated for read-only access to the
 selected repository on github.com, and private input and output files.
 **Never run from a checkout under review.** Treat any error as a stop.
 The reader needs no signing keys. Set `REGISTER` in the trusted operator
 environment to the normalized absolute path of the independently authenticated,
 current register. Keep this choice outside the request and candidate control.
 Path validation alone cannot establish authenticity. Use the installed
-operator settings helper and the registration module's protected reader.
+path validator and protected release document reader (0600, strict JSON,
+up to 4 MiB).
 The API host stays pinned to github.com.
 
 Prepare a private JSON request with these fields.
@@ -137,7 +225,7 @@ Use data in place of software for the records source.
 
 ```sh
 umask 077
-python -I -m release_review prepare software request.json --register "$REGISTER" > unsigned.json
+release_review prepare software request.json --register "$REGISTER" > unsigned.json
 ```
 
 This dry run checks history, the approved route and current PR. The
@@ -145,12 +233,12 @@ reviewer independently checks the exact change and confirms that decoded
 `message_hex` equals `DOMAIN + encode(payload)`. Only the separate review
 authority signs those bytes while the PR remains open. Preserve the signed
 entry privately and put its hex signature in `entry.signature`. Run
-`python -I -m release_review before software request.json --register "$REGISTER"` immediately
+`release_review before software request.json --register "$REGISTER"` immediately
 before the separately authorized owner merge. If anything changes, stop
 and refresh the evidence while the PR is still open.
 
 Add the actual merge as `entry.commit` and fill in push run and attempt
-numbers. Run `python -I -m release_review after software request.json --register "$REGISTER"`
+numbers. Run `release_review after software request.json --register "$REGISTER"`
 while that merge is still main. This verifies the full source chain,
 owner, signed payload, actual parents and tree, and push checks. A later
 tip requires reconciliation of every intervening entry. Missing signatures
