@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "project": "synthetic-project",
+  "region": "us-west1",
+  "zone": "us-west1-b",
+  "instance": "workshop",
+  "domain": "workshop.example.invalid",
+  "runtime_sa": "workshop-web@synthetic-project.iam.gserviceaccount.com",
+  "reader_account": "workshop-reader",
+  "reader_role": "workshopReader",
+  "release_root": "/opt/workshop/releases-root",
+  "asset_root": "/mnt/workshop/originals",
+  "data_mount": "/mnt/workshop",
+  "operator_dir": "/opt/workshop/operator",
+  "asset_source": "/opt/workshop/operator/source.json",
+  "reader_key": "/opt/workshop/operator/reader.json",
+  "reader_pin": "/opt/workshop/operator/pin.json",
+  "web_environment": "/opt/workshop/operator/web.env",
+  "database_service": "/opt/workshop/operator/db.conf"
+}
