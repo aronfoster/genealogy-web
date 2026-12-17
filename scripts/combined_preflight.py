@@ -16,6 +16,14 @@ from typing import Any
 import backup_archive
 from operation_files import Stop, no_links, read_json
 
+SPLIT_STATE_NAMES = (
+    "split-installation.json",
+    "split-authority",
+    "split-pending.json",
+    "split-receipt.json",
+    "split-deliveries",
+)
+
 
 def held_lock(path: Path, fd: int) -> None:
     """Require the inherited open file description to already own the lock.
@@ -45,20 +53,14 @@ def held_lock(path: Path, fd: int) -> None:
 def legacy_state(state: Path, *, host: bool) -> None:
     """Inspect existing protected state in place. Never create or migrate it."""
     no_links(state)
-    info = state.stat()
+    info = state.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
         or info.st_uid != os.geteuid()
         or stat.S_IMODE(info.st_mode) != 0o700
     ):
         raise Stop("Unsafe updater state")
-    for name in (
-        "split-installation.json",
-        "split-authority",
-        "split-pending.json",
-        "split-receipt.json",
-        "split-deliveries",
-    ):
+    for name in SPLIT_STATE_NAMES:
         if os.path.lexists(state / name):
             raise Stop("Existing split state requires reconciliation")
     pending = state / "pending.json"

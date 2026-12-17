@@ -71,3 +71,30 @@ def test_unfinished_or_enrolled(tmp_path):
     (tmp_path / "split-installation.json").symlink_to("missing")
     with pytest.raises(Stop):
         legacy_state(tmp_path, host=True)
+
+
+@pytest.mark.parametrize("payload", [b"[]", b"null"])
+def test_host_rejects_non_object_journal(tmp_path, payload):
+    pending = tmp_path / "pending.json"
+    pending.write_bytes(payload)
+    pending.chmod(0o600)
+    with pytest.raises(Stop, match="Invalid updater state"):
+        legacy_state(tmp_path, host=True)
+
+
+def test_state_replaced_after_link_check(tmp_path, monkeypatch):
+    import combined_preflight
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    original = tmp_path / "original"
+    check = combined_preflight.no_links
+
+    def replace(path):
+        check(path)
+        state.rename(original)
+        state.symlink_to(original)
+
+    monkeypatch.setattr(combined_preflight, "no_links", replace)
+    with pytest.raises(Stop, match="Unsafe updater state"):
+        legacy_state(state, host=True)
