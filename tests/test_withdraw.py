@@ -38,6 +38,10 @@ def run(root):
 
 @pytest.fixture(name="issuer")
 def issuer_fixture(tmp_path):
+    return make_issuer(tmp_path)
+
+
+def make_issuer(tmp_path):
     root = tmp_path / "issuer"
     root.mkdir(mode=0o700)
     key = Ed25519PrivateKey.generate()
