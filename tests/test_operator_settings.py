@@ -94,7 +94,14 @@ def test_guard_detects_installation_fragments(fragment):
 
 
 def test_scripts_do_not_embed_installation_paths_or_accounts():
+    # The isolated issuer has one fixed trust anchor. An installation or
+    # candidate must never be able to redirect the approval register.
+    issuer_anchor = (SCRIPTS / "release_admission.py", "/etc/genealogy/accepted-release.json")
+    exceptions = []
     for path in SCRIPTS.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_bytes())):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                assert not LITERAL.search(node.value), (path, node.lineno)
+                if LITERAL.search(node.value):
+                    assert (path, node.value) == issuer_anchor, (path, node.lineno)
+                    exceptions.append(node.value)
+    assert len(exceptions) <= 1
