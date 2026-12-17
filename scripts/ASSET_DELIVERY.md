@@ -1,82 +1,111 @@
 # Resume an interrupted archive connection
 
-Use this attended operation only when the operator has already registered the
-VM's public X.509 certificate, created a dedicated service account and custom
-role, and completed intake into a dedicated private bucket. The installation
-must use the standard protected operator layout and installed asset adapter.
-No cloud resources or keys are created. The current release stays active.
+Use this attended command only for a combined installation with a staged
+certificate pair, an already registered X.509 certificate, a dedicated download
+account and role, and a completed one-page intake. It can finish a missing
+bucket binding and install protected files. It creates no key, account, role
+or release. Do not repeat setup on an already working installation.
 
-## Before running
+## Install and verify the tools
 
-* Review both Python files from the same immutable revision. Use a clean
-  checkout in an operator-only directory. Verify both files against the
-  reviewed digests before running Python 3.11+ in isolated mode.
-* The authorized operator needs the Google Cloud CLI, a verified SSH host key,
-  IAP access and non-interactive sudo on the selected VM. The two authenticated
-  connections allow the VM to check its local key before granting access and
-  verify a real download afterward. The private key stays on the VM.
-* Use a dedicated bucket with uniform access, public access prevention, no
-  managed folders or deletion rules, and only the two legacy project-owner
-  bindings plus any existing approved download grant. One completed batch
-  must cover the whole current inventory in one page. Unresolved group or
-  inherited permissions require separate review.
-* The installed adapter must provide protected reads, locking, source validation,
-  audit, generation-aware fetch with content verification and atomic no-replace
-  installation. The staged root-only JSON contains the numeric account ID
-  as a string in `uid`, a PEM `certificate` and its PEM `private_key`.
-  The receiver records the verified account, key ID, certificate fingerprint,
-  public modulus and source in a root-only pin. If the original upload ID was
-  never retained, the first match relies on the staged certificate, account
-  ID and sole active uploaded key. It cannot prove historical ID continuity.
+Use the same reviewed public revision on the workstation and host. Independently
+verify the checkout and launcher **before** starting Python. Protect the host
+tool root, interpreter, dependencies and all ancestors from writes by other
+users, including the website and release writers. The host tool root must be
+separate from releases, assets and operator settings. Install the locked
+dependencies and the reviewed, non-editable genealogy wheel in a dedicated
+`.venv` there. The host runs its `.venv/bin/python` in isolated mode. The
+operator must already trust that interpreter, its startup files and third-party
+dependencies. The input digests cannot authenticate the executing interpreter.
 
-## Inputs and effects
+Derive the following SHA-256 pins independently from approved artifacts in a
+trusted Linux environment. Record them with the public revision and wheel
+identity. Do not take expected values from a candidate or the host being checked.
+Run with Bash in the approved checkout. Set `REFERENCE_PACKAGE` to the
+`genealogy` directory unpacked from the reviewed wheel.
 
-Use `python3 -I scripts/resume_asset_delivery.py --help` for the options.
-Supply the private operator configuration, bucket, receipt directory containing
-`batch.json`, hidden staged basename and expected installed asset count.
-The adapter blob is the approved Git blob ID of the installed
-`scripts/private_assets.py`. The receiver digest is the SHA-256 of the reviewed
-`asset_receiver.py` bytes. The inventory digest is SHA-256 of a compact JSON
-array of sorted `[sha256, byte_size]` pairs with no trailing newline, derived
-independently from the approved records. Keep these inputs outside the public
-repository.
+```bash
+set -euo pipefail
+export LC_ALL=C
+TOOLS_SHA256=$(
+  cd scripts
+  sha256sum operation_files.py asset_transfer.py operator_settings.py \
+    private_assets.py asset_receiver.py resume_asset_delivery.py | sha256sum | cut -d' ' -f1
+)
+PACKAGE_SHA256=$(
+  cd "$REFERENCE_PACKAGE"
+  find . -type f ! -path '*/__pycache__/*' -printf '%P\0' |
+    sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+)
+```
 
-With `--grant`, an absent binding can be added once using the bucket policy
-etag. The role must grant exactly bucket metadata and object reads. The script
-does not add listing, write or website permissions. Without this flag it
-requires the binding to exist. Both modes can finish the root-only installation.
+Both ends verify the script manifest and installed package contents. The
+launcher sends its verified code via authenticated SSH. Each end executes
+the checked module bytes without importing from a release or its data.
+The combined checkout supplies corpus and release state only. Preserve the
+verified files and environment unchanged during the operation.
 
-After an uncertain write, omit `--grant` on retry. If the grant is absent,
-resolve the cause and confirm authority before adding it. Preserve the pin,
-key and staged state on failure. An error after a successful grant leaves the
-binding in place. A conflicting identity, role, file or generation requires
-investigation. Success means the host verified a generation-bound download
-and installed the source configuration. Record the rotation deadline and
-use the installation's normal approved updater for delivery and deployment.
+## Installation inputs
 
-### Lost SSH responses
+* Follow [the asset adapter guide](ASSET_ADAPTER.md). Provide matching protected
+  settings on the workstation and host. All paths in both copies describe the
+  host. Use absolute normalized paths, owner-only mode 0600 for files and
+  0700 for protected directories. Confirm the mounted volume identity and
+  prevent remounts during setup. Keep keys, settings and receipts outside Git.
+* The separate workstation release configuration must identify the active
+  operator as `operator_member` (a user principal), the project, zone,
+  instance, runtime service account, domain, runtime and corpus commits and
+  build year. These must match the installation and selected combined release.
+  The host requires its existing active configuration, locks, release metadata
+  and operation journal. Pending or split state prevents setup.
+* Under the configured operator directory, the hidden staged JSON file holds
+  the numeric account ID as a string in `uid`, PEM `certificate` and PEM
+  `private_key`. Only the host reads the private key. The pin binds the account,
+  key ID, fingerprint, public modulus and source. If no initial upload ID was
+  retained, the first match cannot establish historical ID continuity.
+* Use the Google Cloud CLI with an already verified SSH host key, IAP access
+  and authorized non-interactive sudo. The dedicated role must allow only bucket
+  metadata and object reads. Enforce uniform access, public access prevention,
+  no managed folders or deletion rules and only the two legacy project-owner
+  bindings plus any approved reader grant. Verify inherited and group access
+  independently. The runtime identity must have neither archive nor reader
+  impersonation rights.
+* Supply the directory containing the protected intake `batch.json`. The
+  inventory pin is SHA-256 over compact JSON of sorted `[sha256, byte_size]`
+  pairs, without a trailing newline, from the approved records. The installed
+  count is the number of distinct existing storage keys in the active corpus.
 
-The workstation waits up to ten minutes per SSH call. If the call times out,
-the generic command or provider error can appear while the host still holds
-its operation locks. A missing response leaves the outcome unknown. Wait
-for the host operation to finish. Do not delete locks, remove the staged
-key or start the updater. Retry without `--grant` to finish an existing
-binding without another IAM write. An absent binding during preparation
-requires confirming that the first operation has ended and that access
-is still authorized before attempting a grant.
+## Invocation and recovery
 
-### Installed adapter
+Start with the read-existing-grant mode. It can complete local installation.
+The command below assumes the trusted workstation environment is active.
 
-This command targets installations with a separate operator checkout.
-The reader wheel does not install the host adapter. Review the adapter blob
-before pinning it. Its `source_failure` maps 401 and 403 to errors starting
-with `Private asset authentication failed` and `Private asset permission denied`.
-Only those errors allow a bounded retry. Check those mappings when the
-adapter changes. Unknown errors stop the download without publishing the source.
+```bash
+python -I -B scripts/resume_asset_delivery.py \
+  --tools-sha256 "$TOOLS_SHA256" --package-sha256 "$PACKAGE_SHA256" \
+  --host-tools "$HOST_TOOLS" --settings "$SETTINGS" --host-settings "$HOST_SETTINGS" \
+  --config "$CONFIG" --receipts "$RECEIPTS" --inventory-sha256 "$INVENTORY_SHA256" \
+  --bucket "$BUCKET" --staged-name "$STAGED_NAME" --installed-count "$INSTALLED_COUNT"
+```
 
-## Tests
+Only with explicit authorization for an absent binding, add `--grant`. It
+allows one conditional bucket policy update after host preparation and fresh
+identity and policy checks. An absent grant after credential installation can
+signal revocation and stops setup. The receiver retries only sanitized 401/403
+propagation errors. It publishes the source after verifying the probe's size,
+SHA-256 and exact intake generation. Success leaves the current release active.
+Record the rotation deadline separately.
 
-Run `python -m pytest tests/test_resume_asset_delivery.py` with the locked
-development dependencies. The synthetic cases use temporary keys and files,
-an in-memory provider and a simulated asset adapter. They do not contact
-cloud services or establish live authorization or deployment evidence.
+An SSH timeout after ten minutes or a lost response leaves the result unknown.
+Wait for the host operation to finish. Preserve locks, staged state and the
+pin. Retry **without** `--grant`. If still absent, investigate revocation and
+confirm authority before any new grant. Never remove locks or run the updater
+to force completion. Investigate conflicting files or identities privately.
+A phase-only failure keeps credentials and provider details out of diagnostics.
+
+## Verification
+
+With the matching wheel installed, run
+`python -m pytest tests/test_resume_asset_delivery.py tests/test_asset_transfer.py tests/test_private_assets.py tests/test_operator_settings.py`.
+Tests use invented settings, temporary keys, the public adapter and simulated
+cloud services. They do not establish live host authorization or deployment.

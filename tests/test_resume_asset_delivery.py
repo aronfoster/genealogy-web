@@ -4,8 +4,11 @@ import base64
 import hashlib
 import json
 import os
-import stat
+import shlex
+import shutil
+import subprocess
 import sys
+import sysconfig
 from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -15,23 +18,33 @@ from types import SimpleNamespace
 import asset_receiver as receiver
 import pytest
 import resume_asset_delivery as setup
+from browser_scenarios.records import build
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from google.api_core import exceptions as errors
+from google.cloud import storage
+from operation_files import Stop, locked, private_dir, write_json
+from operator_settings import OperatorSettings
 
 PROJECT = "workshop-example"
 NUMBER = "1234567"
 UID = "7654321"
-READER = f"genealogy-asset-reader@{PROJECT}.iam.gserviceaccount.com"
-ROLE = f"projects/{PROJECT}/roles/genealogyAssetReader"
+READER = f"workshop-reader@{PROJECT}.iam.gserviceaccount.com"
+ROLE = f"projects/{PROJECT}/roles/workshopReader"
 ACCOUNT = f"/v1/projects/{PROJECT}/serviceAccounts/{READER}"
 BUCKET = "/storage/v1/b/workshop-archive"
 KID = "a" * 40
 Q = dict(
     project=PROJECT,
-    zone="mock-a",
+    zone="us-west1-b",
     instance="workshop",
-    runtime_sa="site@example.invalid",
+    runtime_sa=f"site-worker@{PROJECT}.iam.gserviceaccount.com",
+    reader=READER,
+    role=ROLE,
+    host_tools="/opt/example-tools",
+    tools_sha256="a" * 64,
+    package_sha256="b" * 64,
     bucket="workshop-archive",
     staged=".pair.json",
 )
@@ -167,52 +180,80 @@ class Provider:
         return deepcopy(self.policy)
 
 
-class Files:
-    Stop = setup.Stop
-    generation = "42"
+SCRIPTS = Path(receiver.__file__).parent
+
+
+def site_for(base):
+    data = json.loads((SCRIPTS / "operator-settings.example.json").read_bytes())
+    data.update(
+        project=PROJECT,
+        domain="example.invalid",
+        runtime_sa=Q["runtime_sa"],
+        operator_dir=str(base),
+        reader_key=str(base / "asset-reader-key.json"),
+        reader_pin=str(base / "asset-reader-pin.json"),
+        asset_source=str(base / "asset-source.json"),
+        web_environment=str(base / "web.env"),
+        database_service=str(base / "db.conf"),
+    )
+    # Keep the service and asset directories separate from protected inputs.
+    data["release_root"] = str(base.parent / (base.name + "-service"))
+    data["asset_mount"] = data["data_mount"] = str(base.parent / (base.name + "-volume"))
+    data["asset_root"] = data["asset_mount"] + "/assets"
+    path = base / "site.json"
+    write_json(path, data)
+    return OperatorSettings.load(path)
+
+
+class MemoryBucket:
+    """Only storage transport is replaced. Credentials, hashing and publication are real."""
+
+    iam_configuration = SimpleNamespace(
+        public_access_prevention="enforced", uniform_bucket_level_access_enabled=True
+    )
+    generation = 42
     attempts = 0
+    data = b"sample"
+    size = 6
 
-    @staticmethod
-    def install_no_replace(name, target):
-        assert not os.path.lexists(target)
-        os.rename(name, target)
+    def __init__(self):
+        self.failures = [errors.Forbidden]
 
-    @staticmethod
-    def sync_directory(path):
-        assert path == receiver.BASE
-
-    @staticmethod
-    def source_config(path):
-        return json.loads(path.read_bytes())
-
-    def GCS(self, source):
-        assert json.loads(Path(source["credentials_file"]).read_bytes())["client_id"] == UID
-        self.attempts += 1
-        if self.attempts == 1:
-            raise self.Stop("Private asset permission denied")
+    def client(self, *, project, credentials, client_options):
+        assert project == PROJECT and credentials.service_account_email == READER
+        assert credentials.signer.key_id == KID
+        assert credentials.scopes == ["https://www.googleapis.com/auth/devstorage.read_only"]
         return self
 
-    def fetch(self, row, stream):
-        assert row["sha256"] == OBJECT
-        return self.generation
+    def bucket(self, name):
+        assert name == Q["bucket"]
+        return self
+
+    def reload(self, **kwargs):
+        self.attempts += 1
+        if self.failures:
+            raise self.failures.pop(0)("sensitive provider detail")
+
+    def blob(self, key):
+        assert key == "incoming/sha256/" + OBJECT
+        return self
+
+    def download_to_file(self, writer, **kw):
+        assert kw["if_generation_match"] == self.generation and kw["raw_download"]
+        writer.write(self.data)
 
 
 @pytest.fixture
 def env(monkeypatch, tmp_path, pair):
     monkeypatch.setattr(setup.time, "sleep", lambda _: None)
-    monkeypatch.setattr(receiver, "BASE", tmp_path)
-    stage = tmp_path / Q["staged"]
-    stage.write_text(json.dumps(pair))
-    stage.chmod(0o600)
-    files = Files()
-
-    def read(path):
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
-        return path.read_bytes()
+    site = site_for(tmp_path)
+    write_json(tmp_path / Q["staged"], pair)
+    files = MemoryBucket()
+    monkeypatch.setattr(storage, "Client", files.client)
 
     def remote(job, action):
         assert "private_key" not in json.dumps(job)
-        receiver.receive(dict(job, action=action), files, read)
+        receiver.receive(dict(job, action=action), site, tmp_path / "site.json")
 
     return Provider(pair["certificate"]), remote, files
 
@@ -229,7 +270,7 @@ def test_grant_once_across_transient_missing_reads_and_retry(env, tmp_path):
         return value
 
     setup.resume(missing, remote, Q, BATCH, EXPECTED, True)
-    assert api.reads == 9 and files.attempts == 2
+    assert api.reads == 9 and files.attempts == 3
     assert not (tmp_path / Q["staged"]).exists()
     before = {p.name: p.stat().st_ino for p in tmp_path.iterdir()}
     setup.resume(api, remote, Q, BATCH, EXPECTED, False)
@@ -313,11 +354,11 @@ def test_first_id_survives_missing_get(env):
 
 def test_download_failure_leaves_stage_and_never_publishes_source(env, tmp_path):
     api, remote, files = env
-    files.generation = "43"
+    files.generation = 43
     with pytest.raises(ValueError):
         setup.resume(api, remote, Q, BATCH, EXPECTED, True)
     assert (tmp_path / Q["staged"]).exists() and not (tmp_path / "asset-source.json").exists()
-    files.generation = "42"
+    files.generation = 42
     setup.resume(api, remote, Q, BATCH, EXPECTED, False)
     assert api.writes == 1 and (tmp_path / "asset-source.json").exists()
 
@@ -340,7 +381,7 @@ def test_staged_evidence_required(env, tmp_path, pair, failure):
         pin = tmp_path / "asset-reader-pin.json"
         pin.write_text("{}")
         pin.chmod(0o600)
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, Stop)):
         setup.resume(api, remote, Q, BATCH, EXPECTED, True)
     assert api.writes == 0
 
@@ -410,14 +451,23 @@ def test_no_grant_by_default(env, tmp_path):
     assert not api.writes and not (tmp_path / "asset-reader-pin.json").exists()
 
 
-def test_successful_but_incomplete_installed_audit(tmp_path):
-    class Adapter:
-        @staticmethod
-        def audit(*args):
-            return dict(status="completed", verified=1)
-
+def test_incomplete_installed_audit(tmp_path, monkeypatch):
+    site = site_for(tmp_path)
+    checkout = tmp_path / "checkout"
+    build(checkout, historical=True)
+    private_dir(site.asset_root)
+    monkeypatch.setattr(receiver.os.path, "ismount", lambda _: True)
     with pytest.raises(ValueError):
-        receiver.audit(Adapter, tmp_path, 2)
+        receiver.audit(checkout, site, 2)
+
+
+def tools_digest(directory=SCRIPTS):
+    return hashlib.sha256(
+        b"".join(
+            f"{hashlib.sha256((directory / (name + '.py')).read_bytes()).hexdigest()}  {name}.py\n".encode()
+            for name in setup.FILES
+        )
+    ).hexdigest()
 
 
 def test_post_grant_identity_change_stops_before_credential(env, tmp_path):
@@ -508,7 +558,7 @@ def test_cli_to_receiver_payload(env, tmp_path, monkeypatch):
     batch.write_text(json.dumps(BATCH))
     for path in (cfg, batch):
         path.chmod(0o600)
-    code = Path(receiver.__file__).read_bytes()
+    code = Path(setup.__file__).read_text()
     args = [
         "resume",
         "--config",
@@ -521,15 +571,22 @@ def test_cli_to_receiver_payload(env, tmp_path, monkeypatch):
         Q["bucket"],
         "--staged-name",
         Q["staged"],
-        "--adapter-blob",
-        "b" * 40,
+        "--settings",
+        str(tmp_path / "site.json"),
+        "--host-settings",
+        str(tmp_path / "site.json"),
+        "--host-tools",
+        Q["host_tools"],
+        "--tools-sha256",
+        tools_digest(),
+        "--package-sha256",
+        Q["package_sha256"],
         "--installed-count",
         "3",
-        "--receiver-sha256",
-        hashlib.sha256(code).hexdigest(),
         "--grant",
     ]
     monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(setup, "load_tools", lambda *_: None)
     monkeypatch.setattr(
         setup, "gcloud", lambda *a: "owner@example.invalid" if "list" in a else "dummy"
     )
@@ -541,7 +598,17 @@ def test_cli_to_receiver_payload(env, tmp_path, monkeypatch):
             command[:3] == ["gcloud", "compute", "ssh"]
             and "--strict-host-key-checking=yes" in command
         )
-        assert job["installed"] == 3 and job["adapter"] == "b" * 40
+        assert job["installed"] == 3 and job["tools_sha256"] == tools_digest()
+        assert shlex.split(command[-1].removeprefix("--command="))[3:] == [
+            Q["host_tools"] + "/.venv/bin/python",
+            "-I",
+            "-B",
+            "-c",
+            code,
+            "--receive",
+            tools_digest(),
+            Q["package_sha256"],
+        ]
         assert job["runtime_commit"] == "c" * 40 and job["domain"] == "example.invalid"
         assert "dummy" not in input.decode() and job["build_year"] == 2001
         remote(job, job["action"])
@@ -583,8 +650,11 @@ def test_multi_object_inventory():
     "fault,expected_phase",
     [
         ("none", "inventory"),
-        ("wrong-blob", "host"),
+        ("missing-mount", "inventory"),
+        ("settings-drift", "release"),
+        ("reader-drift", "host"),
         ("wrong-directory-mode", "host"),
+        ("unsafe-release", "host"),
         ("other-current", "release"),
         ("pending", "release"),
         ("split", "release"),
@@ -595,13 +665,14 @@ def test_multi_object_inventory():
         ("missing-asset", "inventory"),
     ],
 )
-def test_host_run_with_installed_layout(tmp_path, monkeypatch, fault, expected_phase):
-    """Use real paths and the receiver's lock order with a simulated root and adapter."""
+def test_host_run_with_installed_layout(tmp_path, monkeypatch, fault, expected_phase, pair):
+    """Use real paths and the receiver's lock order with a simulated root and real adapter."""
     base = tmp_path / "operator"
     state = base / "provision/updates"
     state.mkdir(parents=True)
     base.chmod(0o755 if fault == "wrong-directory-mode" else 0o700)
-    root = tmp_path / "service"
+    site = site_for(base)
+    root = site.release_root
     job = dict(
         Q,
         action="prepare",
@@ -609,13 +680,22 @@ def test_host_run_with_installed_layout(tmp_path, monkeypatch, fault, expected_p
         corpus_commit="d" * 40,
         domain="example.invalid",
         build_year=2001,
-        installed=3,
+        installed=1 if fault == "missing-asset" else 0,
     )
+    if fault == "settings-drift":
+        settings_doc = json.loads((base / "site.json").read_bytes())
+        write_json(base / "site.json", dict(settings_doc, reader_role="changed"))
     release = root / "releases" / job["runtime_commit"]
-    scripts = release / "checkout/scripts"
-    scripts.mkdir(mode=0o700, parents=True)
+    checkout = release / "checkout"
+    build(checkout, historical=True)
+    private_dir(site.asset_root)
+    monkeypatch.setattr(
+        os.path, "ismount", lambda p: fault != "missing-mount" and p == site.asset_mount
+    )
     for path in (root, base / "provision", release / "checkout"):
         path.chmod(0o700)
+    if fault == "unsafe-release":
+        release.chmod(0o777)
     (root / "current").symlink_to(root if fault == "other-current" else release)
     (base / "config.json").write_text(
         json.dumps(dict(job, build_year=2000) if fault == "mismatched-config" else job)
@@ -636,41 +716,44 @@ def test_host_run_with_installed_layout(tmp_path, monkeypatch, fault, expected_p
     )
     if fault == "split":
         (state / "split-pending.json").touch()
-    raw = b"# synthetic adapter\n"
-    (scripts / "private_assets.py").write_bytes(raw)
-    job["adapter"] = (
-        "f" * 40
-        if fault == "wrong-blob"
-        else hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-    )
-
+    for path in (base / "config.json", state / "pending.json"):
+        path.chmod(0o600)
     events = []
 
     def lock(path):
+        events.append(path)
         if fault == "busy":
             raise ValueError("busy")
-        events.append(path)
-        return nullcontext()
+        return locked(path)
 
-    stub = SimpleNamespace(
-        audit=lambda corpus, assets: dict(
-            status="completed", verified=2 if fault == "missing-asset" else 3
-        )
-    )
-    core = SimpleNamespace(locked=lock, private_read=Path.read_bytes)
-    monkeypatch.setitem(sys.modules, "private_assets", stub)
-    monkeypatch.setitem(sys.modules, "provisioning", SimpleNamespace(core=core))
-    monkeypatch.setitem(sys.modules, "provisioning.core", core)
-    monkeypatch.setattr(sys, "path", sys.path.copy())
-    monkeypatch.setattr(receiver, "BASE", base)
-    monkeypatch.setattr(receiver, "ROOT", root)
-    monkeypatch.setattr(receiver, "ASSETS", tmp_path / "assets")
+    monkeypatch.setattr(receiver, "locked", lock)
     monkeypatch.setattr(receiver, "phase", "host")
     monkeypatch.setattr(receiver, "isolation", lambda q: events.append("isolated"))
-    monkeypatch.setattr(receiver, "receive", lambda *a: events.append("received"))
+    real_receive = receiver.receive
+
+    def record(*args):
+        events.append("received")
+        return real_receive(*args)
+
+    monkeypatch.setattr(receiver, "receive", record)
+    monkeypatch.setattr(setup.time, "sleep", lambda _: None)
+    bucket = MemoryBucket()
+    monkeypatch.setattr(storage, "Client", bucket.client)
+    write_json(base / job["staged"], pair)
+    api = Provider(pair["certificate"])
+
+    def remote(q, action):
+        if fault == "reader-drift":
+            q = dict(q, reader=q["runtime_sa"])
+        receiver.run(dict(q, action=action), site, base / "site.json")
+
     # Simulate effective uid and ownership without changing the runner's uid or umask.
     monkeypatch.setattr(
-        receiver, "os", SimpleNamespace(geteuid=lambda: 0, umask=lambda _: None, path=os.path)
+        receiver,
+        "os",
+        SimpleNamespace(
+            geteuid=lambda: 0, umask=lambda _: None, path=os.path, fdopen=os.fdopen, fsync=os.fsync
+        ),
     )
     monkeypatch.setattr(
         receiver,
@@ -689,17 +772,18 @@ def test_host_run_with_installed_layout(tmp_path, monkeypatch, fault, expected_p
 
     monkeypatch.setattr(Path, "lstat", owned)
     with pytest.raises(ValueError) if fault != "none" else nullcontext():
-        receiver.run(job)
-    assert receiver.phase == expected_phase
+        setup.resume(api, remote, job, BATCH, EXPECTED, True)
+    assert receiver.phase == ("source" if fault == "none" else expected_phase)
     if fault == "none":
-        assert events == [
+        assert api.writes == 1 and site.asset_source.exists()
+        assert events == 2 * [
             base / "provision/operation.lock",
             root / "deploy.lock",
             "isolated",
             "received",
         ]
     else:
-        assert "received" not in events
+        assert "received" not in events and api.writes == 0
 
 
 @pytest.mark.parametrize(
@@ -710,6 +794,9 @@ def test_host_run_with_installed_layout(tmp_path, monkeypatch, fault, expected_p
         (b'{"ok":"install"}', 1, "Host did not confirm"),
         (b'{"ok":"prepare"}', 0, "Host did not confirm"),
         (b"", 1, "No response"),
+        (b"partial", 1, "Outcome unknown.*without --grant"),
+        (b"null", 0, "Outcome unknown.*without --grant"),
+        (b'{"stop":[]}', 1, "Outcome unknown.*without --grant"),
         (b'{"ok":"install"}', 0, None),
     ],
 )
@@ -736,8 +823,131 @@ def test_host_install_timeout_never_retries_ssh_or_grant(env, monkeypatch):
         else:
             setup.host("# stub", dict(job, runtime_commit="c" * 40), action)
 
-    with pytest.raises((setup.subprocess.TimeoutExpired, setup.Stop)):
+    with pytest.raises(setup.Stop, match="outcome unknown.*without --grant"):
         setup.resume(api, interrupted, Q, BATCH, EXPECTED, True)
     assert calls == ["ssh"] and api.writes == 1
     setup.resume(api, remote, Q, BATCH, EXPECTED, False)
     assert api.writes == 1
+
+
+@pytest.mark.parametrize("error", [errors.Unauthorized, errors.Forbidden])
+def test_adapter_retries_only_propagation_errors(env, error, tmp_path):
+    api, remote, bucket = env
+    bucket.failures = [error] * 7
+    with pytest.raises(ValueError, match="propagate"):
+        setup.resume(api, remote, Q, BATCH, EXPECTED, True)
+    assert bucket.attempts == 7 and api.writes == 1
+    assert (tmp_path / Q["staged"]).exists() and not (tmp_path / "asset-source.json").exists()
+    setup.resume(api, remote, Q, BATCH, EXPECTED, False)
+    assert api.writes == 1 and (tmp_path / "asset-source.json").exists()
+
+
+@pytest.mark.parametrize("error", [errors.NotFound, errors.PreconditionFailed, RuntimeError])
+def test_no_retry_for_other_storage_errors(env, error, tmp_path):
+    api, remote, bucket = env
+    bucket.failures = [error]
+    with pytest.raises(Stop) as caught:
+        setup.resume(api, remote, Q, BATCH, EXPECTED, True)
+    assert "sensitive" not in str(caught.value)
+    assert bucket.attempts == 1 and not (tmp_path / "asset-source.json").exists()
+
+
+@pytest.mark.parametrize("data", [b"broken", b"sample!"])
+def test_invalid_download_never_publishes(env, tmp_path, data):
+    api, remote, bucket = env
+    bucket.failures = []
+    bucket.data = data
+    with pytest.raises(Stop):
+        setup.resume(api, remote, Q, BATCH, EXPECTED, True)
+    assert not (tmp_path / "asset-source.json").exists()
+
+
+def copy_tools(tmp_path):
+    directory = tmp_path / "scripts"
+    directory.mkdir(mode=0o700)
+    for name in setup.FILES:
+        shutil.copyfile(SCRIPTS / (name + ".py"), directory / (name + ".py"))
+        (directory / (name + ".py")).chmod(0o600)
+    return directory
+
+
+@pytest.mark.parametrize("name", setup.FILES)
+def test_tool_manifest_rejects_any_changed_module(name, tmp_path):
+    directory = copy_tools(tmp_path)
+    (directory / (name + ".py")).write_text("raise AssertionError")
+    with pytest.raises(setup.Stop, match="digest"):
+        setup.verify_tools(directory, tools_digest())
+
+
+def test_isolated_operator_imports(tmp_path):
+    import genealogy
+
+    root = Path(sysconfig.get_path("purelib")) / "genealogy"
+    if not Path(genealogy.__file__).is_relative_to(root):
+        if os.environ.get("REQUIRE_INSTALLED_WHEEL") == "1":
+            pytest.fail("Expected an installed wheel")
+        pytest.skip("Requires installed operator wheel")
+    directory = copy_tools(tmp_path)
+    (directory / "provisioning.py").write_text("raise AssertionError")
+    (tmp_path / "private_assets.py").write_text("raise AssertionError")
+    code = """
+import sys,runpy
+from pathlib import Path
+d=Path(sys.argv[1])
+tools=runpy.run_path(str(d/"resume_asset_delivery.py"))
+sources=tools["verify_tools"](d,sys.argv[2])
+tools["load_tools"](d,sources,sys.argv[3])
+import asset_receiver,private_assets,operation_files,genealogy.validation
+assert asset_receiver.assets is private_assets
+assert asset_receiver.locked is operation_files.locked
+assert 'provisioning' not in sys.modules
+assert str(d) not in sys.path
+"""
+    cmd = [sys.executable, "-I", "-B", "-c", code, str(directory), tools_digest()]
+    package = setup.package_digest(root)
+    subprocess.run([*cmd, package], cwd=tmp_path, check=True)
+    site = site_for(tmp_path)
+    job = dict(
+        Q,
+        host_tools=str(tmp_path),
+        host_settings=str(tmp_path / "site.json"),
+        settings_sha256="0" * 64,
+    )
+    # Exercise the actual isolated receiver entry before host privilege checks.
+    launch = [
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        Path(setup.__file__).read_text(),
+        "--receive",
+        tools_digest(),
+        package,
+    ]
+    for digest, phase in (("0" * 64, "settings"), (setup.settings_digest(site), "host")):
+        job["settings_sha256"] = digest
+        received = subprocess.run(
+            launch, input=json.dumps(job).encode(), capture_output=True, cwd=tmp_path
+        )
+        assert received.returncode == 1 and json.loads(received.stdout) == {"stop": phase}
+        assert not received.stderr
+    result = subprocess.run([*cmd, "0" * 64], cwd=tmp_path, capture_output=True)
+    assert result.returncode and b"package digest mismatch" in result.stderr
+
+
+def test_writable_helper_is_refused_even_when_bytes_match(tmp_path):
+    directory = copy_tools(tmp_path)
+    (directory / "operation_files.py").chmod(0o666)
+    with pytest.raises(setup.Stop, match="ownership or mode"):
+        setup.verify_tools(directory, tools_digest())
+
+
+def test_missing_policy_bindings_stop_before_grant():
+    with pytest.raises(setup.Stop, match="Project owner"):
+        setup.policy(
+            lambda *_: {"etag": "no-bindings"},
+            BUCKET,
+            ROLE,
+            "serviceAccount:" + READER,
+            {"projectOwner:" + PROJECT},
+        )

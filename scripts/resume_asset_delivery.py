@@ -1,8 +1,11 @@
 """Finish an existing, certificate-backed archive setup from an operator workstation."""
 
+from __future__ import annotations
+
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -10,10 +13,23 @@ import shlex
 import ssl
 import stat
 import subprocess
+import sys
+import sysconfig
 import time
+from collections.abc import Callable
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPSConnection
 from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from operator_settings import OperatorSettings
+
+Doc = dict[str, Any]
+Api = Callable[..., Any]
+Identity = tuple[str, str, datetime, datetime]
 
 IAM = "iam.googleapis.com"
 STORAGE = "storage.googleapis.com"
@@ -25,12 +41,92 @@ class Stop(Exception):
     pass
 
 
-def check(ok, reason):
+def check(ok: object, reason: str) -> None:
     if not ok:
         raise Stop(reason)
 
 
-def protected(path):
+# Use a fixed import order and execute the exact bytes checked. No operator or
+# release checkout, bytecode cache or working directory enters sys.path.
+MODULES = (
+    "operation_files",
+    "asset_transfer",
+    "operator_settings",
+    "private_assets",
+    "asset_receiver",
+)
+FILES = (*MODULES, "resume_asset_delivery")
+
+
+def verify_tools(directory: Path, expected: str) -> dict[str, bytes]:
+    sources = {}
+    manifest = hashlib.sha256()
+    for name in FILES:
+        path = directory / (name + ".py")
+        check(path.resolve(strict=True) == path and path.is_file(), "Unsafe tool path")
+        for entry in (path, directory, directory.parent):
+            info = entry.stat()
+            check(
+                info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022,
+                "Unsafe tool ownership or mode",
+            )
+        raw = path.read_bytes()
+        manifest.update(f"{hashlib.sha256(raw).hexdigest()}  {path.name}\n".encode())
+        sources[name] = raw
+    check(manifest.hexdigest() == expected, "Operator tool digest mismatch")
+    return sources
+
+
+def package_digest(root: Path) -> str:
+    manifest = hashlib.sha256()
+    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+        if "__pycache__" in path.relative_to(root).parts:
+            continue
+        check(not path.is_symlink(), "Linked package file")
+        if path.is_dir():
+            continue
+        check(path.is_file() and path.suffix != ".pyc", "Unsafe package input")
+        manifest.update(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(root).as_posix()}\n".encode()
+        )
+    return manifest.hexdigest()
+
+
+def load_tools(directory: Path, sources: dict[str, bytes], package_pin: str) -> None:
+    check(
+        sys.flags.isolated and not set(MODULES).intersection(sys.modules),
+        "Need a clean isolated interpreter",
+    )
+    check(
+        not any(n == "genealogy" or n.startswith("genealogy.") for n in sys.modules),
+        "Preloaded application",
+    )
+    spec = importlib.util.find_spec("genealogy")
+    root = Path(sysconfig.get_path("purelib")) / "genealogy"
+    check(
+        spec is not None
+        and spec.origin == str(root / "__init__.py")
+        and root.resolve(strict=True) == root,
+        "Install the reviewed wheel",
+    )
+    check(package_digest(root) == package_pin, "Installed package digest mismatch")
+    # Ignore existing .pyc files in the operator environment.
+    sys.dont_write_bytecode = True
+    sys.pycache_prefix = str(Path(os.devnull) / "no-cache")
+    for name in MODULES:
+        module = ModuleType(name)
+        module.__file__ = str(directory / (name + ".py"))
+        sys.modules[name] = module
+        exec(compile(sources[name], module.__file__, "exec"), module.__dict__)
+
+
+def settings_digest(site: OperatorSettings) -> str:
+    return hashlib.sha256(
+        json.dumps(asdict(site), sort_keys=True, default=str).encode()
+    ).hexdigest()
+
+
+def protected(path: Path) -> Doc:
     info = path.lstat()
     check(
         path.absolute() == path.resolve(strict=True)
@@ -41,10 +137,13 @@ def protected(path):
         and info.st_size < 2_000_000,
         "Unsafe operator input",
     )
-    return json.loads(path.read_bytes())
+    obj = json.loads(path.read_bytes())
+    if not isinstance(obj, dict):
+        raise Stop("Expected operator object")
+    return obj
 
 
-def gcloud(*args):
+def gcloud(*args: str) -> str:
     return subprocess.check_output(
         ["gcloud", "--quiet", *args],
         env=dict(os.environ, CLOUDSDK_CORE_LOG_HTTP="false"),
@@ -55,7 +154,15 @@ def gcloud(*args):
     ).strip()
 
 
-def request(token, host, path, *, method="GET", data=None, allow_missing=False):
+def request(
+    token: str,
+    host: str,
+    path: str,
+    *,
+    method: str = "GET",
+    data: Doc | None = None,
+    allow_missing: bool = False,
+) -> Doc | None:
     conn = HTTPSConnection(host, timeout=35)
     try:
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
@@ -65,13 +172,16 @@ def request(token, host, path, *, method="GET", data=None, allow_missing=False):
             return None
         check(response.status == 200, f"{host} {method} returned HTTP {response.status}")
         result = json.loads(response.read(3_000_000))
-        check(isinstance(result, dict), "Invalid API response")
+        if not isinstance(result, dict):
+            raise Stop("Invalid API response")
         return result
     finally:
         conn.close()
 
 
-def inventory(bucket, project, objects, batch, expected):
+def inventory(
+    bucket: str, project: str, objects: Doc, batch: Doc, expected: str
+) -> tuple[Doc, Doc]:
     check(objects.get("items") and not objects.get("nextPageToken"), "Empty or paginated archive")
     prefix = objects["items"][0]["name"].rsplit("/sha256/", 1)[0]
     check(re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", prefix), "Invalid object prefix")
@@ -104,7 +214,9 @@ def inventory(bucket, project, objects, batch, expected):
     return source, {k: smallest[k] for k in ("sha256", "generation", "byte_size")}
 
 
-def stable_key(get, account, uid, number, prior=None):
+def stable_key(
+    get: Api, account: str, uid: str, number: str, prior: Identity | None = None
+) -> Identity:
     """Only absence is retryable. Remember the first ID even if its GET returns 404."""
     kid = prior[0] if prior else None
     consecutive = 0
@@ -165,7 +277,7 @@ def stable_key(get, account, uid, number, prior=None):
     raise Stop("No stable key listing and certificate. No key created or replaced")
 
 
-def isolation(api, project, runtime, member, role):
+def isolation(api: Api, project: str, runtime: str, member: str, role: str) -> str:
     info = api(RESOURCE, project)
     check(
         info["lifecycleState"] == "ACTIVE" and project == "/v1/projects/" + info["projectId"],
@@ -210,12 +322,12 @@ def isolation(api, project, runtime, member, role):
     raise Stop("Project hierarchy too deep")
 
 
-def policy(api, path, role, member, owners):
+def policy(api: Api, path: str, role: str, member: str, owners: set[str]) -> tuple[Doc, bool]:
     doc = api(STORAGE, path + "/iam?optionsRequestedPolicyVersion=3")
     check(doc.get("etag"), "Missing bucket policy version")
     found = False
     owner_roles = set()
-    for binding in doc["bindings"]:
+    for binding in doc.get("bindings", []):
         check("condition" not in binding, "Conditional archive policy")
         if binding["role"] == role:
             check(not found and binding["members"] == [member], "Unexpected reader access")
@@ -235,10 +347,60 @@ def policy(api, path, role, member, owners):
     return doc, found
 
 
-def host(code, q, action):
-    python = "/srv/genealogy/releases/" + q["runtime_commit"] + "/checkout/.venv/bin/python"
-    command = shlex.join(["sudo", "-n", "-H", python, "-I", "-B", "-c", code])
-    result = subprocess.run(
+def host(code: str, q: Doc, action: str) -> None:
+    python = str(Path(q["host_tools"]) / ".venv/bin/python")
+    command = shlex.join(
+        [
+            "sudo",
+            "-n",
+            "-H",
+            python,
+            "-I",
+            "-B",
+            "-c",
+            code,
+            "--receive",
+            q["tools_sha256"],
+            q["package_sha256"],
+        ]
+    )
+    check(len(command.encode()) < 65536, "Host command too large")
+    try:
+        result = ssh(command, q, action)
+    except subprocess.TimeoutExpired:
+        raise Stop(
+            "SSH timeout. Host outcome unknown. Wait for completion and retry without --grant"
+        ) from None
+
+    check(
+        result.stdout.strip(),
+        f"No response from the protected host (exit {result.returncode}). Outcome unknown. Wait and retry without --grant",
+    )
+    unknown = f"Host did not confirm {action}. Outcome unknown. Wait for completion and retry without --grant"
+    try:
+        reply = json.loads(result.stdout)
+    except ValueError:
+        raise Stop(unknown) from None
+    if not isinstance(reply, dict):
+        raise Stop(unknown)
+    if isinstance(reply.get("stop"), str) and reply["stop"] in {
+        "settings",
+        "host",
+        "release",
+        "isolation",
+        "inventory",
+        "certificate",
+        "binding",
+        "credential",
+        "download",
+        "source",
+    }:
+        raise Stop("Host stopped at " + reply["stop"])
+    check(result.returncode == 0 and reply == {"ok": action}, unknown)
+
+
+def ssh(command: str, q: Doc, action: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
         [
             "gcloud",
             "compute",
@@ -258,37 +420,24 @@ def host(code, q, action):
         capture_output=True,
         timeout=600,
     )
-    check(result.stdout.strip(), "No response from the protected host")
-    reply = json.loads(result.stdout)
-    if reply.get("stop") in {
-        "host",
-        "release",
-        "isolation",
-        "inventory",
-        "certificate",
-        "binding",
-        "credential",
-        "download",
-        "source",
-    }:
-        raise Stop("Host stopped at " + reply["stop"])
-    check(result.returncode == 0 and reply == {"ok": action}, "Host did not confirm " + action)
 
 
-def resume(api, remote, q, batch, expected, grant):
+def resume(
+    api: Api, remote: Callable[[Doc, str], None], q: Doc, batch: Doc, expected: str, grant: bool
+) -> None:
     name = q["project"]
     project = "/v1/projects/" + name
-    reader = "genealogy-asset-reader@" + name + ".iam.gserviceaccount.com"
+    reader = q["reader"]
     check(reader != q["runtime_sa"], "Website cannot be the reader")
     account = project + "/serviceAccounts/" + reader
-    role = "projects/" + name + "/roles/genealogyAssetReader"
+    role = q["role"]
     member = "serviceAccount:" + reader
     bucket = "/storage/v1/b/" + q["bucket"]
     uid = api(IAM, account)["uniqueId"]
     number = str(api(RESOURCE, project)["projectNumber"])
     check(re.fullmatch("[0-9]+", uid), "Invalid account ID")
 
-    def verify(prior):
+    def verify(prior: Identity | None) -> tuple[Identity, Doc, Doc, Doc, bool]:
         # Re-read the access controls after any wait for matching key observations.
         identity = stable_key(api, account, uid, number, prior)
         check(
@@ -394,22 +543,61 @@ def resume(api, remote, q, batch, expected, grant):
     print("Download configuration verified. Rotate before", identity[2].date().isoformat())
 
 
-def main():
+def receive_job() -> None:
+    try:
+        os.umask(0o077)
+        job = json.load(sys.stdin)
+        directory = Path(job["host_tools"]) / "scripts"
+        sources = verify_tools(directory, sys.argv[2])
+        load_tools(directory, sources, sys.argv[3])
+        import asset_receiver as receiver
+        from operator_settings import OperatorSettings
+
+        receiver.phase = "settings"
+        settings_path = Path(job["host_settings"])
+        site = OperatorSettings.load(settings_path)
+        check(settings_digest(site) == job["settings_sha256"], "Settings mismatch")
+        receiver.phase = "host"
+        receiver.run(job, site, settings_path)
+        print(json.dumps({"ok": job["action"]}))
+    except Exception:
+        print(json.dumps({"stop": getattr(sys.modules.get("asset_receiver"), "phase", "host")}))
+        raise SystemExit(1) from None
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--receipts", required=True, type=Path)
     parser.add_argument("--inventory-sha256", required=True)
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--staged-name", required=True)
-    parser.add_argument("--adapter-blob", required=True)
+    parser.add_argument("--settings", type=Path, required=True)
+    parser.add_argument("--host-settings", required=True)
+    parser.add_argument("--host-tools", required=True)
+    parser.add_argument("--tools-sha256", required=True)
+    parser.add_argument("--package-sha256", required=True)
     parser.add_argument("--installed-count", required=True, type=int)
-    parser.add_argument("--receiver-sha256", required=True)
     parser.add_argument(
         "--grant", action="store_true", help="Allow adding the absent reader binding"
     )
     args = parser.parse_args()
-    code = Path(__file__).with_name("asset_receiver.py").read_bytes()
-    check(hashlib.sha256(code).hexdigest() == args.receiver_sha256, "Unrecognized host code")
+    directory = Path(__file__).resolve().parent
+    sources = verify_tools(directory, args.tools_sha256)
+    load_tools(directory, sources, args.package_sha256)
+    from operator_settings import OperatorSettings, absolute_path
+
+    site = OperatorSettings.load(args.settings)
+    tools = absolute_path(args.host_tools)
+    host_settings = absolute_path(args.host_settings)
+    check(
+        not any(
+            tools.is_relative_to(p) or p.is_relative_to(tools)
+            for p in (site.release_root, site.operator_dir, site.asset_root)
+        ),
+        "Operator tools must be separate",
+    )
+    code = sources["resume_asset_delivery"]
     cfg = protected(args.config)
     q = {
         k: cfg[k]
@@ -432,15 +620,28 @@ def main():
         and re.fullmatch("[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]", args.bucket)
         and re.fullmatch(r"\.[a-zA-Z0-9_-]+\.json", args.staged_name)
         and re.fullmatch("[0-9a-f]{40}", q["runtime_commit"])
-        and re.fullmatch("[0-9a-f]{40}", args.adapter_blob)
+        and re.fullmatch("[0-9a-f]{40}", q["corpus_commit"])
         and re.fullmatch("[0-9a-f]{64}", args.inventory_sha256),
         "Invalid operator arguments",
     )
     check(args.installed_count >= 0, "Invalid installed count")
+    check(
+        all(
+            getattr(site, k) == q[k]
+            for k in ("project", "zone", "instance", "domain", "runtime_sa")
+        ),
+        "Installation settings disagree",
+    )
     q.update(
+        reader=site.reader,
+        role=site.role,
+        host_tools=str(tools),
+        host_settings=str(host_settings),
+        tools_sha256=args.tools_sha256,
+        package_sha256=args.package_sha256,
+        settings_sha256=settings_digest(site),
         bucket=args.bucket,
         staged=args.staged_name,
-        adapter=args.adapter_blob,
         installed=args.installed_count,
     )
     folder = args.config.parent / "updates"
@@ -473,6 +674,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--receive":
+        receive_job()
+        raise SystemExit(0)
     try:
         main()
     except Stop as exc:

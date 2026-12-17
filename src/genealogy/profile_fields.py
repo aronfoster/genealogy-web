@@ -1,4 +1,4 @@
-"""Select supported profile fields and remove feature-only catalog dependencies before closure."""
+"""Select profile fields and prune unused evidence after dependency closure."""
 
 from __future__ import annotations
 
@@ -59,18 +59,8 @@ def select_fields(
     superseded: set[str],
     verified_portraits: Mapping[tuple[str, str], tuple[int, int]],
 ) -> dict[str, Record]:
-    feature_citations = {
-        e["citation_id"]
-        for r in records
-        if r.get("assertion_type") in FEATURES
-        for e in r["evidence"]
-    }
-    feature_sources = {
-        r["source_id"] for r in records if "portrait" in r or r["id"] in feature_citations
-    }
     fields: dict[str, Record] = {}
     retained_assets: set[str] = set()
-    retained_evidence: set[str] = set()
     for claim in records:
         typ = claim.get("assertion_type")
         if typ not in FEATURES:
@@ -117,13 +107,33 @@ def select_fields(
             retained_assets.add(aid)
         citation_ids = sorted({c["id"] for c in evidence})
         fields[subject].setdefault("profile_citations", {})[field] = citation_ids
-        retained_evidence.update(citation_ids)
 
     for rid, r in list(visible.items()):
         if "portrait" in r and rid not in retained_assets:
             del visible[rid]
-    # Only visible baseline claims/personas can independently support a marked
-    # citation. Source-only portrait metadata never becomes an independent root.
+    return fields
+
+
+def prune_profile_evidence(
+    records: list[Record], visible: dict[str, Record], fields: dict[str, Record]
+) -> None:
+    """Keep marked catalog entries only for uses surviving dependency closure."""
+    feature_citations = {
+        e["citation_id"]
+        for r in records
+        if r.get("assertion_type") in FEATURES
+        for e in r["evidence"]
+    }
+    feature_sources = {
+        r["source_id"] for r in records if "portrait" in r or r["id"] in feature_citations
+    }
+    retained_evidence = {
+        cid
+        for subject, selected in fields.items()
+        if subject in visible
+        for citations in selected.get("profile_citations", {}).values()
+        for cid in citations
+    }
     for r in visible.values():
         retained_evidence.update(e["citation_id"] for e in r.get("evidence", []))
         if r["type"] == "persona":
@@ -143,4 +153,3 @@ def select_fields(
             and rid not in sources
         ):
             del visible[rid]
-    return fields

@@ -1,33 +1,34 @@
 """Protected host half of resume_asset_delivery. Invoked over authenticated stdin."""
 
-import hashlib
 import json
 import os
 import re
 import socket
 import stat
-import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
-ROOT = Path("/srv/genealogy")
-BASE = Path("/etc/genealogy/operator")
-ASSETS = Path("/srv/genealogy-assets")
+import private_assets as assets
+from asset_transfer import install_no_replace, sync_directory
+from operation_files import Stop, locked, private_read
+from operator_settings import OperatorSettings, protected_object
+
 phase = "host"
 
 
-def require(ok):
+def require(ok: object) -> None:
     if not ok:
         raise ValueError("host check failed")
 
 
-def isolation(q):
+def isolation(q: dict[str, Any]) -> None:
     from google.auth.compute_engine import Credentials
     from google.auth.transport.requests import AuthorizedSession
 
     # Test the attached identity's permissions without fetching any object as that identity.
-    with AuthorizedSession(Credentials()) as session:
+    with AuthorizedSession(Credentials()) as session:  # type: ignore[no-untyped-call]
         session.trust_env = False
         rights = [
             "storage.buckets.get",
@@ -70,16 +71,16 @@ def isolation(q):
         require(result.status_code == 200 and result.json().get("permissions", []) == [])
 
 
-def receive(q, assets, private_read):
+def receive(q: dict[str, Any], site: OperatorSettings, settings_path: Path) -> None:
     global phase
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    def read(path):
-        return json.loads(private_read(path))
+    BASE = site.operator_dir
+    read = protected_object
 
-    def publish(path, value):
+    def publish(path: Path, value: dict[str, Any]) -> None:
         if not os.path.lexists(path):
             fd, name = tempfile.mkstemp(dir=BASE)
             try:
@@ -87,18 +88,22 @@ def receive(q, assets, private_read):
                     stream.write(json.dumps(value, sort_keys=True).encode() + b"\n")
                     stream.flush()
                     os.fsync(stream.fileno())
-                assets.install_no_replace(name, path)
+                install_no_replace(name, path)
             finally:
                 Path(name).unlink(missing_ok=True)
         require(read(path) == value)
-        assets.sync_directory(BASE)
+        sync_directory(BASE)
 
     phase = "certificate"
     require(re.fullmatch(r"\.[a-zA-Z0-9_-]+\.json", q["staged"]))
     staged = BASE / q["staged"]
-    key = BASE / "asset-reader-key.json"
-    config = BASE / "asset-source.json"
-    pin = BASE / "asset-reader-pin.json"
+    key, config, pin = site.reader_key, site.asset_source, site.reader_pin
+    require(
+        not {staged, key, config, pin}.intersection(
+            {settings_path, BASE / "config.json", site.web_environment, site.database_service}
+        )
+    )
+    require(staged not in (key, config, pin))
     for p in (staged, key, config, pin):
         if os.path.lexists(p):
             require(stat.S_ISREG(p.lstat().st_mode))
@@ -110,8 +115,10 @@ def receive(q, assets, private_read):
         cert = x509.load_pem_x509_certificate(pair["certificate"].encode("ascii"))
         require(cert.fingerprint(hashes.SHA256()).hex() == q["fingerprint"])
         secret = pair["private_key"]
-        require(isinstance(cert.public_key(), rsa.RSAPublicKey))
-        public = cert.public_key().public_numbers()
+        public_key = cert.public_key()
+        if not isinstance(public_key, rsa.RSAPublicKey):
+            raise ValueError("Invalid key type")
+        public = public_key.public_numbers()
         require(public.e == 65537)
         identity["modulus"] = str(public.n)
     else:
@@ -119,7 +126,8 @@ def receive(q, assets, private_read):
         secret = read(key)["private_key"]
         identity["modulus"] = read(pin)["modulus"]
     private = serialization.load_pem_private_key(secret.encode("ascii"), password=None)
-    require(isinstance(private, rsa.RSAPrivateKey) and private.key_size == 2048)
+    if not isinstance(private, rsa.RSAPrivateKey) or private.key_size != 2048:
+        raise ValueError("Invalid key type or size")
     require(
         private.public_key().public_numbers()
         == rsa.RSAPublicNumbers(65537, int(identity["modulus"]))
@@ -152,8 +160,8 @@ def receive(q, assets, private_read):
         time.sleep(delay)
         try:
             with tempfile.TemporaryFile(dir=BASE) as stream:
-                generation = assets.GCS(source).fetch(q["probe"], stream)
-        except assets.Stop as exc:
+                generation = assets.GCS(source, settings=site).fetch(q["probe"], stream)
+        except Stop as exc:
             if not str(exc).startswith(
                 ("Private asset permission denied", "Private asset authentication failed")
             ):
@@ -167,22 +175,33 @@ def receive(q, assets, private_read):
     publish(config, source)
     require(assets.source_config(config) == source)
     staged.unlink(missing_ok=True)
-    assets.sync_directory(BASE)
+    sync_directory(BASE)
 
 
-def audit(assets, checkout, expected):
-    report = assets.audit(checkout / "corpus", ASSETS)
+def audit(checkout: Path, site: OperatorSettings, expected: int) -> None:
+    root = site.asset_root
+    require(
+        os.path.ismount(site.asset_mount) and root.stat().st_dev == site.asset_mount.stat().st_dev
+    )
+    report = assets.audit(checkout / "corpus", root)
     require(report["status"] == "completed" and report["verified"] == expected)
 
 
-def run(q):
+def run(q: dict[str, Any], site: OperatorSettings, settings_path: Path) -> None:
     global phase
     os.umask(0o077)
     require(os.geteuid() == 0 and socket.gethostname().split(".")[0] == q["instance"])
     require(re.fullmatch("[0-9a-f]{40}", q["runtime_commit"]))
+    ROOT, BASE = site.release_root, site.operator_dir
+    require(
+        all(
+            getattr(site, k) == q[k]
+            for k in ("instance", "zone", "domain", "project", "runtime_sa", "reader", "role")
+        )
+    )
     checkout = ROOT / "releases" / q["runtime_commit"] / "checkout"
     provisioning = BASE / "provision"
-    for path in (BASE, provisioning, ROOT, checkout, checkout / "scripts"):
+    for path in (BASE, provisioning, ROOT, ROOT / "releases", checkout.parent, checkout):
         st = path.lstat()
         require(
             path.resolve(strict=True) == path
@@ -191,18 +210,9 @@ def run(q):
             and not st.st_mode & 0o022
         )
     require(stat.S_IMODE(BASE.stat().st_mode) == 0o700)
-    script = checkout / "scripts/private_assets.py"
-    require(script.resolve(strict=True) == script)
-    raw = script.read_bytes()
-    require(
-        hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() == q["adapter"]
-    )
-    sys.path.insert(0, str(checkout / "scripts"))
-    import private_assets
-    from provisioning.core import locked, private_read
-
     with locked(provisioning / "operation.lock"), locked(ROOT / "deploy.lock"):
         phase = "release"
+        require(OperatorSettings.load(settings_path) == site)
         active = json.loads(private_read(BASE / "config.json"))
         fields = (
             "project",
@@ -236,15 +246,5 @@ def run(q):
         phase = "isolation"
         isolation(q)
         phase = "inventory"
-        audit(private_assets, checkout, q["installed"])
-        receive(q, private_assets, private_read)
-
-
-if __name__ == "__main__":
-    try:
-        job = json.load(sys.stdin)
-        run(job)
-        print(json.dumps({"ok": job["action"]}))
-    except Exception:
-        print(json.dumps({"stop": phase}))
-        sys.exit(1)
+        audit(checkout, site, q["installed"])
+        receive(q, site, settings_path)
