@@ -8,9 +8,14 @@ replaying the candidate before sealing. Run once for each reader generation.
    worker pin. Supply only IDs reviewed for complete isolation. Supply any
    additional permission joins as pairs in `extra_links`. The producer adds
    assertion dependencies and depicted people from the original records.
-   Both endpoints must be in that audience's inventory. An untracked
-   endpoint stops measurement because policy issuance can intersect
-   restrictions with inventory membership. Resolve it before proceeding.
+   A valid research assertion outside the audience disqualifies its visible
+   dependent from refinement. Its entire connected component retains the
+   audience fence. No hidden ID enters the review. Missing or malformed
+   records stop measurement. Keep private research private.
+   Research links do not translate a hidden ID into a withdrawal of visible
+   items. For a permission restriction, identify the affected visible items
+   explicitly before issuance. Both endpoints of every permission or depicted
+   person link must be present. Stop if that mapping cannot be established.
 2. Keep the review material private. The binding is a consistency digest.
    Obtain accepted digests from independent protected review of the exact
    generation, pin, audience, document, IDs and joins. Never use a candidate's

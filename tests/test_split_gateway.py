@@ -45,3 +45,41 @@ def test_independent_route(tmp_path, baseline, path):
     row["results"].clear()
     row["item_free_routes"].clear()
     assert check() == 404
+
+
+@pytest.mark.parametrize(
+    "method,status,headers",
+    [
+        ("HEAD", 200, ()),
+        ("GET", 304, ((b"if-none-match", b'"old"'),)),
+        ("GET", 206, ((b"range", b"bytes=0-0"),)),
+    ],
+)
+def test_unmeasured_variant(tmp_path, method, status, headers):
+    calls = []
+
+    async def app(scope, receive, send):
+        calls.append(scope["method"])
+        if len(calls) == 1:
+            await Response(b"", status_code=status, headers={"etag": '"old"'})(scope, receive, send)
+        else:
+            await Response(b"full")(scope, receive, send)
+
+    fence = tmp_path / "policy.json"
+    raw = json.dumps(
+        dict(
+            processed_head=True,
+            deadline=2**62,
+            epoch=5,
+            generations={"g": {"public": dict(denied=["blocked"], deadlines={})}},
+        )
+    ).encode()
+    fence.write_bytes(raw)
+    fence.with_suffix(".lock").write_text(hashlib.sha256(raw).hexdigest())
+    row = dict(results={}, items=["blocked"])
+    gateway = ReleaseGateway(app, fence, dict(public=row, epoch=5), "g", baseline=False)
+    code, body, _, reply = asyncio.run(
+        request(gateway, "/photo", {}, method=method, headers=headers)
+    )
+    assert code == 404 and not body and b"etag" not in dict(reply)
+    assert calls == (["HEAD"] if method == "HEAD" else ["GET", "GET"])

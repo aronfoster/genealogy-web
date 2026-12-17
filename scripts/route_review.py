@@ -44,18 +44,44 @@ def prepare(
         for row in rows
         if isinstance(row, dict) and "id" in row
     )
+    members = set(items)
+    isolated = set(reviewed)
     links = set(extra_links)
     for rid in items:
         row = records[rid]
         if row["id"] != rid:
             raise ValueError("record identity mismatch")
-        for ref in (
-            *row.get("dependencies", []),
-            *row.get("portrait", {}).get("depicted_people", []),
-        ):
-            links.add((rid, ref))
+        # Research support can legitimately be private. Preserve visible
+        # joins, but one hidden dependency disqualifies the entire component
+        # from refinement without sending its identity to the reader.
+        support = row.get("dependencies", [])
+        if not isinstance(support, list):
+            raise ValueError("invalid research dependencies")
+        for ref in support:
+            target = records.get(ref) if isinstance(ref, str) else None
+            if (
+                row["type"] != "assertion"
+                or not target
+                or target.get("id") != ref
+                or target.get("type") != "assertion"
+            ):
+                raise ValueError("invalid research dependency")
+            if ref in members:
+                links.add((rid, ref))
+            else:
+                isolated.discard(rid)
+        if "portrait" in row:
+            portrait = row["portrait"]
+            if (
+                not isinstance(portrait, dict)
+                or not isinstance(people := portrait.get("depicted_people"), list)
+                or not people
+                or not all(isinstance(person, str) for person in people)
+            ):
+                raise ValueError("invalid depicted people")
+            links.update((rid, person) for person in people)
     review: Document = dict(
-        reviewed=sorted(reviewed),
+        reviewed=sorted(isolated),
         links=[list(pair) for pair in sorted(links)],
     )
     review["binding"] = binding(generation, audience, doc, pin, review["reviewed"], review["links"])

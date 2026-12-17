@@ -1,5 +1,6 @@
 """Use independently cited invented material for same-audience controls."""
 
+import pytest
 from browser_scenarios.records import identifier
 from route_dependencies import dependencies
 from test_projection_contract import outputs
@@ -94,7 +95,6 @@ def test_direct_routes(tmp_path):
 def test_review_boundary(tmp_path):
     import asyncio
 
-    import pytest
     from route_dependencies import refine
 
     from genealogy.projection_contract import COLLECTIONS
@@ -138,7 +138,6 @@ class Native:
 def test_refine_measured_results(tmp_path, monkeypatch):
     import asyncio
 
-    import pytest
     import route_dependencies as routes
 
     from genealogy.projection_contract import COLLECTIONS
@@ -206,7 +205,6 @@ def test_refine_measured_results(tmp_path, monkeypatch):
 
 
 def test_protected_review(tmp_path):
-    import pytest
     from route_review import checked, prepare
 
     from genealogy.projection_contract import COLLECTIONS
@@ -251,12 +249,56 @@ def test_protected_review(tmp_path):
         )
 
 
-def test_installed_measurement(tmp_path, database, monkeypatch):
+def hidden_support(root):
+    rows = {r["id"]: r for _, r in read_records(root / "corpus")}
+    hidden = dict(rows[rid("assertion", 900)], id=rid("assertion", 903), visibility="admin")
+    hidden["value"] = {"raw": "Confidential alias"}
+    claim = rows[rid("assertion", 901)]
+    claim["dependencies"].append(hidden["id"])
+    write_record(root / "corpus", hidden)
+    write_record(root / "corpus", claim)
+    return hidden["id"]
+
+
+def test_hidden_support(tmp_path):
+    import json
+
+    from route_review import prepare
+
+    inputs, _, asset, other = independent_story(tmp_path, "public")
+    hidden = hidden_support(tmp_path)
+    records = {r["id"]: r for _, r in read_records(tmp_path / "corpus")}
+    for doc in outputs(tmp_path, inputs, STORIES):
+        scope = doc["audience"]
+        selected = dependencies(doc, scope)["/stories/" + other["id"]]
+
+        def review():
+            return prepare("a" * 64, scope, doc, {}, records, reviewed=selected, extra_links=())
+
+        result = review()
+        assert hidden not in json.dumps([doc, result])
+        assert selected - set(result["reviewed"]) == {rid("assertion", 901)}
+        assert [rid("assertion", 901), rid("assertion", 900)] in result["links"]
+        for key, change in [
+            (asset["id"], dict(portrait=None)),
+            (asset["id"], dict(portrait=dict(depicted_people=None))),
+            (asset["id"], dict(portrait=dict(depicted_people=["absent"]))),
+            (rid("assertion", 901), dict(dependencies=None)),
+            (rid("assertion", 901), dict(dependencies=["missing"])),
+        ]:
+            original = records[key]
+            records[key] = original | change
+            with pytest.raises(ValueError):
+                review()
+            records[key] = original
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_installed_measurement(tmp_path, database, monkeypatch, hidden):
     """Run the paired native worker path in public CI without a host receiver."""
     import asyncio
     from contextlib import ExitStack, nullcontext
 
-    import pytest
     import split_routes
     from route_review import prepare
     from test_stories import stage
@@ -266,6 +308,8 @@ def test_installed_measurement(tmp_path, database, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     inputs, story, asset, other = independent_story(tmp_path, "public")
+    if hidden:
+        hidden_support(tmp_path)
     admin, dsns = database
     docs = {d["audience"]: d for d in stage(tmp_path, inputs, admin, STORIES)}
     (tmp_path / "portraits").symlink_to(tmp_path / "assets")
@@ -273,7 +317,9 @@ def test_installed_measurement(tmp_path, database, monkeypatch):
     generation = "a" * 64
     pin = dict(epoch=5, projection_profile=STORIES, recovery=False)
     path = "/stories/" + other["id"]
-    selected = dependencies(docs["public"], "public")[path]
+    control = "/api/sources/" + rid("source", 3)
+    paths = dependencies(docs["public"], "public")
+    selected = paths[path] | paths[control]
 
     with ExitStack() as stack:
         store = PostgresStore(*dsns)
@@ -318,7 +364,10 @@ def test_installed_measurement(tmp_path, database, monkeypatch):
             measure((), wrong=True)
         exact = measure(())
         _, _, key, _ = asyncio.run(split_routes.request(app, path, {}))
-        assert exact["public"]["results"][key] == sorted(selected)
+        assert exact["public"]["results"][key] == ("audience" if hidden else sorted(paths[path]))
+        _, _, independent, _ = asyncio.run(split_routes.request(app, control, {}))
+        assert exact["public"]["results"][independent] == sorted(paths[control])
+        assert not (tmp_path / "fence.json").exists() and not (tmp_path / "fence.lock").exists()
         assert set(exact["family"]["results"].values()) == {"audience"}
         joined = measure(((other["subjects"][0], asset["id"]),))
         assert joined["public"]["results"][key] == "audience"

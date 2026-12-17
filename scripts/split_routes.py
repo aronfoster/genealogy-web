@@ -8,12 +8,13 @@ import json
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from split_gateway import ITEM_FREE_ROUTES, ReleaseGateway, result_id
 
 # Even access and feedback HTML can include a navigation hint from the story catalogue.
-INDEPENDENT = sorted(r for r in ITEM_FREE_ROUTES if "/api/" in r or "/static/" in r)
+INDEPENDENT = sorted(ITEM_FREE_ROUTES)
 AUDIENCES = ("public", "family")
 Document = dict[str, Any]
 Headers = tuple[tuple[bytes, bytes], ...]
@@ -272,7 +273,22 @@ async def verify_gateway(
 ) -> None:
     # Exercise the same two inventories and cookie-dependent audience selection
     # as the installed slot. The disposable fence is never published.
-    fence = Path("fence.json")
+    with TemporaryDirectory(dir=".") as directory:
+        await _verify_fence(
+            app, state, audience, coverage, doc, generation, pin, Path(directory) / "fence.json"
+        )
+
+
+async def _verify_fence(
+    app: Any,
+    state: Mapping[str, Any],
+    audience: str,
+    coverage: Document,
+    doc: Document,
+    generation: str,
+    pin: Document,
+    fence: Path,
+) -> None:
     epoch = pin["epoch"]
     gateway = ReleaseGateway(
         app, fence, coverage | {"epoch": epoch}, generation, baseline=pin["recovery"]

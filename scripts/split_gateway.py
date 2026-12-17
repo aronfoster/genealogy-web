@@ -25,14 +25,11 @@ CONDITIONAL = {b"range", b"if-range", b"if-none-match", b"if-modified-since"}
 # Both the installed gateway and signed per-audience inventory must agree.
 ITEM_FREE_ROUTES = frozenset(
     (
-        "GET /access",
-        "GET /access/complete",
         "GET /api/access/bootstrap",
         "GET /api/access/status",
         "POST /api/access/exchange",
         "POST /api/access/request",
         "POST /api/access/logout",
-        "GET /feedback",
         "POST /api/feedback",
         "GET /static/access.js",
         "GET /static/navigation.js",
@@ -145,7 +142,6 @@ class ReleaseGateway:
             not scope.get("root_path")
             and not scope.get("query_string")
             and route in ITEM_FREE_ROUTES
-            and (scope["path"].startswith("/api/") or scope["path"].startswith("/static/"))
             and scope["raw_path"] == scope["path"].encode()
         )
 
