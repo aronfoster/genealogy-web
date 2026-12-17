@@ -47,6 +47,7 @@ class OperatorSettings:
     reader_role: str
     release_root: Path
     asset_root: Path
+    asset_mount: Path
     data_mount: Path
     operator_dir: Path
     asset_source: Path
@@ -76,7 +77,11 @@ class OperatorSettings:
             raise Stop("Invalid operator settings fields or version")
         for name, kind in get_type_hints(cls).items():
             if kind is Path:
-                obj[name] = absolute_path(obj[name])
+                obj[name] = (
+                    Path("/")
+                    if name == "asset_mount" and obj[name] == "/"
+                    else absolute_path(obj[name])
+                )
         settings = cls(**obj)
         settings.validate()
         return settings
@@ -100,6 +105,14 @@ class OperatorSettings:
             and self.runtime_sa != self.reader
         ):
             raise Stop("Invalid operator identity or location")
+        # Direct callers can construct settings without using the JSON loader.
+        for name, kind in get_type_hints(type(self)).items():
+            if kind is Path:
+                value = getattr(self, name)
+                if not isinstance(value, Path):
+                    raise Stop("Invalid installation path")
+                if name != "asset_mount" or value != Path("/"):
+                    absolute_path(str(value))
         roots = (self.release_root, self.asset_root, self.operator_dir)
         files = (
             self.asset_source,
@@ -116,6 +129,11 @@ class OperatorSettings:
                 if i != j
             )
             or any(self.data_mount.is_relative_to(root) for root in roots)
+            or self.asset_mount not in self.asset_root.parents
+            or (
+                self.data_mount in self.asset_root.parents
+                and not self.asset_mount.is_relative_to(self.data_mount)
+            )
             or len(set(files)) != len(files)
             or any(p.parent != self.operator_dir for p in files)
         ):

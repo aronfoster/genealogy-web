@@ -106,7 +106,21 @@ def source():
             if "alt" in query:
                 assert query.get("ifGenerationMatch") == [str(generation)]
                 assert query.get("generation") == [str(generation)]
-                if state["generation_race"]:
+                if "ranges" in state:
+                    header = self.headers.get("Range")
+                    state["ranges"].append((header, query))
+                    if header is None:
+                        self.respond(200, data[: len(data) // 2], raw=True, length=len(data))
+                    else:
+                        start = int(header.removeprefix("bytes=").removesuffix("-"))
+                        self.send_response(206)
+                        self.send_header(
+                            "Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}"
+                        )
+                        self.send_header("Content-Length", str(len(data) - start))
+                        self.end_headers()
+                        self.wfile.write(data[start:])
+                elif state["generation_race"]:
                     self.respond(412, {"error": {"code": 412, "message": "fixture-private-secret"}})
                 elif state["interrupt"]:
                     self.respond(200, data[:2], raw=True, length=len(data))
@@ -193,9 +207,11 @@ def settings_file(tmp_path):
 
 
 @pytest.fixture
-def release(tmp_path, settings_file):
+def release(tmp_path, settings_file, monkeypatch):
     settings = OperatorSettings.load(settings_file)
     private_dir(settings.operator_dir)
+    private_dir(settings.asset_root)
+    monkeypatch.setattr(assets.os.path, "ismount", lambda path: path == settings.asset_mount)
     write_json(settings.asset_source, CONFIG)
     checkout = tmp_path / "checkout"
     data = b"Invented workshop slip"
@@ -263,8 +279,10 @@ def test_real_sdk_create_only_readback_delivery_audit(release, source, tmp_path)
     assert first["generation"] == "7"
     assert source["objects"] == {key: (payload, 7)}
     original.unlink()
+    settings.asset_root.rmdir()
     assert assets.audit(corpus, settings.asset_root)["unsafe_root"]
     assert not settings.asset_root.exists()
+    private_dir(settings.asset_root)
     report = assets.deliver(corpus, settings, client=client)
     assert report["objects"][0]["generation"] == "7"
     assert target.read_bytes() == payload and target.stat().st_nlink == 1
@@ -374,7 +392,7 @@ def test_invalid_corpus_fails_before_disk_write(release):
     next(corpus.rglob("*.json")).write_bytes(b"{")
     with pytest.raises(Stop, match="metadata"):
         assets.deliver(corpus, settings)
-    assert not settings.asset_root.exists()
+    assert not list(settings.asset_root.iterdir())
 
 
 def test_delivery_rejects_link_and_respects_lock(release, tmp_path):
@@ -463,8 +481,9 @@ def test_receipts_never_overwrite(tmp_path):
 def test_source_checks_credential_file_before_use(release):
     _, settings = release
     write_json(settings.asset_source, dict(CONFIG, credentials_file=str(settings.reader_key)))
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(Stop, match="unavailable") as error:
         assets.source_config(settings.asset_source)
+    assert str(settings.reader_key) not in str(error.value)
     settings.reader_key.symlink_to(settings.asset_source)
     with pytest.raises(Stop, match="Symlink"):
         assets.source_config(settings.asset_source)
@@ -518,3 +537,112 @@ def test_explicit_reader_credentials_reach_sdk(release, source, monkeypatch):
     assert call["credentials"].service_account_email == settings.reader
     assert call["credentials"].scopes == ["https://www.googleapis.com/auth/devstorage.read_only"]
     assert call["client_options"] == {"api_endpoint": "https://storage.googleapis.com"}
+
+
+@pytest.mark.parametrize("missing", ["mount", "root"])
+def test_missing_asset_storage_fails_before_any_writes(release, source, monkeypatch, missing):
+    corpus, settings = release
+    if missing == "root":
+        settings.asset_root.rmdir()
+    else:
+        monkeypatch.setattr(assets.os.path, "ismount", lambda _: False)
+    with pytest.raises(Stop, match="mount"):
+        assets.deliver(corpus, settings, client=source["client"])
+    assert not source["requests"]
+    assert not list(settings.asset_root.glob("*"))
+    assert settings.asset_root.exists() == (missing != "root")
+
+
+@pytest.mark.parametrize("mode", [0o500, 0o600, 0o750, 0o755])
+def test_exact_subdirectory_permissions(release, source, mode):
+    corpus, settings = release
+    (row,) = assets.inventory(corpus)
+    write_record(corpus, dict(row, storage_key="nested/slip.txt"))
+    folder = settings.asset_root / "nested"
+    folder.mkdir()
+    folder.chmod(mode)
+    try:
+        with pytest.raises(Stop, match="directory"):
+            assets.deliver(corpus, settings, client=source["client"])
+        assert assets.audit(corpus, settings.asset_root)["unsafe_ids"] == [row["id"]]
+        assert not source["requests"]
+    finally:
+        folder.chmod(0o700)
+
+
+def test_sdk_resumes_partial_download_on_pinned_generation(release, source):
+    corpus, settings = release
+    (row,) = assets.inventory(corpus)
+    data = bytes(range(256)) * 2048
+    digest = hashlib.sha256(data).hexdigest()
+    write_record(corpus, dict(row, byte_size=len(data), sha256=digest))
+    source["objects"][CONFIG["prefix"] + "/sha256/" + digest] = (data, 71)
+    source["ranges"] = []
+    result = assets.deliver(corpus, settings, client=source["client"])
+    initial, resume = source["ranges"]
+    assert initial[0] is None
+    assert resume[0] == f"bytes={len(data) // 2}-"
+    for _, query in source["ranges"]:
+        assert query["ifGenerationMatch"] == query["generation"] == ["71"]
+    assert result["objects"][0]["generation"] == "71"
+    assert (settings.asset_root / row["storage_key"]).read_bytes() == data
+
+
+def test_resumed_receipt_only_attests_new_downloads(release, source):
+    corpus, settings = release
+    first, _, payload, target = seed(release, source)
+    other = b"Second invented asset"
+    digest = hashlib.sha256(other).hexdigest()
+    second = dict(
+        first,
+        id=identifier("asset", 2),
+        storage_key="second.txt",
+        byte_size=len(other),
+        sha256=digest,
+    )
+    write_record(corpus, second)
+    with pytest.raises(Stop, match="missing"):
+        assets.deliver(corpus, settings, client=source["client"])
+    assert target.read_bytes() == payload
+    source["objects"].clear()
+    source["objects"][CONFIG["prefix"] + "/sha256/" + digest] = (other, 9)
+    result = assets.deliver(corpus, settings, client=source["client"])
+    assert result["installed"] == 1 and result["verified"] == 2
+    assert [(o["asset_id"], o["generation"]) for o in result["objects"]] == [(second["id"], "9")]
+
+
+def test_intake_rejects_growth_before_upload(release, source, tmp_path, monkeypatch):
+    corpus, settings = release
+    row, _, payload, _ = seed(release, source)
+    original = tmp_path / "original"
+    original.write_bytes(payload)
+    receipt = tmp_path / "protected/receipt"
+    open_verified = assets.open_verified
+
+    def grow(path, record):
+        stream = open_verified(path, record)
+        with path.open("ab") as f:
+            f.write(b"unexpected growth")
+        return stream
+
+    monkeypatch.setattr(assets, "open_verified", grow)
+    with pytest.raises(Stop, match="exceeded"):
+        assets.intake(
+            corpus, row["id"], original, settings.asset_source, receipt, client=source["client"]
+        )
+    assert not receipt.exists() and not source["requests"]
+
+
+def test_nested_device_refused(tmp_path):
+    with pytest.raises(Stop, match="device"):
+        assets.managed_directory(tmp_path, create=False, device=tmp_path.stat().st_dev + 1)
+
+
+def test_shared_storage_is_counted_once(release, source):
+    corpus, settings = release
+    first, _, _, _ = seed(release, source)
+    second = dict(first, id=identifier("asset", 2))
+    write_record(corpus, second)
+    result = assets.deliver(corpus, settings, client=source["client"])
+    assert result["installed"] == result["verified"] == 1
+    assert result["objects"][0]["asset_id"] == second["id"]

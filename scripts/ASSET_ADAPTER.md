@@ -22,7 +22,14 @@ directory. Configure the data mount, region, zone, instance, domain, runtime
 service account email, reader account ID and custom role ID. The reader must
 be a separate identity. The adapter uses the project, reader identity, source,
 key and asset location for downloads. Other settings are for callers.
-The caller must verify mount availability, host identity, effective IAM and the
+Set `asset_mount` to the filesystem mount point containing the originals.
+It may match the database's `data_mount` or be independent. Choose `/` only
+when storage on the root filesystem is intentional. Pre-create `asset_root`
+strictly below the asset mount. Delivery checks the mount point and device
+before opening its lock and requires mode 0700 throughout the asset tree.
+Verify the correct volume identity separately and prevent remounts during
+operations. Read-only audit inspects the directory supplied to it and cannot
+certify the mounted volume. Check host identity, effective IAM and the
 reader pin before running delivery.
 
 The existing version 1 intake source is a separate 0600 JSON file.
@@ -55,12 +62,23 @@ python scripts/private_assets.py audit --corpus "$CORPUS" --assets "$ASSETS"
 Intake freezes the reviewed bytes, creates only absent objects and downloads
 the selected generation to verify it before issuing a receipt. Delivery verifies
 existing files before downloading missing objects. Each read is conditional on
-the generation observed at metadata lookup. The receipt records that generation.
-Compare it to any required intake generation separately. Never infer a grant
-or release approval from a receipt. On interruption, audit and rerun with fresh
-receipt paths. An already verified object needs no network read. Conflicting
-files are never replaced. Audit prints record identifiers on failure, so keep
-output and diagnostics private.
+the generation observed at metadata lookup. The SDK can resume a partial
+read at a byte offset within that generation. Size and SHA-256 must match
+before installation. Conflicting files are never replaced.
+
+A completed delivery receipt counts distinct storage keys. `verified` includes
+existing files. `installed` and `objects` cover downloads in this attempt only.
+For identical references sharing a key, the last record encountered supplies
+the representative asset ID. Reconcile all references through the inventory.
+
+An interrupted run can leave verified files without a delivery receipt.
+Audit and retry with a fresh receipt path. Previously verified files need
+no network read, so their generations will be absent from the new receipt.
+When generation evidence is required, probe those objects and compare with
+their approved intake generations. A new probe establishes the current source
+generation only. It cannot reconstruct which generation an earlier attempt
+downloaded. Never infer a grant or release approval from a receipt. Audit
+prints record identifiers on failure, so keep diagnostics private.
 
 For a receiver probe, use `GCS(source, settings=site).fetch(row, stream)`
 with a fresh private binary stream and compare the returned generation to

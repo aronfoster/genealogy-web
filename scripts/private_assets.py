@@ -59,7 +59,10 @@ def source_config(path: Path) -> dict[str, Any]:
             or not Path(config["credentials_file"]).is_absolute()
         ):
             raise Stop("Private reader credentials_file must be an absolute protected path")
-        private_read(absolute_path(config["credentials_file"]), max_bytes=65536)
+        try:
+            private_read(absolute_path(config["credentials_file"]), max_bytes=65536)
+        except OSError:
+            raise Stop("Protected reader credential is unavailable") from None
     return config
 
 
@@ -251,26 +254,32 @@ class GCS:
 
 def destination(root: Path, key: str, *, create: bool = False) -> Path:
     target = root / key
-    no_links(target)
+    device = root.stat().st_dev
     for directory in reversed(target.parent.relative_to(root).parents):
         # Parents returned here exclude the leaf directory itself.
-        managed_directory(root / directory, create=create)
-    managed_directory(target.parent, create=create)
+        managed_directory(root / directory, create=create, device=device)
+    managed_directory(target.parent, create=create, device=device)
+    no_links(target)
     return target
 
 
-def managed_directory(path: Path, *, create: bool) -> None:
+def managed_directory(path: Path, *, create: bool, device: int) -> None:
     no_links(path)
-    if os.path.lexists(path / ".git"):
-        raise Stop("Asset path crosses a Git checkout")
     if not path.exists() and not create:
         return
     if create and not path.exists():
         path.mkdir(mode=0o700)
         sync_directory(path.parent)
     info = path.stat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise Stop("Unsafe private asset directory owner/type/mode")
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or info.st_dev != device
+    ):
+        raise Stop("Unsafe private asset directory owner/type/mode/device")
+    if os.path.lexists(path / ".git"):
+        raise Stop("Asset path crosses a Git checkout")
 
 
 def audit(corpus: Path, root: Path) -> dict[str, Any]:
@@ -321,7 +330,12 @@ def deliver(corpus: Path, settings: OperatorSettings, *, client: Any = None) -> 
     # Duplicate references to identical storage bytes need one installation.
     rows = list({r["storage_key"]: r for r in inventory(corpus)}.values())
     outside_sources(root, corpus)
-    private_dir(root)
+    # The database and originals can occupy separate filesystems. Never
+    # provision a missing mount or its asset directory during delivery.
+    mount = settings.asset_mount
+    if not os.path.ismount(mount) or not root.is_dir() or root.stat().st_dev != mount.stat().st_dev:
+        raise Stop("Configured asset mount or asset root is unavailable")
+    managed_directory(root, create=False, device=mount.stat().st_dev)
     with locked(root / ".asset-delivery.lock"):
         missing = []
         # Refuse every known conflict before downloading anything.
@@ -384,8 +398,9 @@ def intake(
         # Freeze the verified bytes in a private spool before network I/O. The
         # caller's original may change, but an accepted digest must never change.
         with tempfile.TemporaryFile(dir=receipt.parent) as spool:
+            writer = BoundedWriter(spool, row["byte_size"])
             while chunk := original.read(1024 * 1024):
-                spool.write(chunk)
+                writer.write(chunk)
             verify(spool, row)
             source = GCS(config_data, intake=True, client=client)
             source.accept(row, spool)
@@ -447,7 +462,7 @@ def main() -> None:
         if args.action == "deliver":
             settings = OperatorSettings.load(args.settings)
             if any(
-                args.receipt.resolve().is_relative_to(p)
+                args.receipt.resolve().is_relative_to(p.resolve())
                 for p in (settings.asset_root, settings.operator_dir, settings.release_root)
             ):
                 raise Stop("Use a separate receipt directory")

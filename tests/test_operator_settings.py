@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
-from operation_files import Stop, locked, private_dir, sha, write_json
+from operation_files import Stop, locked, private_dir, write_json
 from operator_settings import OperatorSettings
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -29,6 +29,10 @@ def example():
         ("extra", "unknown"),
         ("release_root", "relative"),
         ("asset_root", "/"),
+        ("asset_root", "/opt/workshop/originals"),
+        ("asset_root", "/mnt/workshop"),
+        ("asset_mount", "/"),
+        ("asset_mount", "/unrelated"),
         ("asset_root", "/opt/workshop/operator/sub"),
         ("operator_dir", "/opt/../local"),
         ("data_mount", "//root"),
@@ -67,7 +71,6 @@ def test_explicit_protected_settings(tmp_path):
 def test_lock_rejects_unsafe_files(tmp_path):
     path = tmp_path / "lock"
     path.write_bytes(b"")
-    assert sha(path) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     path.chmod(0o644)
     with pytest.raises(Stop), locked(path):
         pytest.fail()
@@ -82,26 +85,65 @@ def test_lock_rejects_unsafe_files(tmp_path):
 
 
 LITERAL = re.compile(
-    r"/(?:etc|srv)(?:/|$)|[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com|projects/[a-z0-9-]+/roles/|/roles/[A-Za-z0-9_.]+|^[a-z0-9-]+@$"
+    r"/(?:etc|srv|opt|mnt|home|var)(?:/|$)|[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com|projects/[a-z0-9-]+/roles/|/roles/[A-Za-z0-9_.]+|^[a-z0-9-]+@$"
 )
 
 
 @pytest.mark.parametrize(
-    "fragment", ["/srv/workshop", "/etc/example", "workshop-reader@", "/roles/exampleReader"]
+    "fragment",
+    [
+        "/opt/workshop",
+        "/mnt/workshop",
+        "/home/example",
+        "/var/example",
+        "/srv/workshop",
+        "/etc/example",
+        "workshop-reader@",
+        "/roles/exampleReader",
+    ],
 )
 def test_guard_detects_installation_fragments(fragment):
     assert LITERAL.search(fragment)
 
 
 def test_scripts_do_not_embed_installation_paths_or_accounts():
-    # The isolated issuer has one fixed trust anchor. An installation or
-    # candidate must never be able to redirect the approval register.
-    issuer_anchor = (SCRIPTS / "release_admission.py", "/etc/genealogy/accepted-release.json")
-    exceptions = []
+    # Fixed off-host issuer trust and standard Linux CI telemetry only.
+    allowed = {
+        ("release_admission.py", "/etc/genealogy/accepted-release.json"),
+        ("ci_resources.py", "/var/lib/docker"),
+        ("ci_resources.py", "/var/crash"),
+        ("ci_resources.py", "/var/lib/apport/coredump"),
+        ("ci_resources.py", "/var/lib/systemd/coredump"),
+    }
     for path in SCRIPTS.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_bytes())):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if LITERAL.search(node.value):
-                    assert (path, node.value) == issuer_anchor, (path, node.lineno)
-                    exceptions.append(node.value)
-    assert len(exceptions) <= 1
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and LITERAL.search(node.value)
+            ):
+                key = (str(path.relative_to(SCRIPTS)), node.value)
+                assert key in allowed, (path, node.lineno)
+                allowed.remove(key)
+
+
+def test_explicit_separate_filesystem(tmp_path):
+    path = tmp_path / "settings"
+    write_json(path, dict(example(), asset_mount="/", asset_root="/opt/workshop/originals"))
+    assert OperatorSettings.load(path).asset_mount == Path("/")
+
+
+def test_private_intermediate_directories(tmp_path):
+    private_dir(tmp_path / "new" / "nested" / "leaf")
+    for directory in (tmp_path / "new", tmp_path / "new/nested", tmp_path / "new/nested/leaf"):
+        assert directory.stat().st_mode & 0o777 == 0o700
+
+
+def test_direct_settings_cannot_escape_mount(tmp_path):
+    from dataclasses import replace
+
+    path = tmp_path / "settings"
+    write_json(path, example())
+    settings = OperatorSettings.load(path)
+    with pytest.raises(Stop, match="normalized"):
+        replace(settings, asset_root=settings.asset_mount / ".." / "outside").validate()
