@@ -3,9 +3,14 @@
 from genealogy.projection_contract import COLLECTIONS, STORIES, validate_output
 from genealogy.stories import story_references
 
+# Local availability limits, not a change to the signed inventory format.
+# Cap each repeated list and total extra bytes per audience to bound growth
+# across many direct routes. Overflow leaves the original audience fence.
+MAX_COMPONENT = 1024
+MAX_EXTRA_BYTES = 4 * 1024 * 1024
+
 # Direct lookups and their joins follow serving identities. Listings, searches,
 # counts, unknown handlers and unmeasured variants retain the native fence.
-MAX_COMPONENT = 1024
 DETAIL = {
     "people": ("people", "family"),
     "personas": ("records",),
@@ -38,7 +43,7 @@ def dependencies(doc, audience):
         if "story" in row:
             # Inline citations live inside prose, not in standalone string fields.
             refs.update(story_references(row))
-        if "sha256" in row:
+        if row.get("sha256"):
             refs.add(aliases.setdefault(row["sha256"], rid))
         for ref in refs:
             edges[rid].add(ref)
@@ -100,7 +105,7 @@ async def refine(native, coverage, app, state, audience, documents, pin, *, revi
         raise ValueError("incomplete native membership")
     # Bound added inventory per audience. Large connected families otherwise
     # repeat the same ID list for every URL. Retain coarse results on overflow.
-    remaining = 4 * 1024 * 1024
+    remaining = MAX_EXTRA_BYTES
     results = coverage["results"].copy()
     for path, refs in paths.items():
         if not refs or len(refs) > MAX_COMPONENT or refs == items or not refs <= reviewed:

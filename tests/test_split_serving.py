@@ -185,8 +185,14 @@ def test_complete_gateway_rejects_unknown_restrictions():
     options = dict(
         approved_family=False, known_epoch=1, gateway_covers_all=True, audience_items=result.items
     )
-    assert eligible(result, current=policy, now=79, **options)
-    assert not eligible(result, current=policy, now=80, **options)
-    assert not eligible(
-        result, current=replace(policy, denied=frozenset({"missing"})), now=79, **options
-    )
+    for route in (result, replace(result, items=frozenset())):
+        for baseline in (False, True):
+            assert eligible(route, current=policy, now=79, baseline=baseline, **options)
+            assert not eligible(route, current=policy, now=80, baseline=baseline, **options)
+            assert not eligible(
+                route,
+                current=replace(policy, denied=frozenset({"missing"})),
+                now=79,
+                baseline=baseline,
+                **options,
+            )

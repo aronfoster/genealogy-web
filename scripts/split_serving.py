@@ -72,16 +72,10 @@ def eligible(
         ):
             return False
         # Exact native lists are usable only inside a complete generation inventory.
-        if (
-            gateway_covers_all
-            and route.items
-            and (
-                not route.items <= audience_items
-                or not current.denied <= audience_items
-                or any(
-                    now >= until and item not in audience_items for item, until in current.deadlines
-                )
-            )
+        if gateway_covers_all and (
+            not route.items <= audience_items
+            or not current.denied <= audience_items
+            or any(now >= until and item not in audience_items for item, until in current.deadlines)
         ):
             return False
         scope = audience_items if baseline else route.items

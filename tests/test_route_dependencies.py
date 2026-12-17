@@ -125,3 +125,81 @@ def test_review_boundary(tmp_path):
         check(coverage | dict(items=items[:-1]), set(items))
     with pytest.raises(ValueError, match="original"):
         check(coverage | dict(results={"key": []}), set(items))
+
+
+class Native:
+    VARIANTS = [("GET", ()), ("HEAD", ())]
+
+    async def request(self, app, path, state, *, family, method, headers):
+        assert not family
+        return None, None, f"{method} {path}", None
+
+
+def test_refine_measured_results(tmp_path, monkeypatch):
+    import asyncio
+
+    import pytest
+    import route_dependencies as routes
+
+    from genealogy.projection_contract import COLLECTIONS
+
+    inputs, story, asset, other = independent_story(tmp_path, "public")
+    doc = outputs(tmp_path, inputs, STORIES)[0]
+    # This second source and its portrait have no link to the workshop except
+    # the identical bytes. Neither URL can escape a restriction on the first.
+    alias = dict(doc["assets"][0], id=rid("asset", 920), source_id=rid("source", 2))
+    assert alias["sha256"] == asset["sha256"]
+    doc["assets"].append(alias)
+    items = sorted(r["id"] for c in COLLECTIONS for r in doc[c])
+    paths = dependencies(doc, "public")
+    original = {f"GET {path}": "audience" for path in paths}
+    original.update(
+        {f"HEAD {path}": "audience" for path in paths if path.startswith("/portraits/")}
+    )
+    original["GET /stories"] = "audience"
+
+    def measure(results):
+        coverage = dict(items=items, results=results)
+        return asyncio.run(
+            routes.refine(
+                Native(),
+                coverage,
+                None,
+                {},
+                "public",
+                {"public": doc},
+                dict(recovery=False, projection_profile=STORIES),
+                reviewed=set(items),
+            )
+        )["results"]
+
+    first = "/stories/" + story["id"]
+    second = "/stories/" + other["id"]
+    measured = measure(original)
+    assert set(original.values()) == {"audience"}
+    assert measured.keys() == original.keys()
+    assert measured["GET /stories"] == "audience"
+    assert measured["GET " + first] == sorted(paths[first])
+    assert measured["GET " + second] == sorted(paths[second])
+    assert paths[first].isdisjoint(paths[second])
+    for aid in (asset["id"], alias["id"]):
+        for method in ("GET", "HEAD"):
+            for suffix in ("", "/thumbnail"):
+                refs = measured[f"{method} /portraits/public/{aid}{suffix}"]
+                assert refs == sorted(paths[first])
+                assert {asset["id"], alias["id"], alias["source_id"]} <= set(refs)
+
+    changed = original.copy()
+    del changed["GET " + first]
+    with pytest.raises(ValueError, match="native measurement changed"):
+        measure(changed)
+
+    with monkeypatch.context() as m:
+        m.setattr(routes, "MAX_EXTRA_BYTES", 1)
+        assert measure(original) == original
+    monkeypatch.setattr(routes, "MAX_COMPONENT", 1)
+    limited = measure(original)
+    source = rid("source", 3)
+    assert limited["GET /sources/" + source] == "audience"
+    assert limited["GET /api/sources/" + source] == [source]
+    assert limited["GET " + first] == "audience"
