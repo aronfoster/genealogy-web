@@ -201,6 +201,8 @@ JOBS = "actions/runs/10/attempts/1/jobs?per_page=100&page=1"
         "direct",
         "gap",
         "rewrite",
+        "squash",
+        "stale-base",
         "unsigned",
         "wrong-owner",
         "failed",
@@ -237,6 +239,12 @@ def test_reject_at_reservation(sample, role, fault):
         entries.pop(0)
     elif fault == "rewrite":
         commit["parents"][0]["sha"] = "a" * 40
+    elif fault == "squash":
+        api["git/commits/" + entries[1]["commit"]]["parents"].pop()
+    elif fault == "stale-base":
+        # The PR still reports the captured base, but main moved before merge.
+        parents = api["git/commits/" + entries[1]["commit"]]["parents"]
+        parents[0]["sha"] = "d" * 40
     elif fault == "unsigned":
         entries[0]["signature"] = "00" * 64
     elif fault == "wrong-owner":
