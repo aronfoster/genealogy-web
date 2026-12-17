@@ -18,6 +18,12 @@ dependencies and the reviewed, non-editable genealogy wheel in a dedicated
 operator must already trust that interpreter, its startup files and third-party
 dependencies. The input digests cannot authenticate the executing interpreter.
 
+The launcher checks ownership and permissions on tool files, installed
+package entries and parent directories. Use root or the executing user as
+owner and remove group and other write permissions. Only an ancestor above
+the checked root can be a trusted sticky directory with a protected child.
+Use a dedicated, immutable installation even when those checks pass.
+
 Derive the following SHA-256 pins independently from approved artifacts in a
 trusted Linux environment. Record them with the public revision and wheel
 identity. Do not take expected values from a candidate or the host being checked.
@@ -57,7 +63,7 @@ verified files and environment unchanged during the operation.
   instance, runtime service account, domain, runtime and corpus commits and
   build year. These must match the installation and selected combined release.
   The host requires its existing active configuration, locks, release metadata
-  and operation journal. Pending or split state prevents setup.
+  and operation journal. See the layout and pending-state rules below.
 * Under the configured operator directory, the hidden staged JSON file holds
   the numeric account ID as a string in `uid`, PEM `certificate` and PEM
   `private_key`. Only the host reads the private key. The pin binds the account,
@@ -74,6 +80,25 @@ verified files and environment unchanged during the operation.
   inventory pin is SHA-256 over compact JSON of sorted `[sha256, byte_size]`
   pairs, without a trailing newline, from the approved records. The installed
   count is the number of distinct existing storage keys in the active corpus.
+
+## Expected layout
+
+Paths below are relative to the named roots. The normal installer supplies
+the release metadata. Do not create placeholder state or clear pending files.
+
+* Under `host_tools`, use `.venv/bin/python` and the six files in `scripts/`.
+* Under `operator_dir`, the receiver reads `config.json` and takes
+  `provision/operation.lock` before the release lock. It refuses any
+  `split-installation.json`, `split-pending.json` or `split-receipt.json`
+  under `provision/updates/`. A host `pending.json` there is accepted only
+  when completed, with no conflicting configuration, under both locks.
+* Under `release_root`, the receiver takes `deploy.lock`, checks
+  `operation.json` and requires `current` to resolve to
+  `releases/<runtime_commit>`. That directory contains `release.json`
+  and `checkout/corpus/`.
+* On the workstation the `updates/` directory beside `--config` must
+  contain none of those four markers, even a completed `pending.json`.
+  The workstation lacks the host locks and cannot reconcile an old journal.
 
 ## Invocation and recovery
 
@@ -101,7 +126,10 @@ Wait for the host operation to finish. Preserve locks, staged state and the
 pin. Retry **without** `--grant`. If still absent, investigate revocation and
 confirm authority before any new grant. Never remove locks or run the updater
 to force completion. Investigate conflicting files or identities privately.
-A phase-only failure keeps credentials and provider details out of diagnostics.
+Fixed phase names identify failed checks without exposing credential or
+provider details. For `locks`, wait for the active operation. For `updates`,
+check the journals. For `mount`, confirm the volume and device. For
+`generation`, reconcile the current object with the approved intake receipt.
 
 ## Verification
 

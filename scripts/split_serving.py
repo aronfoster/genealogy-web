@@ -71,7 +71,12 @@ def eligible(
             or current.epoch < known_epoch
         ):
             return False
-        if baseline and not route.items <= audience_items:
+        # Exact native lists are usable only inside a complete generation inventory.
+        if gateway_covers_all and (
+            not route.items <= audience_items
+            or not current.denied <= audience_items
+            or any(now >= until and item not in audience_items for item, until in current.deadlines)
+        ):
             return False
         scope = audience_items if baseline else route.items
         return not (scope & current.denied) and all(

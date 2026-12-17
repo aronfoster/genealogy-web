@@ -358,6 +358,7 @@ def test_download_failure_leaves_stage_and_never_publishes_source(env, tmp_path)
     with pytest.raises(ValueError):
         setup.resume(api, remote, Q, BATCH, EXPECTED, True)
     assert (tmp_path / Q["staged"]).exists() and not (tmp_path / "asset-source.json").exists()
+    assert receiver.phase == "generation"
     files.generation = 42
     setup.resume(api, remote, Q, BATCH, EXPECTED, False)
     assert api.writes == 1 and (tmp_path / "asset-source.json").exists()
@@ -650,18 +651,18 @@ def test_multi_object_inventory():
     "fault,expected_phase",
     [
         ("none", "inventory"),
-        ("missing-mount", "inventory"),
+        ("missing-mount", "mount"),
         ("settings-drift", "release"),
         ("reader-drift", "host"),
         ("wrong-directory-mode", "host"),
         ("unsafe-release", "host"),
         ("other-current", "release"),
-        ("pending", "release"),
-        ("split", "release"),
+        ("pending", "updates"),
+        ("split", "updates"),
         ("operation", "release"),
         ("mismatched-config", "release"),
         ("wrong-host", "host"),
-        ("busy", "host"),
+        ("busy", "locks"),
         ("missing-asset", "inventory"),
     ],
 )
@@ -789,6 +790,7 @@ def test_host_run_with_installed_layout(tmp_path, monkeypatch, fault, expected_p
 @pytest.mark.parametrize(
     "result,code,error",
     [
+        (b'{"stop":"generation"}', 1, "Host stopped at generation"),
         (b'{"stop":"download"}', 1, "Host stopped at download"),
         (b'{"stop":"unexpected detail"}', 1, "Host did not confirm"),
         (b'{"ok":"install"}', 1, "Host did not confirm"),
@@ -951,3 +953,40 @@ def test_missing_policy_bindings_stop_before_grant():
             "serviceAccount:" + READER,
             {"projectOwner:" + PROJECT},
         )
+
+
+def test_tool_ancestor_must_be_protected(tmp_path):
+    parent = tmp_path / "shared"
+    root = parent / "tools"
+    root.mkdir(parents=True, mode=0o700)
+    directory = copy_tools(root)
+    parent.chmod(0o777)
+    with pytest.raises(setup.Stop, match="ownership or mode"):
+        setup.verify_tools(directory, tools_digest())
+    parent.chmod(0o1777)
+    setup.verify_tools(directory, tools_digest())
+    root.chmod(0o1777)
+    with pytest.raises(setup.Stop, match="ownership or mode"):
+        setup.verify_tools(directory, tools_digest())
+
+
+@pytest.mark.parametrize("entry", ["parent", "package", "nested", "module", "linked"])
+def test_package_permissions_before_import(tmp_path, entry):
+    parent = tmp_path / "site"
+    package = parent / "genealogy"
+    nested = package / "nested"
+    nested.mkdir(parents=True)
+    module = nested / "module.py"
+    module.write_text("pass")
+    for path in (parent, package, nested):
+        path.chmod(0o755)
+    module.chmod(0o644)
+    setup.package_digest(package)
+    if entry == "linked":
+        (package / "alias.py").symlink_to(module)
+    else:
+        {"parent": parent, "package": package, "nested": nested, "module": module}[entry].chmod(
+            0o777
+        )
+    with pytest.raises(setup.Stop, match="ownership or mode"):
+        setup.package_digest(package)

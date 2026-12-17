@@ -58,18 +58,35 @@ MODULES = (
 FILES = (*MODULES, "resume_asset_delivery")
 
 
+def check_owner(path: Path, *, ancestor: bool = False) -> None:
+    info = path.lstat()
+    # A sticky shared ancestor protects the already existing, trusted child
+    # against replacement. Never exempt a tool root or package entry.
+    sticky = ancestor and stat.S_ISDIR(info.st_mode) and bool(info.st_mode & stat.S_ISVTX)
+    check(
+        not stat.S_ISLNK(info.st_mode)
+        and info.st_uid in (0, os.geteuid())
+        and (not info.st_mode & 0o022 or sticky),
+        "Unsafe tool ownership or mode",
+    )
+
+
+def check_root(root: Path) -> None:
+    check(root.resolve(strict=True) == root and root.is_dir(), "Unsafe tool root")
+    for parent in reversed(root.parents):
+        check_owner(parent, ancestor=True)
+    check_owner(root)
+
+
 def verify_tools(directory: Path, expected: str) -> dict[str, bytes]:
+    check_root(directory.parent)
+    check_owner(directory)
     sources = {}
     manifest = hashlib.sha256()
     for name in FILES:
         path = directory / (name + ".py")
         check(path.resolve(strict=True) == path and path.is_file(), "Unsafe tool path")
-        for entry in (path, directory, directory.parent):
-            info = entry.stat()
-            check(
-                info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022,
-                "Unsafe tool ownership or mode",
-            )
+        check_owner(path)
         raw = path.read_bytes()
         manifest.update(f"{hashlib.sha256(raw).hexdigest()}  {path.name}\n".encode())
         sources[name] = raw
@@ -78,11 +95,12 @@ def verify_tools(directory: Path, expected: str) -> dict[str, bytes]:
 
 
 def package_digest(root: Path) -> str:
+    check_root(root)
     manifest = hashlib.sha256()
     for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+        check_owner(path)
         if "__pycache__" in path.relative_to(root).parts:
             continue
-        check(not path.is_symlink(), "Linked package file")
         if path.is_dir():
             continue
         check(path.is_file() and path.suffix != ".pyc", "Unsafe package input")
@@ -386,7 +404,11 @@ def host(code: str, q: Doc, action: str) -> None:
     if isinstance(reply.get("stop"), str) and reply["stop"] in {
         "settings",
         "host",
+        "locks",
         "release",
+        "updates",
+        "mount",
+        "generation",
         "isolation",
         "inventory",
         "certificate",

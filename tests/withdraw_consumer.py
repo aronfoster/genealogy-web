@@ -14,7 +14,7 @@ from provisioning.core import Stop, locked
 from split_gateway import ReleaseGateway, result_id, serving_policy
 from starlette.responses import Response
 from starlette.testclient import TestClient
-from test_withdraw import GENERATIONS, ITEMS, issuer_fixture, run, store  # noqa: F401
+from test_withdraw import GENERATIONS, ITEMS, issuer_fixture, make_issuer, run, store  # noqa: F401
 
 from genealogy import withdraw as w
 from genealogy.model import canonical_bytes
@@ -203,3 +203,152 @@ def test_stale_host(issuer):
     )
     assert p.publish(root, host, recovery) == w.digest(recovery)
     assert reader(root).get("/" + ITEMS[0], headers=family).status_code == 404
+
+
+@pytest.mark.parametrize("audience", ["public", "family"])
+def test_native_withdrawal(tmp_path, database, monkeypatch, audience):
+    import asyncio
+
+    import route_dependencies
+    import split_routes
+    from browser_scenarios.records import identifier
+    from test_route_dependencies import independent_story
+    from test_stories import STORIES, stage
+
+    from genealogy.web.app import create_app
+    from genealogy.web.repository import PostgresStore
+
+    monkeypatch.chdir(tmp_path)
+    inputs, story, asset, other = independent_story(tmp_path, audience)
+    admin, dsns = database
+    documents = {doc["audience"]: doc for doc in stage(tmp_path, inputs, admin, STORIES)}
+    (tmp_path / "portraits").symlink_to(tmp_path / "assets")
+    app = create_app(
+        store=PostgresStore(*dsns),
+        authorize_family=lambda request: bool(request.cookies.get("session")),
+        portrait_root=tmp_path / "portraits",
+    )
+    headers = family if audience == "family" else {}
+    inventory = {"assets": [asset["id"]], "stories": [story["id"], other["id"]]}
+    coverage = {"epoch": 5}
+    original = coverage.copy()
+    for scope in documents:
+        token = (
+            TestClient(app)
+            .get("/api/people", headers=family if scope == "family" else {})
+            .json()["token"]
+        )
+        pin = dict(recovery=False, projection_profile=STORIES)
+        original[scope] = asyncio.run(
+            split_routes.probe(app, {}, scope, token, documents, inventory, pin)
+        )
+        coverage[scope] = asyncio.run(
+            route_dependencies.refine(
+                split_routes,
+                original[scope],
+                app,
+                {},
+                scope,
+                documents,
+                pin,
+                reviewed=set(original[scope]["items"]),
+            )
+        )
+
+    unrelated = "/stories/" + other["id"]
+    control = "/api/sources/" + identifier("source", 3, historical=True)
+    subject = story["subjects"][0]
+    citation = story["story"]["figures"][0]["citation_id"]
+    photo = f"/portraits/{audience}/" + asset["id"]
+    source = "/sources/" + asset["source_id"]
+    paths = [
+        "/people/" + subject,
+        "/family/" + subject,
+        "/api/people/" + subject,
+        "/stories/" + story["id"],
+        "/stories",
+        source,
+        "/api" + source,
+        "/api/people",
+        "/api/sources",
+        "/api/sources?q=Painted",
+        "/people?q=Workshop",
+        photo,
+        photo + "/thumbnail",
+    ]
+    for item in (subject, citation, story["id"], asset["id"], asset["source_id"]):
+        case = tmp_path / item
+        case.mkdir()
+        issuer = make_issuer(case)
+        root, host, state = enroll(issuer)
+        decision = json.loads(w.private(issuer / "withdraw.json"))
+        decision["denied"] = {a: [item] if a == audience else [] for a in documents}
+        store(issuer, "withdraw.json", decision)
+
+        def client(baseline=False, coarse=False):
+            measured = original if coarse else coverage
+            return TestClient(
+                ReleaseGateway(
+                    app,
+                    root / "policy.json",
+                    measured,
+                    GENERATIONS[int(baseline)],
+                    baseline=baseline,
+                ),
+                headers=headers,
+            )
+
+        live = client()
+        html = live.get(unrelated)
+        assert html.status_code == 200 and other["title"] in html.text
+        before = live.get(control)
+        assert before.status_code == 200 and "Harbor inventory" in before.text
+        for path in paths:
+            assert live.get(path).status_code == 200, path
+        assert live.get(photo, headers={"Range": "bytes=0-0"}).status_code == 206
+        with locked(case / "operation.lock"):
+            assert run(issuer).returncode
+            assert live.get(photo).status_code == 404
+            assert live.get(unrelated).content == html.content
+        assert run(issuer).returncode == 0
+        if audience == "public":
+            assert live.get(photo, headers=family).status_code == 404
+            assert live.get("/stories/" + story["id"], headers=family).status_code == 404
+        assert client(coarse=True).get(unrelated).status_code == 404
+        assert client(coarse=True).get(control).status_code == 404
+        for reader_client in [live, client(), client(True)]:
+            for path in paths:
+                denied = reader_client.get(path)
+                assert denied.status_code == 404 and not denied.content, path
+                assert "no-store" in denied.headers["cache-control"]
+            for path in (photo, photo + "/thumbnail"):
+                for method, variant in split_routes.VARIANTS:
+                    denied = reader_client.request(method, path, headers=dict(variant))
+                    assert denied.status_code == 404 and not denied.content
+                    assert not {"etag", "last-modified", "content-range"} & set(denied.headers)
+        for active in (live, client()):
+            assert active.get(unrelated).content == html.content
+            assert active.get(unrelated + "?unknown=1").status_code == 404
+            result = active.get(control)
+            assert result.status_code == 200 and result.content == before.content
+            assert "no-store" in result.headers["cache-control"]
+        assert client(True).get(unrelated).status_code == 404
+        assert client(True).get(control).status_code == 404
+        with pytest.raises(p.Superseded):
+            p.require_current(
+                root,
+                host,
+                dict(policy_epoch=5, policy=state["policy"], policy_deadline=state["deadline"]),
+                dict(data=dict(commit=state["head"]), recovery=dict(proof=state["proof"])),
+                {role: dict(generation=g) for role, g in state["targets"].items()},
+            )
+
+
+def test_unknown_generation_item(issuer):
+    # Also catches accidentally installing an older eligibility helper.
+    root, _, _ = enroll(issuer)
+    decision = json.loads(w.private(issuer / "withdraw.json"))
+    decision["denied"]["family"] = ["unknown"]
+    store(issuer, "withdraw.json", decision)
+    assert run(issuer).returncode == 0
+    assert reader(root).get("/other", headers=family).status_code == 404

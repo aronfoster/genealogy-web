@@ -167,6 +167,7 @@ def receive(q: dict[str, Any], site: OperatorSettings, settings_path: Path) -> N
             ):
                 raise
             continue
+        phase = "generation"
         require(generation == q["probe"]["generation"])
         break
     else:
@@ -179,10 +180,13 @@ def receive(q: dict[str, Any], site: OperatorSettings, settings_path: Path) -> N
 
 
 def audit(checkout: Path, site: OperatorSettings, expected: int) -> None:
+    global phase
+    phase = "mount"
     root = site.asset_root
     require(
         os.path.ismount(site.asset_mount) and root.stat().st_dev == site.asset_mount.stat().st_dev
     )
+    phase = "inventory"
     report = assets.audit(checkout / "corpus", root)
     require(report["status"] == "completed" and report["verified"] == expected)
 
@@ -210,6 +214,7 @@ def run(q: dict[str, Any], site: OperatorSettings, settings_path: Path) -> None:
             and not st.st_mode & 0o022
         )
     require(stat.S_IMODE(BASE.stat().st_mode) == 0o700)
+    phase = "locks"
     with locked(provisioning / "operation.lock"), locked(ROOT / "deploy.lock"):
         phase = "release"
         require(OperatorSettings.load(settings_path) == site)
@@ -228,6 +233,7 @@ def run(q: dict[str, Any], site: OperatorSettings, settings_path: Path) -> None:
         require((ROOT / "current").resolve(strict=True) == checkout.parent)
         release = json.loads((checkout.parent / "release.json").read_bytes())
         require(all(release[k] == q[k] for k in ("runtime_commit", "corpus_commit")))
+        phase = "updates"
         state = provisioning / "updates"
         require(
             not any(
@@ -238,6 +244,7 @@ def run(q: dict[str, Any], site: OperatorSettings, settings_path: Path) -> None:
         if os.path.lexists(state / "pending.json"):
             pending = json.loads(private_read(state / "pending.json"))
             require(pending["phase"] == "completed" and pending.get("config", active) == active)
+        phase = "release"
         op = json.loads((ROOT / "operation.json").read_bytes())
         require(
             op["runtime_commit"] == q["runtime_commit"]
@@ -245,6 +252,5 @@ def run(q: dict[str, Any], site: OperatorSettings, settings_path: Path) -> None:
         )
         phase = "isolation"
         isolation(q)
-        phase = "inventory"
         audit(checkout, site, q["installed"])
         receive(q, site, settings_path)
