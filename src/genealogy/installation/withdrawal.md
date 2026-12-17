@@ -74,8 +74,10 @@ outage allowance. Previously downloaded copies cannot be recalled.
 
 ## Interruption and recovery
 
-On timeout, interrupted acknowledgement or a busy lock, leave the decision,
-predecessor and private outbox intact. Retry the identical command. It validates
+The transport timeout is 30 seconds. The host may already be enforcing the
+withdrawal when that limit is reached. On timeout, interrupted acknowledgement
+or a busy lock, leave the decision, predecessor and private outbox intact.
+Retry the identical command. It validates
 the saved bytes and contacts the receiver again even if a local receipt exists.
 Never infer success from an epoch change or reset authority to an older value.
 
@@ -90,8 +92,10 @@ keep traffic closed until independent current history has been re-established.
 
 ## Disposable checks
 
-Run `python -m pytest tests/test_withdraw.py` for the issuer tests. For the
-additional consumer contract tests install the approved website wheel in an
+Website CI runs the issuer tests in `tests/test_withdraw.py`. It does not run
+`tests/withdraw_consumer.py`, which needs the separate host modules. Before
+each pin change, rerun these four tests against the proposed pinned pair.
+From the website checkout, install the candidate website wheel in an
 isolated environment with the compatible consumer dependencies. Point
 `CONSUMER_SCRIPTS` at the independently reviewed split consumer modules.
 No host credentials or running services are used.

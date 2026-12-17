@@ -164,7 +164,13 @@ def withdraw(root: Path) -> str:
         # A single immutable successor per predecessor. A crash may leave either
         # side of the authority rename. Reconstruct and compare the exact intent.
         original = dict(authority)
-        if outbox.exists():
+        # Only a missing directory entry permits creation. Never follow or
+        # replace a dangling link in the retry journal.
+        try:
+            saved = private(outbox)
+        except FileNotFoundError:
+            saved = None
+        if saved is not None:
             original["policy_epoch"] = strict_json(previous)["state"]["epoch"]
         require(digest(canonical_bytes(original)) == decision["authority"])
         advanced = original | {"policy_epoch": original["policy_epoch"] + 1}
@@ -178,9 +184,10 @@ def withdraw(root: Path) -> str:
             previous,
             decision["denied"],
         )
-        if not outbox.exists():
+        if saved is None:
             persist(outbox, raw)
-        require(private(outbox) == raw)
+        else:
+            require(saved == raw)
         if authority != advanced:
             persist(authority_file, canonical_bytes(advanced))
         reply = subprocess.run(

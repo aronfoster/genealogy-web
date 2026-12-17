@@ -219,3 +219,16 @@ def test_deadline_at_reply(issuer, monkeypatch):
     with pytest.raises(ValueError):
         w.withdraw(issuer)
     assert not list(issuer.glob("*.ack"))
+
+
+@pytest.mark.parametrize("dangling", [True, False])
+def test_refuse_linked_outbox_before_epoch_change(issuer, dangling):
+    previous = w.private(issuer / "previous.json")
+    path = issuer / ("withdraw-" + w.digest(previous) + ".json")
+    path.symlink_to("missing" if dangling else "previous.json")
+    authority = w.private(issuer / "authority.json")
+    with pytest.raises(OSError):
+        w.withdraw(issuer)
+    assert path.is_symlink()
+    assert w.private(issuer / "authority.json") == authority
+    assert not path.with_suffix(".ack").exists()
