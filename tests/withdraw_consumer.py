@@ -20,7 +20,7 @@ from genealogy import withdraw as w
 from genealogy.model import canonical_bytes
 
 
-def enroll(issuer):
+def enroll(issuer, proof=None):
     root = issuer.parent / "split"
     root.mkdir()
     host = issuer.parent / "updates" / "split-authority"
@@ -33,6 +33,8 @@ def enroll(issuer):
     )
     store(host, "verification-key.json", dict(public_key="2" * 64))
     state = json.loads(w.private(issuer / "previous.json"))["state"]
+    if proof is not None:
+        state["proof"] = w.digest(canonical_bytes(proof))
     state.update(sequence=1, previous="0" * 64)
     state["generations"].pop(GENERATIONS[-1])
     for row in [state["permissions"], *state["generations"].values()]:
@@ -208,17 +210,32 @@ def test_stale_host(issuer):
 @pytest.mark.parametrize("audience", ["public", "family"])
 def test_native_withdrawal(tmp_path, database, monkeypatch, audience):
     import asyncio
+    import os
 
-    import route_dependencies
+    import route_review
     import split_routes
     from browser_scenarios.records import identifier
+    from route_dependencies import dependencies
     from test_route_dependencies import independent_story
     from test_stories import STORIES, stage
 
+    from genealogy.model import read_records
     from genealogy.web.app import create_app
     from genealogy.web.repository import PostgresStore
 
     monkeypatch.chdir(tmp_path)
+    # Both the CLI and receiver run in fresh interpreters with network
+    # connections disabled. PostgreSQL remains local to the test harness.
+    offline = tmp_path / "offline"
+    offline.mkdir()
+    (offline / "sitecustomize.py").write_text("""
+import sys
+def offline(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo"):
+        raise PermissionError("offline withdrawal")
+sys.addaudithook(offline)
+""")
+    original_path = os.environ.get("PYTHONPATH", "")
     inputs, story, asset, other = independent_story(tmp_path, audience)
     admin, dsns = database
     documents = {doc["audience"]: doc for doc in stage(tmp_path, inputs, admin, STORIES)}
@@ -230,30 +247,62 @@ def test_native_withdrawal(tmp_path, database, monkeypatch, audience):
     )
     headers = family if audience == "family" else {}
     inventory = {"assets": [asset["id"]], "stories": [story["id"], other["id"]]}
-    coverage = {"epoch": 5}
-    original = coverage.copy()
-    for scope in documents:
-        token = (
-            TestClient(app)
-            .get("/api/people", headers=family if scope == "family" else {})
-            .json()["token"]
-        )
-        pin = dict(recovery=False, projection_profile=STORIES)
-        original[scope] = asyncio.run(
-            split_routes.probe(app, {}, scope, token, documents, inventory, pin)
-        )
-        coverage[scope] = asyncio.run(
-            route_dependencies.refine(
-                split_routes,
-                original[scope],
-                app,
-                {},
-                scope,
-                documents,
-                pin,
-                reviewed=set(original[scope]["items"]),
+    records = {r["id"]: r for _, r in read_records(tmp_path / "corpus")}
+    tokens = {
+        scope: TestClient(app)
+        .get("/api/people", headers=family if scope == "family" else {})
+        .json()["token"]
+        for scope in documents
+    }
+
+    def measure(recovery):
+        pin = dict(recovery=recovery, projection_profile=STORIES, epoch=5)
+        generation = GENERATIONS[int(recovery)]
+        reviews = {}
+        for scope, doc in documents.items():
+            # Only these two inventoried controls have been reviewed for isolation.
+            paths_for_scope = dependencies(doc, scope)
+            selected = paths_for_scope.get(
+                "/stories/" + other["id"], frozenset()
+            ) | paths_for_scope.get(
+                "/api/sources/" + identifier("source", 3, historical=True), frozenset()
+            )
+            reviews[scope] = route_review.prepare(
+                generation, scope, doc, pin, records, reviewed=selected, extra_links=()
+            )
+        measured = dict(inventory, generation=generation, route_reviews=reviews)
+        apps = {scope: (app, {}) for scope in documents}
+        # The test owns these invented decisions. A real worker must retrieve
+        # the independently accepted digests outside the candidate.
+        approvals = {scope: r["binding"] for scope, r in reviews.items()}
+        result = asyncio.run(
+            split_routes.measure_reader(
+                apps, tokens, documents, measured, pin, accepted_reviews=approvals
             )
         )
+        return dict(result, epoch=5)
+
+    coverage, original = measure(False), measure(True)
+    assert all(set(original[a]["results"].values()) == {"audience"} for a in documents)
+    # A real pre-withdrawal database dump. The host authority is separate.
+    archive = tmp_path / "before.dump"
+    # libpq omits the password from info.dsn. Keep it out of tool arguments.
+    from psycopg.conninfo import conninfo_to_dict
+
+    password = conninfo_to_dict(os.environ["TEST_DATABASE_URL"]).get("password")
+    if password:
+        monkeypatch.setenv("PGPASSWORD", password)
+    subprocess.run(["pg_dump", "-Fc", "-f", str(archive), admin.info.dsn], check=True)
+    proof = {
+        role: dict(generation=g, coverage=w.digest(canonical_bytes(row)))
+        for role, g, row in (
+            ("primary", GENERATIONS[0], coverage),
+            ("recovery", GENERATIONS[1], original),
+        )
+    }
+    signing = Ed25519PrivateKey.generate()
+    # Disposable measurement signature only. This is not release admission.
+    signature = signing.sign(canonical_bytes(proof))
 
     unrelated = "/stories/" + other["id"]
     control = "/api/sources/" + identifier("source", 3, historical=True)
@@ -280,13 +329,34 @@ def test_native_withdrawal(tmp_path, database, monkeypatch, audience):
         case = tmp_path / item
         case.mkdir()
         issuer = make_issuer(case)
-        root, host, state = enroll(issuer)
+        root, host, state = enroll(issuer, proof)
+
+        def switch_guard(primary=coverage):
+            with locked(host / "policy.lock"):
+                signing.public_key().verify(signature, canonical_bytes(proof))
+                for role, row in (("primary", primary), ("recovery", original)):
+                    if w.digest(canonical_bytes(row)) != proof[role]["coverage"]:
+                        raise ValueError("coverage differs from signed measurement")
+                p.require_current(
+                    root,
+                    host,
+                    dict(policy_epoch=5, policy=state["policy"], policy_deadline=state["deadline"]),
+                    dict(
+                        data=dict(commit=state["head"]),
+                        recovery=dict(proof=w.digest(canonical_bytes(proof))),
+                    ),
+                    proof,
+                )
+
+        switch_guard()
+        with pytest.raises(ValueError, match="coverage differs"):
+            switch_guard(coverage | dict(epoch=6))
         decision = json.loads(w.private(issuer / "withdraw.json"))
         decision["denied"] = {a: [item] if a == audience else [] for a in documents}
         store(issuer, "withdraw.json", decision)
 
         def client(baseline=False, coarse=False):
-            measured = original if coarse else coverage
+            measured = original if coarse or baseline else coverage
             return TestClient(
                 ReleaseGateway(
                     app,
@@ -306,8 +376,24 @@ def test_native_withdrawal(tmp_path, database, monkeypatch, audience):
         for path in paths:
             assert live.get(path).status_code == 200, path
         assert live.get(photo, headers={"Range": "bytes=0-0"}).status_code == 206
+        monkeypatch.setenv("PYTHONPATH", str(offline) + os.pathsep + original_path)
+        if item == asset["id"]:
+            # Interrupt a real portrait send after headers, while admission
+            # remains pinned. No success may be returned while bytes drain.
+            async def during_download(scope, receive, send):
+                async def pause(message):
+                    if message["type"] == "http.response.body" and message.get("body"):
+                        assert run(issuer).returncode
+                        assert live.get(photo).status_code == 404
+                    await send(message)
+
+                await live.app(scope, receive, pause)
+
+            assert TestClient(during_download, headers=headers).get(photo).status_code == 200
         with locked(case / "operation.lock"):
             assert run(issuer).returncode
+            with pytest.raises(p.Pending):
+                switch_guard()
             assert live.get(photo).status_code == 404
             assert live.get(unrelated).content == html.content
         assert run(issuer).returncode == 0
@@ -335,13 +421,66 @@ def test_native_withdrawal(tmp_path, database, monkeypatch, audience):
         assert client(True).get(unrelated).status_code == 404
         assert client(True).get(control).status_code == 404
         with pytest.raises(p.Superseded):
-            p.require_current(
-                root,
-                host,
-                dict(policy_epoch=5, policy=state["policy"], policy_deadline=state["deadline"]),
-                dict(data=dict(commit=state["head"]), recovery=dict(proof=state["proof"])),
-                {role: dict(generation=g) for role, g in state["targets"].items()},
+            switch_guard()
+        assert run(issuer).returncode == 0
+        with pytest.raises(p.Superseded):
+            switch_guard()
+        if item == asset["id"]:
+            monkeypatch.setenv("PYTHONPATH", original_path)
+            restored_restart(
+                admin, dsns, archive, root, coverage, original, headers, photo, control
             )
+            with pytest.raises(p.Superseded):
+                switch_guard()
+
+
+def restored_restart(admin, dsns, archive, root, coverage, original, headers, photo, control):
+    """Restore into a new disposable database and start both gateways from disk."""
+    import uuid
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    name = "restored_" + uuid.uuid4().hex
+    with psycopg.connect(admin.info.dsn, autocommit=True) as db:
+        db.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            dest = make_conninfo(admin.info.dsn, dbname=name)
+            subprocess.run(["pg_restore", "--exit-on-error", "-d", dest, str(archive)], check=True)
+            config = dict(
+                dsns=[make_conninfo(d, dbname=name) for d in dsns],
+                root=str(root),
+                rows=[coverage, original],
+                headers=headers,
+                photo=photo,
+                control=control,
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    """
+import json,sys
+from pathlib import Path
+from withdraw_consumer import GENERATIONS, ReleaseGateway, TestClient
+from genealogy.web.app import create_app
+from genealogy.web.repository import PostgresStore
+c=json.load(sys.stdin)
+for i,row in enumerate(c["rows"]):
+    app=create_app(store=PostgresStore(*c["dsns"]),authorize_family=lambda req: bool(req.cookies.get("session")),portrait_root=Path.cwd()/"portraits")
+    client=TestClient(ReleaseGateway(app,Path(c["root"])/"policy.json",row,GENERATIONS[i],baseline=bool(i)),headers=c["headers"])
+    assert client.get(c["photo"]).status_code==404
+    assert client.get(c["control"]).status_code==(404 if i else 200)
+    assert client.get("/static/site.css").status_code==200
+""",
+                ],
+                input=canonical_bytes(config),
+                check=True,
+                timeout=30,
+            )
+        finally:
+            db.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
 
 
 def test_unknown_generation_item(issuer):

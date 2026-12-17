@@ -1,5 +1,8 @@
 """Refine native measurements only for reviewed, projection-local handlers."""
 
+from collections.abc import Iterator, Mapping, Set
+from typing import Any
+
 from genealogy.projection_contract import COLLECTIONS, STORIES, validate_output
 from genealogy.stories import story_references
 
@@ -21,7 +24,7 @@ DETAIL = {
 }
 
 
-def strings(value):
+def strings(value: object) -> Iterator[str]:
     if isinstance(value, dict):
         for child in value.values():
             yield from strings(child)
@@ -32,17 +35,30 @@ def strings(value):
         yield value
 
 
-def dependencies(doc, audience):
+Document = dict[str, Any]
+
+
+def dependencies(
+    doc: Document, audience: str, links: tuple[tuple[str, str], ...] = ()
+) -> dict[str, frozenset[str]]:
     """Use both directions of every join, including reverse source and subject lookups."""
     validate_output(doc, audience, STORIES)
     rows = {r["id"]: r for category in COLLECTIONS for r in doc[category]}
-    edges = {rid: set() for rid in rows}
-    aliases = {}
+    edges: dict[str, set[str]] = {rid: set() for rid in rows}
+    aliases: dict[str, str] = {}
+    groups: dict[str, str] = {}
+    for left, right in links:
+        if left not in rows or right not in rows:
+            raise ValueError("untracked permission link")
+        edges[left].add(right)
+        edges[right].add(left)
     for rid, row in rows.items():
         refs = {value for value in strings(row) if value in rows}
         if "story" in row:
             # Inline citations live inside prose, not in standalone string fields.
             refs.update(story_references(row))
+        if row.get("conflict_group"):
+            refs.add(groups.setdefault(row["conflict_group"], rid))
         if row.get("sha256"):
             refs.add(aliases.setdefault(row["sha256"], rid))
         for ref in refs:
@@ -62,7 +78,7 @@ def dependencies(doc, audience):
         components.update(dict.fromkeys(seen, frozenset(seen)))
 
     stories = [r["id"] for r in doc["narratives"] if "story" in r]
-    navigation = frozenset().union(*(components[rid] for rid in stories))
+    navigation = frozenset[str]().union(*(components[rid] for rid in stories))
     paths = {}
     html = {}
     for category, routes in DETAIL.items():
@@ -87,7 +103,18 @@ def dependencies(doc, audience):
     return paths
 
 
-async def refine(native, coverage, app, state, audience, documents, pin, *, reviewed=frozenset()):
+async def refine(
+    native: Any,
+    coverage: Document,
+    app: Any,
+    state: Mapping[str, Any],
+    audience: str,
+    documents: dict[str, Document],
+    pin: Document,
+    *,
+    reviewed: Set[str] = frozenset(),
+    links: tuple[tuple[str, str], ...] = (),
+) -> Document:
     """Refine only an intact native probe, before sealing its signed inventory.
 
     The caller must review isolation for this exact audience and generation,
@@ -99,7 +126,7 @@ async def refine(native, coverage, app, state, audience, documents, pin, *, revi
     if not reviewed or pin["recovery"] or pin["projection_profile"] != STORIES:
         return coverage
     doc = documents[audience]
-    paths = dependencies(doc, audience)
+    paths = dependencies(doc, audience, links)
     items = set(coverage["items"])
     if items != {r["id"] for c in COLLECTIONS for r in doc[c]} or not reviewed <= items:
         raise ValueError("incomplete native membership")
