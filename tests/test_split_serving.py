@@ -177,3 +177,16 @@ def test_fenced_baseline_reader_and_asset_delivery():
                 assert response.status_code == 404 and response.content == b""
                 assert "location" not in response.headers
         assert calls == [photo, "/derivative"]
+
+
+def test_complete_gateway_rejects_unknown_restrictions():
+    result = RouteResult("G1", "public", "measured", frozenset({"known"}))
+    policy = Policy("G1", 1, frozenset(), (("missing", 80),))
+    options = dict(
+        approved_family=False, known_epoch=1, gateway_covers_all=True, audience_items=result.items
+    )
+    assert eligible(result, current=policy, now=79, **options)
+    assert not eligible(result, current=policy, now=80, **options)
+    assert not eligible(
+        result, current=replace(policy, denied=frozenset({"missing"})), now=79, **options
+    )
