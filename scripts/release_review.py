@@ -11,11 +11,13 @@ from pathlib import Path
 
 import release_admission as admission
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from operation_files import Stop
+from operator_settings import absolute_path
 from release_admission import API, DOMAIN, Doc, encode, number, oid, require
 
 
 def github(repo: str) -> API:
-    require(bool(re.fullmatch(r"[\w-]+/[\w-]+", repo)))
+    require(bool(re.fullmatch(r"[\w-]+/[\w-]+", repo, re.ASCII)))
 
     def get(path: str) -> Doc:
         raw = subprocess.check_output(
@@ -46,6 +48,7 @@ def notice(api: API, run: Doc) -> bool:
 
 def current(api: API, check: Doc) -> None:
     """Reject a superseding run as well as a new attempt of the selected run."""
+    require(check["event"] in ("push", "pull_request", "pull_request_target"))
     run = api(f"actions/runs/{number(check['run'])}")
     require(
         run["id"] == check["run"]
@@ -72,6 +75,8 @@ def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
     source, entry = request["source"], request["entry"]
     require(admission.profile(entry) in anchor["profiles"])
     require(bool(entry["pushes"]) and all(c["event"] == "push" for c in entry["pushes"]))
+    if mode != "after":
+        require(mode in ("prepare", "before") and "commit" not in entry)
     tip = api("commits/main")
     revision = dict(
         repository_id=anchor["id"],
@@ -89,7 +94,6 @@ def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
             admission.merge(api, tip["sha"], request["base"], request["head"]) == request["tree"]
         )
     else:
-        require(mode in ("prepare", "before"))
         payload = admission.review_payload(api, source, entry)
         require(payload["base"] == tip["sha"])
         require(all(payload[k] == oid(request[k]) for k in ("base", "head", "tree")))
@@ -130,9 +134,14 @@ def main() -> None:
     parser.add_argument("mode", choices=("prepare", "before", "after"))
     parser.add_argument("role", choices=("software", "data"))
     parser.add_argument("request", type=Path)
+    parser.add_argument("--register", required=True, help="Trusted absolute register path")
     args = parser.parse_args()
+    try:
+        register_path = absolute_path(args.register)
+    except Stop as exc:
+        parser.error(str(exc))
     read = importlib.import_module("split_registration").read
-    register = read(Path("/etc/genealogy/accepted-release.json"))
+    register = read(register_path)
     api = github(register[args.role]["full_name"])
     result = review(api, register, args.role, read(args.request), args.mode)
     print(encode(result).decode())

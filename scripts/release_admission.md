@@ -113,14 +113,19 @@ checks, restage against the new tips and obtain fresh owner approval.
 Use a trusted off-host reader with the installed admission and registration
 modules, a trusted GitHub CLI authenticated for read-only access to the
 selected repository on github.com, and private input and output files.
-It needs the existing authenticated register and no signing keys. Never
-run from a checkout under review. Treat any error as a stop.
+**Never run from a checkout under review.** Treat any error as a stop.
+The reader needs no signing keys. Set `REGISTER` in the trusted operator
+environment to the normalized absolute path of the independently authenticated,
+current register. Keep this choice outside the request and candidate control.
+Path validation alone cannot establish authenticity. Use the installed
+operator settings helper and the registration module's protected reader.
+The API host stays pinned to github.com.
 
 Prepare a private JSON request with these fields.
 
 * `source` is the source object above with only the previous merges from
   the accepted commit through the PR base. `entry` is the proposed next
-  merge, initially with `pull`, `checks` and `pushes`. Use the complete
+  merge, initially with `pull`, `checks` and `pushes`. Omit `commit` until after the merge. Use the complete
   preapproved check descriptions for both lanes. Include actual `run`
   and `attempt` on PR checks. Omit those two fields on future pushes.
 * Pin `base`, `head`, `test_merge` and `tree` to full Git IDs from the
@@ -132,7 +137,7 @@ Use data in place of software for the records source.
 
 ```sh
 umask 077
-python -I -m release_review prepare software request.json > unsigned.json
+python -I -m release_review prepare software request.json --register "$REGISTER" > unsigned.json
 ```
 
 This dry run checks history, the approved route and current PR. The
@@ -140,12 +145,12 @@ reviewer independently checks the exact change and confirms that decoded
 `message_hex` equals `DOMAIN + encode(payload)`. Only the separate review
 authority signs those bytes while the PR remains open. Preserve the signed
 entry privately and put its hex signature in `entry.signature`. Run
-`python -I -m release_review before software request.json` immediately
+`python -I -m release_review before software request.json --register "$REGISTER"` immediately
 before the separately authorized owner merge. If anything changes, stop
 and refresh the evidence while the PR is still open.
 
 Add the actual merge as `entry.commit` and fill in push run and attempt
-numbers. Run `python -I -m release_review after software request.json`
+numbers. Run `python -I -m release_review after software request.json --register "$REGISTER"`
 while that merge is still main. This verifies the full source chain,
 owner, signed payload, actual parents and tree, and push checks. A later
 tip requires reconciliation of every intervening entry. Missing signatures

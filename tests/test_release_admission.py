@@ -542,3 +542,64 @@ def test_changed_first_parent(pull, base, head, tree, commit, actual_base, actua
     assert admission.merge(api.__getitem__, commit, actual_base, head) != tree, pull
     with pytest.raises(ValueError):
         admission.merge(api.__getitem__, commit, base, head)
+
+
+def test_review_cli_reads_explicit_register(tmp_path, monkeypatch, capsys):
+    import release_review
+
+    register = tmp_path / "trusted.json"
+    request = tmp_path / "request.json"
+    documents = {register: {"software": {"full_name": "example/site"}}, request: {"example": True}}
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        return documents[path]
+
+    def check(api, anchors, role, proposal, mode):
+        assert anchors == documents[register]
+        assert proposal == documents[request]
+        assert api == "example/site" and role == "software" and mode == "prepare"
+        return {"unsigned": True}
+
+    monkeypatch.setitem(sys.modules, "split_registration", SimpleNamespace(read=read))
+    monkeypatch.setattr(release_review, "github", lambda repo: repo)
+    monkeypatch.setattr(release_review, "review", check)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["release_review", "prepare", "software", str(request), "--register", str(register)],
+    )
+    release_review.main()
+    assert reads == [register, request]
+    assert capsys.readouterr().out.strip() == '{"unsigned":true}'
+
+
+@pytest.mark.parametrize("options", [[], ["--register", "relative"], ["--register", "/a/../b"]])
+def test_review_cli_rejects_bad_register_before_read(options, monkeypatch):
+    import release_review
+
+    monkeypatch.setattr(sys, "argv", ["release_review", "prepare", "software", "request", *options])
+    monkeypatch.setitem(sys.modules, "split_registration", SimpleNamespace(read=pytest.fail))
+    with pytest.raises(SystemExit) as error:
+        release_review.main()
+    assert error.value.code == 2
+
+
+def test_review_rejects_unsafe_api_inputs():
+    import release_review
+
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        release_review.github("example/sité")
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        release_review.current(pytest.fail, {"event": "pull_request&created=2026-01-01"})
+
+
+@pytest.mark.parametrize("mode", ["prepare", "before"])
+def test_premerge_rejects_postmerge_entry(handoff, mode):
+    invoke, _, key, entry, _ = handoff
+    message = bytes.fromhex(invoke("prepare")["message_hex"])
+    entry["signature"] = key.sign(message).hex()
+    entry["commit"] = "0" * 40
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        invoke(mode)
