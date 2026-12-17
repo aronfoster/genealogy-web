@@ -126,3 +126,58 @@ def test_package_failure_keeps_previous_archive(tmp_path, monkeypatch):
     with pytest.raises(Stop, match="Combined"):
         sample_package(tmp_path)
     assert archive.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"id": "private", "occurred_at": "private-date"},
+        {"id": "private"},
+        {"occurred_at": "2026-01-01T00:00:00Z"},
+        {"id": "private", "occurred_at": None},
+        {"id": "private", "occurred_at": "0001-01-01T00:00:00+01:00"},
+    ],
+    ids=["timestamp", "missing-time", "missing-id", "type", "overflow"],
+)
+def test_bad_decision_has_fixed_diagnostic(row):
+    payload = {"format": "genealogy-authz-v1", "tables": {table: [] for table in TABLES}}
+    payload["tables"]["decision"] = [row]
+    with pytest.raises(Stop, match="^Invalid decision rows$"):
+        backup.metadata(payload)
+
+
+@pytest.mark.parametrize(
+    "name", ["authz.json", "manifest.json", "source-manifest.json", "backup.tar"]
+)
+def test_corruption_has_fixed_diagnostic(tmp_path, name):
+    sample_package(tmp_path)
+    path = tmp_path / name
+    path.write_bytes(b"\xffprivate" if name == "source-manifest.json" else b'{"private":')
+    archive = tmp_path / "backup.tar"
+    if name in backup.PAYLOADS:
+        backup.package(
+            tmp_path, {}, {"row_counts": dict.fromkeys(TABLES, 0), "latest_decision": None}
+        )
+    elif name == "manifest.json":
+        with tarfile.open(archive, "w") as tar:
+            for member in backup.PAYLOADS | {name}:
+                tar.add(tmp_path / member, arcname=member)
+    message = "Invalid backup archive" if name == "backup.tar" else "Invalid archive JSON"
+    with pytest.raises(Stop, match=f"^{message}$"):
+        backup.unpack(archive, tmp_path / "output")
+    assert not (tmp_path / "output").exists()
+
+
+def test_archive_directory_sync_failure_prevents_success(tmp_path, monkeypatch):
+    import os
+
+    sync = os.fsync
+
+    def fail_after_replace(fd):
+        if (tmp_path / "backup.tar").exists() and os.path.samestat(os.fstat(fd), tmp_path.stat()):
+            raise OSError("directory sync failed")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_after_replace)
+    with pytest.raises(OSError, match="directory sync failed"):
+        sample_package(tmp_path)

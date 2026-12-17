@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from asset_transfer import sync_directory
 from operation_files import Stop, atomic, no_links
 
 from genealogy.auth.operator import REVIEWED_INVENTORIES
@@ -56,7 +57,10 @@ def metadata(export: dict[str, Any]) -> dict[str, Any]:
 
     if any(not isinstance(row, dict) for row in decisions):
         raise Stop("Invalid decision rows")
-    last = max(decisions, key=lambda row: (decision_time(row), row["id"])) if decisions else None
+    try:
+        last = max(decisions, key=lambda row: (decision_time(row), row["id"]), default=None)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise Stop("Invalid decision rows") from None
     return {
         "row_counts": {table: len(tables[table]) for table in tables},
         "latest_decision": (
@@ -98,6 +102,7 @@ def package(root: Path, release: dict[str, Any], summary: dict[str, Any]) -> dic
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name_tmp, target)
+        sync_directory(root)
     finally:
         Path(name_tmp).unlink(missing_ok=True)
     return manifest
@@ -117,30 +122,40 @@ def verify_copy(path: Path, expected: str) -> dict[str, Any]:
     }
 
 
+def _load_json(data: bytes) -> Any:
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        raise Stop("Invalid archive JSON") from None
+
+
 def read_archive(archive_path: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
     no_links(archive_path)
     if archive_path.stat().st_size > LIMIT:
         raise Stop("Operational archive exceeds 64 MiB")
     payloads: dict[str, bytes] = {}
-    # Never extractall: reject duplicate paths, links, special files and traversal.
-    with tarfile.open(archive_path, "r:") as archive:
-        for member in archive:
-            if (
-                member.name not in PAYLOADS | {"manifest.json"}
-                or not member.isfile()
-                or member.name in payloads
-                or member.size > LIMIT
-            ):
-                raise Stop("Unexpected archive member")
-            stream = archive.extractfile(member)
-            assert stream is not None
-            payloads[member.name] = stream.read(LIMIT + 1)
+    try:
+        # Never extractall: reject duplicate paths, links, special files and traversal.
+        with tarfile.open(archive_path, "r:") as archive:
+            for member in archive:
+                if (
+                    member.name not in PAYLOADS | {"manifest.json"}
+                    or not member.isfile()
+                    or member.name in payloads
+                    or member.size > LIMIT
+                ):
+                    raise Stop("Unexpected archive member")
+                stream = archive.extractfile(member)
+                assert stream is not None
+                payloads[member.name] = stream.read(LIMIT + 1)
+    except (tarfile.TarError, ValueError, OverflowError):
+        raise Stop("Invalid backup archive") from None
     if set(payloads) != PAYLOADS | {"manifest.json"}:
         raise Stop("Incomplete operational archive")
-    manifest = json.loads(payloads["manifest.json"])
+    manifest = _load_json(payloads["manifest.json"])
     if (
         not isinstance(manifest, dict)
-        or manifest.get("format") not in {FORMAT, LEGACY_FORMAT}
+        or manifest.get("format") not in (FORMAT, LEGACY_FORMAT)
         or not isinstance(manifest.get("files"), dict)
         or set(manifest["files"]) != PAYLOADS
     ):
@@ -154,17 +169,17 @@ def read_archive(archive_path: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
             raise Stop("Backup payload hash/size mismatch")
     if not payloads["authz.dump"].startswith(b"PGDMP"):
         raise Stop("Expected a native custom-format PostgreSQL archive")
-    summary = metadata(json.loads(payloads["authz.json"]))
+    summary = metadata(_load_json(payloads["authz.json"]))
     if any(manifest.get(k) != value for k, value in summary.items()):
         raise Stop("Operational export disagrees with manifest")
-    if not isinstance(json.loads(payloads["source-manifest.json"]), dict):
+    if not isinstance(_load_json(payloads["source-manifest.json"]), dict):
         raise Stop("Source manifest must be a JSON object")
     return manifest, payloads
 
 
 def unpack(archive_path: Path, output: Path) -> dict[str, Any]:
     manifest, payloads = read_archive(archive_path)
-    summary = metadata(json.loads(payloads["authz.json"]))
+    summary = metadata(_load_json(payloads["authz.json"]))
     outside_repository(output)
     output.mkdir(mode=0o700)
     for name, data in payloads.items():
