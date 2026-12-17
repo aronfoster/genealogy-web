@@ -61,16 +61,25 @@ def phase(name):
 
 @pytest.fixture
 def cluster(monkeypatch):
-    location = os.environ.get("FIRST_SWITCH_PG16", "/usr/lib/postgresql/16/bin")
-    if "FIRST_SWITCH_PG16" not in os.environ and not Path(location, "postgres").exists():
-        pytest.skip("set FIRST_SWITCH_PG16 to the native PostgreSQL 16 bin directory")
     for key in list(os.environ):
         if key.startswith("PG"):
             monkeypatch.delenv(key)
+    with postgres_cluster(("combined", "candidate"), ("public_ro", "family_ro")) as source:
+        yield source
+
+
+@contextmanager
+def postgres_cluster(databases, roles):
+    location = os.environ.get("FIRST_SWITCH_PG16", "/usr/lib/postgresql/16/bin")
+    if "FIRST_SWITCH_PG16" not in os.environ and not Path(location, "postgres").exists():
+        pytest.skip("set FIRST_SWITCH_PG16 to the native PostgreSQL 16 bin directory")
+    env = os.environ.copy()
     binaries = Path(location).resolve(strict=True)
 
     def run(name, *args):
-        subprocess.run([binaries / name, *args], check=True, timeout=60, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            [binaries / name, *args], check=True, timeout=60, stdout=subprocess.DEVNULL, env=env
+        )
 
     for name in ("postgres", "pg_dump", "pg_restore"):
         assert b"(PostgreSQL) 16." in subprocess.check_output([binaries / name, "--version"])
@@ -81,7 +90,7 @@ def cluster(monkeypatch):
             port = sock.getsockname()[1]
         password = Path(home) / "password"
         password.write_text(os.urandom(32).hex())
-        monkeypatch.setenv("PGPASSWORD", password.read_text())
+        env["PGPASSWORD"] = password.read_text()
         run(
             "initdb",
             "--pwfile",
@@ -112,19 +121,21 @@ def cluster(monkeypatch):
             def dsn(db, user="postgres"):
                 return make_conninfo(host="127.0.0.1", user=user, dbname=db, port=port)
 
-            with psycopg.connect(dsn("postgres"), autocommit=True) as admin:
+            def connect(db, **kwargs):
+                return psycopg.connect(dsn(db), password=env["PGPASSWORD"], **kwargs)
+
+            with connect("postgres", autocommit=True) as admin:
                 assert admin.execute("SHOW data_directory").fetchone() == (str(data),)
-                for name in ("combined", "restore_check", "candidate"):
+                for name in databases:
                     admin.execute("CREATE DATABASE " + name)
-                for name in ("combined", "candidate"):
-                    with psycopg.connect(dsn(name), autocommit=True) as db:
+                    with connect(name, autocommit=True) as db:
                         serialized_migration(admin, db)
                 reader_secret = os.urandom(24).hex()
-                for audience in ("public", "family"):
+                for role in roles:
                     admin.execute(
-                        f"CREATE ROLE reader_{audience} LOGIN PASSWORD '{reader_secret}' IN ROLE genealogy_{audience}_ro"
+                        f"CREATE ROLE reader_{role} LOGIN PASSWORD '{reader_secret}' IN ROLE genealogy_{role}"
                     )
-            yield dsn, run, reader_secret
+            yield dsn, run, reader_secret, connect
         finally:
             run("pg_ctl", "-D", data, "-m", "immediate", "-w", "stop")
 
@@ -194,10 +205,10 @@ def normalized(payload):
 
 
 def capture(cluster, folder, source):
-    dsn, run, _ = cluster
+    dsn, run, _, connect = cluster
     folder.mkdir()
     write_json(folder / "source-manifest.json", source)
-    with psycopg.connect(dsn("combined"), row_factory=dict_row) as db:
+    with connect("combined", row_factory=dict_row) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         db.execute("SET LOCAL ROLE genealogy_authz_operator")
         snapshot = db.execute("SELECT pg_export_snapshot() AS id").fetchone()["id"]
@@ -231,30 +242,63 @@ def check(copy, digest, source, expected):
         raise Stop("inconsistent predecessor")
 
 
-def restore(cluster, folder, copy, digest, source, expected):
-    dsn, run, _ = cluster
+def restore(folder, copy, digest, source, expected):
     check(copy, digest, source, expected)
     archive.unpack(copy, folder)
+    # Recreate roles, ownership and grants from the supported schema, never
+    # from the source cluster or the archive. Only load the operational rows.
+    with postgres_cluster(("restore_check",), ("authz_operator", "authz_runtime")) as restored:
+        dsn, run, secret, _ = restored
+        restore_rows(dsn, run, secret, folder, expected)
+
+
+def restore_rows(dsn, run, secret, folder, expected):
+    # A full dump creates foreign keys after loading rows. With existing
+    # constraints we need the reviewed parent-before-child restore order.
+    toc = folder / "contents"
+    run("pg_restore", "--list", "--file", toc, folder / "authz.dump")
+    rows = {}
+    for line in toc.read_text().splitlines():
+        if " TABLE DATA " in line:
+            schema, table, _ = line.split(" TABLE DATA ", 1)[1].split()
+            assert schema == "authz" and table not in rows
+            rows[table] = line
+    assert set(rows) == set(operator.FEEDBACK_TABLES)
+    order = folder / "restore-order"
+    order.write_text("".join(rows[name] + "\n" for name in operator.FEEDBACK_TABLES))
     run(
         "pg_restore",
+        "--use-list",
+        order,
         "--dbname",
         dsn("restore_check"),
+        "--data-only",
         "--no-owner",
         "--no-acl",
         "--single-transaction",
         "--exit-on-error",
         folder / "authz.dump",
     )
-    with psycopg.connect(dsn("restore_check"), row_factory=dict_row) as db:
+    with psycopg.connect(
+        dsn("restore_check", "reader_authz_operator"), password=secret, row_factory=dict_row
+    ) as db:
+        assert db.execute("SHOW is_superuser").fetchone()["is_superuser"] == "off"
         assert normalized(export(db, folder / "restored.json")) == expected
-        assert db.execute(
-            "SELECT uid,authz.family_allowed(project,uid,normalized_email) AS allowed FROM authz.provider_binding JOIN authz.email_identity e ON e.id=identity_id ORDER BY uid"
-        ).fetchall() == [
-            dict(uid=u, allowed=u == "reader") for u in ("denied", "reader", "waiting")
-        ]
         assert db.execute(
             "SELECT uid FROM authz.family_request WHERE decided_at IS NULL"
         ).fetchall() == [dict(uid="waiting")]
+
+    with psycopg.connect(dsn("restore_check", "reader_authz_runtime"), password=secret) as db:
+        assert db.execute("SHOW is_superuser").fetchone() == ("off",)
+        assert db.execute(
+            "SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE oid='authz.family_allowed(text,text,text)'::regprocedure"
+        ).fetchone() == ("genealogy_authz_owner",)
+        for uid in ("reader", "denied", "waiting"):
+            assert db.execute(
+                "SELECT authz.family_allowed('demo',%s,%s)", (uid, uid + "@example.org")
+            ).fetchone() == (uid == "reader",)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            db.execute("SELECT * FROM authz.member")
 
 
 @contextmanager
@@ -278,8 +322,8 @@ uvicorn.Server(uvicorn.Config(app,log_level='warning')).run(sockets=[socket.sock
                 "-c",
                 child,
                 str(fd),
-                dsn("combined", "reader_public"),
-                dsn("combined", "reader_family"),
+                dsn("combined", "reader_public_ro"),
+                dsn("combined", "reader_family_ro"),
             ],
             cwd=root,
             pass_fds=(fd,),
@@ -309,14 +353,19 @@ uvicorn.Server(uvicorn.Config(app,log_level='warning')).run(sockets=[socket.sock
                     pytest.fail("reader startup timeout")
                 assert baseline["total"] > 0
             worker.start()
-            yield
+            try:
+                yield
+            finally:
+                stop.set()
+                worker.join()
             assert client.get(url).raise_for_status().json() == baseline
         finally:
-            stop.set()
-            if worker.ident:
-                worker.join()
             proc.terminate()
-            proc.wait(timeout=10)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         print("loopback successful/total", sum(results), len(results))
         assert results and all(results)
 
@@ -375,7 +424,7 @@ def sign_rehearsal(evidence, issuer, source, digest):
 
 
 def test_first_switch(cluster, tmp_path, request, issuer):
-    dsn, _, reader_secret = cluster
+    dsn, _, reader_secret, connect = cluster
     root = tmp_path / "site"
     root.mkdir()
     inputs = load_publication_inputs(argparse.Namespace(inputs=materialize(root, historical=False)))
@@ -412,7 +461,7 @@ def test_first_switch(cluster, tmp_path, request, issuer):
             name_policy=inputs.name_policy,
         )
 
-    with psycopg.connect(dsn("combined"), autocommit=True) as db:
+    with connect("combined", autocommit=True) as db:
         with phase("combined import"):
             install(db)
             seed(db)
@@ -432,13 +481,13 @@ def test_first_switch(cluster, tmp_path, request, issuer):
                 with pytest.raises(Stop, match="inconsistent"):
                     check(copy, digest, dict(source, previous_assets={}), expected)
             with locked(lock), phase("restore"):
-                restore(cluster, tmp_path / "unpacked", copy, digest, measure(root, db), expected)
+                restore(tmp_path / "unpacked", copy, digest, measure(root, db), expected)
             reject_stale = sign_rehearsal(request.getfixturevalue("sample"), issuer, source, digest)
 
             def preflight():
                 # Staging can proceed offline. The signed candidate cannot serve.
                 reject_stale()
-                with psycopg.connect(dsn("combined"), row_factory=dict_row) as live:
+                with connect("combined", row_factory=dict_row) as live:
                     current = normalized(export(live, tmp_path / str(time.monotonic_ns())))
                 check(copy, digest, measure(root, db), current)
 
@@ -448,7 +497,7 @@ def test_first_switch(cluster, tmp_path, request, issuer):
                     preflight()
                 db.execute("UPDATE authz.feedback_receipt SET state='prepared'")
 
-            with psycopg.connect(dsn("candidate"), autocommit=True) as target:
+            with connect("candidate", autocommit=True) as target:
                 with locked(lock), phase("failed import"):
                     preflight()
                     target.execute(
@@ -463,7 +512,7 @@ def test_first_switch(cluster, tmp_path, request, issuer):
                 with (
                     locked(lock),
                     phase("interrupted retry"),
-                    psycopg.connect(dsn("candidate")) as interrupted,
+                    connect("candidate") as interrupted,
                     pytest.raises(psycopg.OperationalError),
                     interrupted.transaction(),
                 ):
@@ -486,5 +535,5 @@ def test_first_switch(cluster, tmp_path, request, issuer):
                     ).fetchone() == (1,)
                     assert measure(root, target) == source
                     assert measure(root, db) == source
-                    with psycopg.connect(dsn("combined"), row_factory=dict_row) as live:
+                    with connect("combined", row_factory=dict_row) as live:
                         assert normalized(export(live, tmp_path / "final.json")) == expected
