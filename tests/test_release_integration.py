@@ -17,7 +17,7 @@ WEB = [(10, 0), (13, 0), (12, 0), (11, 10), (14, 11), (17, 14), (16, 14), (15, 1
 DATA = [(128, 0), (130, 128), (129, 130), (132, 129), (131, 129)]
 
 
-def scenario(root, schedule):
+def scenario(root, schedule, edit=None):
     key = Ed25519PrivateKey.generate()
     # Reuse the GitHub transport fixture's run and job shapes.
     template, _, transport, _ = repository(root / "template", 2, key)
@@ -63,6 +63,9 @@ def scenario(root, schedule):
             (root / name).write_text(name)
             git("add", name)
             git("commit", "-qm", name)
+        if pull == edit:
+            path.write_text("name: Changed\n")
+            git("commit", "-qam", "change workflow")
         head = git("rev-parse", "HEAD")
         test = git(
             "commit-tree",
@@ -93,6 +96,10 @@ def scenario(root, schedule):
             old = check["run"]
             new = check["run"] = pull * 10 + old % 10
             push = check["event"] == "push"
+            definition = (
+                commit if push else base if check["event"] == "pull_request_target" else test
+            )
+            check["blob"] = git("rev-parse", definition + ":" + workflow)
             sha = commit if push else head
             run = api[f"actions/runs/{new}"] = dict(
                 transport[f"actions/runs/{old}"],
@@ -148,7 +155,7 @@ def scenario(root, schedule):
     )
 
 
-def verify(case, calls, *, classify=None, execute=None):
+def verify(case, calls, *, classify=None, execute=None, final_checks=None):
     def run(request):
         # Exercise an actual isolated read of the combined result, including both sides.
         calls.append(request)
@@ -169,7 +176,7 @@ def verify(case, calls, *, classify=None, execute=None):
         case.root / ".git/objects",
         classify or (lambda change: case.route),
         execute or run,
-        lambda final: ["b" * 64],
+        final_checks or (lambda final: ["b" * 64]),
     )
 
 
@@ -384,3 +391,89 @@ def test_stale_policy(case):
     case.anchor["policy_sha256"] = "0" * 64
     with pytest.raises(ValueError):
         verify(case, [])
+
+
+def test_current_commands_still_reject_parallel(case):
+    with pytest.raises(ValueError):
+        admission.history(
+            case.api.__getitem__, case.revision, case.source, case.key.public_key(), case.anchor
+        )
+
+
+@pytest.mark.parametrize("wrong_blob", [False, True])
+def test_original_checks_survive_dropped_test_merge(case, wrong_blob):
+    entry = case.source["merges"][-1]
+    signed = entry["original"]
+    del case.api["git/trees/" + signed["tree"]]
+    if wrong_blob:
+        entry["checks"][0]["blob"] = signed["results"][0]["check"]["blob"] = "0" * 40
+        entry["signature"] = case.key.sign(admission.DOMAIN + admission.encode(signed)).hex()
+        with pytest.raises(ValueError):
+            integration.verify_change(
+                case.api.__getitem__,
+                case.source,
+                entry,
+                case.key.public_key(),
+                [case.commits[0], case.commits[10]],
+                case.root / ".git/objects",
+            )
+    else:
+        verify(case, [])
+
+
+@pytest.mark.parametrize("wrong_target", [False, True])
+def test_target_reads_parent_even_when_merge_changes_workflow(tmp_path, wrong_target):
+    case = scenario(tmp_path, WEB[:2], edit=13)
+    entry = case.source["merges"][-1]
+    matrix = deepcopy(case.route.integrated)
+    changed = entry["checks"][0]["blob"]
+    assert changed != entry["checks"][1]["blob"]
+    matrix["checks"][0]["blob"] = matrix["pushes"][0]["blob"] = changed
+    if wrong_target:
+        matrix["checks"][1]["blob"] = changed
+    route = replace(case.route, original_profile=admission.profile(entry), integrated=matrix)
+    case.anchor["profiles"].extend([route.original_profile, admission.profile(matrix)])
+
+    def classify(change):
+        return route if change["original"]["pull"] == 13 else case.route
+
+    if wrong_target:
+        with pytest.raises(ValueError):
+            verify(case, [], classify=classify)
+    else:
+        verify(case, [], classify=classify)
+
+
+@pytest.mark.parametrize("policy", [None, "bad", "a" * 64])
+def test_unchanged_policy_binding(case, policy):
+    case.source["merges"] = []
+    case.source["accepted"] = case.anchor["commit"] = case.revision["commit"]
+    calls = []
+    if policy is None:
+        del case.anchor["policy_sha256"]
+    else:
+        case.anchor["policy_sha256"] = policy
+    if policy == "a" * 64:
+        decision = verify(case, calls)
+        assert decision["policy"] == calls[0]["policy"] == policy
+        assert not decision["merges"]
+    else:
+        with pytest.raises(ValueError):
+            verify(case, calls)
+        assert not calls
+
+
+@pytest.mark.parametrize(
+    "mapping", [{False: 0}, {0: False}, {2: 0}, {0: 1}, {-1: 0}, {0: -1}, {0.0: 0}]
+)
+def test_invalid_equivalence(case, mapping):
+    case.route = replace(case.route, equivalents=mapping)
+    with pytest.raises(ValueError):
+        verify(case, [])
+
+
+def test_final_checks_required_before_dispatch(case):
+    calls = []
+    with pytest.raises(ValueError):
+        verify(case, calls, final_checks=lambda _: [])
+    assert not calls
