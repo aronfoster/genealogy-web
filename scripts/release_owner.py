@@ -32,7 +32,10 @@ def approve(request: Path, reviewed_sha256: str, owner_key: Path, approval: Path
         stream.write(data)
         return "approval"
 
-    transfer(approval, len(data), hashlib.sha256(data).hexdigest(), write)
+    try:
+        transfer(approval, len(data), hashlib.sha256(data).hexdigest(), write)
+    except Stop:
+        raise Stop("Conflicting approval or unsafe output path") from None
     if private_read(approval, max_bytes=MAX_INPUT_BYTES) != data:
         raise Stop("Conflicting approval")
 
@@ -47,5 +50,7 @@ def main() -> None:
     os.umask(0o077)
     try:
         approve(**vars(args))
+    except Stop as exc:
+        parser.error(f"Owner approval failed: {exc}")
     except Exception:
         parser.error("Owner approval failed")

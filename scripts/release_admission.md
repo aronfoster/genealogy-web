@@ -160,7 +160,8 @@ release_review() {
 
 On the separate owner machine use the approve pins. Independently inspect
 the entire canonical request, including the admission evidence, then bind
-its exact SHA-256 including the final newline. Only after explicit approval
+its exact SHA-256 including the final newline. Use the lowercase hex
+digest printed by `sha256sum`. Only after explicit approval
 use the following command with private files owned by the operator (0600).
 
 ```sh

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import release_admission as admission
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from operation_files import Stop
 from operator_settings import absolute_path
 from release_admission import API, DOMAIN, Doc, encode, number, oid, require
 from release_documents import read
@@ -142,6 +143,8 @@ def main() -> None:
         api = github(register[args.role]["full_name"])
         result = review(api, register, args.role, read(args.request), args.mode)
         print(encode(result).decode())
+    except Stop as exc:
+        parser.error(f"Release review failed: {exc}")
     except Exception:
         parser.error("Release review failed")
 

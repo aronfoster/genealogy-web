@@ -696,7 +696,7 @@ def installed(tmp_path):
                 )
                 assert expected in result.stderr
                 assert b"Traceback" not in result.stderr and b"private-marker" not in result.stderr
-            return result.stdout
+            return result.stdout if success else result.stderr
 
         return run, directory, lib / "genealogy"
 
@@ -753,7 +753,7 @@ with open('api.json') as f:
         assert not called.exists()
     protected(request, admission.encode(review_inputs["request"]))
     request.chmod(0o644)
-    run(*args, success=False)
+    assert b"Private file has unexpected owner, mode or link count" in run(*args, success=False)
     assert not called.exists()
     request.chmod(0o600)
     gh.unlink()
@@ -788,7 +788,7 @@ def test_installed_owner(installed, tmp_path):
     output = tmp_path / "approval"
 
     def sign(data=raw, success=False):
-        run(
+        return run(
             "--owner-key",
             secret,
             "--request",
@@ -800,18 +800,20 @@ def test_installed_owner(installed, tmp_path):
             success=success,
         )
 
-    sign(b"different")
-    for malformed in (raw.rstrip(), b'{"a":1,"a":2}\n', b"[]\n", b'{"a":Infinity}\n'):
+    assert b"Request digest mismatch" in sign(b"different")
+    protected(request, raw.rstrip())
+    assert b"Noncanonical request" in sign(raw.rstrip())
+    for malformed in (b'{"a":1,"a":2}\n', b"[]\n", b'{"a":Infinity}\n'):
         protected(request, malformed)
         sign(malformed)
     protected(request, raw)
     secret.chmod(0o644)
-    sign()
+    assert b"Private file has unexpected owner, mode or link count" in sign()
     secret.chmod(0o600)
     link = tmp_path / "alias"
     link.symlink_to(secret)
     secret, link = link, secret
-    sign()
+    assert b"Symlink in managed path" in sign()
     secret, link = link, secret
     assert not output.exists()
     sign(success=True)
@@ -824,5 +826,5 @@ def test_installed_owner(installed, tmp_path):
     )
     sign(success=True)
     protected(output, b"private-marker")
-    sign()
+    assert b"Conflicting approval or unsafe output path" in sign()
     assert output.read_bytes() == b"private-marker"
