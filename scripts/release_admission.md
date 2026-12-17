@@ -107,3 +107,74 @@ checks, restage against the new tips and obtain fresh owner approval.
    `/etc/genealogy/accepted-release.json` under the issuer lock. Retain
    the verified tree with the installation evidence. The repository anchor
    stores a commit ID, while `accepted_recovery` stores a commit and tree.
+
+## Read-only review command
+
+Use a trusted off-host reader with the installed admission and registration
+modules, a trusted GitHub CLI authenticated for read-only access to the
+selected repository on github.com, and private input and output files.
+**Never run from a checkout under review.** Treat any error as a stop.
+The reader needs no signing keys. Set `REGISTER` in the trusted operator
+environment to the normalized absolute path of the independently authenticated,
+current register. Keep this choice outside the request and candidate control.
+Path validation alone cannot establish authenticity. Use the installed
+operator settings helper and the registration module's protected reader.
+The API host stays pinned to github.com.
+
+Prepare a private JSON request with these fields.
+
+* `source` is the source object above with only the previous merges from
+  the accepted commit through the PR base. `entry` is the proposed next
+  merge, initially with `pull`, `checks` and `pushes`. Omit `commit` until after the merge. Use the complete
+  preapproved check descriptions for both lanes. Include actual `run`
+  and `attempt` on PR checks. Omit those two fields on future pushes.
+* Pin `base`, `head`, `test_merge` and `tree` to full Git IDs from the
+  reviewed checkout. Inspect the actual checkout log and tested objects
+  for each required workflow. The REST association alone does not attest
+  to what a job executed. Reconcile trusted base-only workflows separately.
+
+Use data in place of software for the records source.
+
+```sh
+umask 077
+python -I -m release_review prepare software request.json --register "$REGISTER" > unsigned.json
+```
+
+This dry run checks history, the approved route and current PR. The
+reviewer independently checks the exact change and confirms that decoded
+`message_hex` equals `DOMAIN + encode(payload)`. Only the separate review
+authority signs those bytes while the PR remains open. Preserve the signed
+entry privately and put its hex signature in `entry.signature`. Run
+`python -I -m release_review before software request.json --register "$REGISTER"` immediately
+before the separately authorized owner merge. If anything changes, stop
+and refresh the evidence while the PR is still open.
+
+Add the actual merge as `entry.commit` and fill in push run and attempt
+numbers. Run `python -I -m release_review after software request.json --register "$REGISTER"`
+while that merge is still main. This verifies the full source chain,
+owner, signed payload, actual parents and tree, and push checks. A later
+tip requires reconciliation of every intervening entry. Missing signatures
+cannot be supplied retroactively. The command fails closed on incomplete
+run listings (over 100 per workflow, event and SHA), or newer runs other
+than completed, entirely skipped metadata notices. GitHub reads are not
+atomic. Keep the final admission and locked release checks.
+
+### First enrollment
+
+Without authenticated split anchors, use Git objects, original checkout
+logs and push evidence for an unsigned gap inventory only. Reconcile the
+last authenticated combined installation, its inventory and software
+contract with both first-parent histories and every introduced change.
+A pinned dependency is a comparison point only. Recover existing signed
+captures from independent storage. Record mismatches and missing evidence.
+
+If normal history verification cannot succeed, keep issuance blocked.
+A separate first-installation qualification design needs independent
+review and explicit owner approval before any trust decision. Require
+independent reconstruction and review of the complete proposed sources,
+workflows and dependencies, reproducible builds, fresh validation for both
+audiences and current rights, verified recovery under the same restrictions,
+and a disposable combined-to-split rehearsal including withdrawal and
+restart. Bind the authenticated predecessor, exact trees, evidence and
+recovery to that decision. This command implements no bootstrap exception,
+trust update, release approval or deployment.

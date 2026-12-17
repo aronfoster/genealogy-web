@@ -338,3 +338,268 @@ def test_launcher_and_legacy_approval(sample, monkeypatch):
     monkeypatch.setitem(sys.modules, "split_registration", module)
     admission.main()
     assert module.Controller is Registration
+
+
+@pytest.fixture
+def handoff(tmp_path):
+    import release_review
+
+    key = Ed25519PrivateKey.generate()
+    source, _, api, _ = repository(tmp_path / "review", 2, key)
+    entry = source["merges"].pop()
+    commit = entry.pop("commit")
+    del entry["signature"]
+    tip = api["commits/main"]
+    pr = api["pulls/2"]
+    link = api["actions/runs/22"]["pull_requests"][0]
+    api["actions/runs/20"]["pull_requests"] = [link]
+    base, head = link["base"]["sha"], link["head"]["sha"]
+    test = next(
+        v["sha"]
+        for k, v in api.items()
+        if k.startswith("git/commits/")
+        and v["parents"] == api["git/commits/" + commit]["parents"]
+        and v["sha"] != commit
+    )
+    api["commits/main"] = dict(sha=base, commit=api["git/commits/" + base])
+    pr.update(merged=False, state="open", merge_commit_sha=test)
+    anchor = dict(
+        id=2,
+        full_name=source["full_name"],
+        owner_id=42,
+        commit=source["accepted"],
+        profiles=[admission.profile(entry)],
+    )
+    register = dict(data=anchor, reviewer=key.public_key().public_bytes_raw().hex())
+    request = dict(
+        source=source,
+        entry=entry,
+        test_merge=test,
+        base=base,
+        head=head,
+        tree=tip["commit"]["tree"]["sha"],
+    )
+    for i in (10, 11, 12, 20, 21, 22):
+        run = api[f"actions/runs/{i}"]
+        run["run_number"] = i
+        path = (
+            f"actions/workflows/{run['workflow_id']}/runs?"
+            f"event={run['event']}&head_sha={run['head_sha']}&per_page=100"
+        )
+        api[path] = dict(total_count=1, workflow_runs=[run])
+
+    def invoke(mode, get=api.__getitem__):
+        return release_review.review(get, register, "data", request, mode)
+
+    def finish():
+        api["commits/main"] = tip
+        pr.update(merged=True, state="closed", merge_commit_sha=commit)
+        entry["commit"] = commit
+        api["actions/runs/20"]["pull_requests"] = []
+
+    return invoke, finish, key, entry, api
+
+
+def test_reviewer_roundtrip(handoff):
+    invoke, finish, key, entry, api = handoff
+    prepared = invoke("prepare")
+    assert prepared["unsigned"] and "signature" not in entry
+    message = bytes.fromhex(prepared["message_hex"])
+    assert message == admission.DOMAIN + admission.encode(prepared["payload"])
+    with pytest.raises(KeyError):
+        invoke("before")
+    entry["signature"] = key.sign(message).hex()
+    assert invoke("before")["mode"] == "before"
+    finish()
+    assert invoke("after")["main"] == entry["commit"]
+    api["actions/runs/21"]["run_attempt"] += 1
+    with pytest.raises(ValueError):
+        invoke("after")
+
+
+def test_missing_postmerge_signature(handoff):
+    invoke, finish, *_ = handoff
+    finish()
+    with pytest.raises(KeyError, match="signature"):
+        invoke("after")
+
+
+@pytest.mark.parametrize("failure", ["concurrent", "attempt", "superseded", "workflow", "prior"])
+def test_refuse_stale_input(handoff, failure):
+    invoke, _, _, entry, api = handoff
+    if failure == "concurrent":
+        api["commits/main"] = dict(api["commits/main"], sha="0" * 40)
+    elif failure == "attempt":
+        api["actions/runs/20"]["run_attempt"] += 1
+    elif failure == "workflow":
+        entry["pushes"][0]["blob"] = "a" * 40
+    elif failure == "prior":
+        api["pulls/1"]["merged_by"]["id"] += 1
+    else:
+        for path, batch in list(api.items()):
+            if path.startswith("actions/workflows/") and batch["workflow_runs"][0]["id"] == 20:
+                batch.update(total_count=2)
+                batch["workflow_runs"].append(
+                    dict(
+                        api["actions/runs/20"],
+                        id=99,
+                        run_number=99,
+                        display_title="check",
+                        conclusion="failure",
+                    )
+                )
+    with pytest.raises(ValueError):
+        invoke("prepare")
+
+
+@pytest.mark.parametrize("change", ["retarget", "main"])
+def test_race_during_capture(handoff, change):
+    invoke, _, _, _, api = handoff
+    reads = 0
+
+    def get(path):
+        nonlocal reads
+        value = deepcopy(api[path])
+        if path == "pulls/2":
+            reads += 1
+            if reads == 2 and change == "retarget":
+                value["base"]["ref"] = "other"
+        if path == "commits/main" and reads == 2 and change == "main":
+            value["sha"] = "0" * 40
+        return value
+
+    with pytest.raises(ValueError):
+        invoke("prepare", get)
+    assert reads == 2
+
+
+def test_only_inactive_metadata_can_follow_validation(handoff):
+    invoke, _, _, _, api = handoff
+    run = api["actions/runs/20"]
+    batch = next(
+        v
+        for k, v in api.items()
+        if k.startswith("actions/workflows/") and v["workflow_runs"] == [run]
+    )
+    batch.update(total_count=2)
+    batch["workflow_runs"].append(
+        dict(
+            run,
+            id=99,
+            run_number=99,
+            display_title="Metadata only (no validation)",
+            conclusion="skipped",
+        )
+    )
+    jobs = [dict(status="completed", conclusion="skipped") for _ in range(2)]
+    api["actions/runs/99/attempts/1/jobs?per_page=100"] = dict(total_count=2, jobs=jobs)
+    assert invoke("prepare")["unsigned"]
+    jobs[1]["conclusion"] = "failure"
+    with pytest.raises(ValueError):
+        invoke("prepare")
+
+
+# Public Website run 50121187704, 50121164257 and 50121715176 checkout objects.
+# Exercise the parent gate without constructing any signature for past work.
+@pytest.mark.parametrize(
+    "pull,base,head,tree,commit,actual_base,actual_tree",
+    [
+        [
+            13,
+            "a841d34ffb5c7be624f2cc54eeb437b0954504b9",
+            "03843a51314facb0bef429f8afff711d9b4a579c",
+            "c0ba4600782a88721b3449fc73f36e2118d6859f",
+            "40a8004e36dcd73a63caf1ed246724afab4ab40c",
+            "4e267accf2406d8d2b1d662fe65843d41d46be80",
+            "fddecb221b8b51d93d52e1a25fda3974303a41b7",
+        ],
+        [
+            12,
+            "a841d34ffb5c7be624f2cc54eeb437b0954504b9",
+            "735c4074ecbae84a2069aecca70df6dec9083fe5",
+            "7a9a157b5d719af673b9a873a42193303aa4f337",
+            "6a7d170d7b34a3f1af6820f17c95634b394fd972",
+            "40a8004e36dcd73a63caf1ed246724afab4ab40c",
+            "2c40b1d5716588f298e85a36942cb88595f8623a",
+        ],
+        [
+            11,
+            "4e267accf2406d8d2b1d662fe65843d41d46be80",
+            "5f219a3cda24eb17ddf0b5c7c2984aee5f117402",
+            "9ca251ec3a2d5c6f618ae4243de0dca2cb8e9028",
+            "895dbc1d5d1a83a203e1edcbbf258355cdbf9d40",
+            "6a7d170d7b34a3f1af6820f17c95634b394fd972",
+            "6e64ec9f9420691a60c3aaeab600bccb2c089c5e",
+        ],
+    ],
+)
+def test_changed_first_parent(pull, base, head, tree, commit, actual_base, actual_tree):
+    api = {
+        "git/commits/" + commit: dict(
+            sha=commit, parents=[dict(sha=actual_base), dict(sha=head)], tree=dict(sha=actual_tree)
+        )
+    }
+    assert admission.merge(api.__getitem__, commit, actual_base, head) != tree, pull
+    with pytest.raises(ValueError):
+        admission.merge(api.__getitem__, commit, base, head)
+
+
+def test_review_cli_reads_explicit_register(tmp_path, monkeypatch, capsys):
+    import release_review
+
+    register = tmp_path / "trusted.json"
+    request = tmp_path / "request.json"
+    documents = {register: {"software": {"full_name": "example/site"}}, request: {"example": True}}
+    reads = []
+
+    def read(path):
+        reads.append(path)
+        return documents[path]
+
+    def check(api, anchors, role, proposal, mode):
+        assert anchors == documents[register]
+        assert proposal == documents[request]
+        assert api == "example/site" and role == "software" and mode == "prepare"
+        return {"unsigned": True}
+
+    monkeypatch.setitem(sys.modules, "split_registration", SimpleNamespace(read=read))
+    monkeypatch.setattr(release_review, "github", lambda repo: repo)
+    monkeypatch.setattr(release_review, "review", check)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["release_review", "prepare", "software", str(request), "--register", str(register)],
+    )
+    release_review.main()
+    assert reads == [register, request]
+    assert capsys.readouterr().out.strip() == '{"unsigned":true}'
+
+
+@pytest.mark.parametrize("options", [[], ["--register", "relative"], ["--register", "/a/../b"]])
+def test_review_cli_rejects_bad_register_before_read(options, monkeypatch):
+    import release_review
+
+    monkeypatch.setattr(sys, "argv", ["release_review", "prepare", "software", "request", *options])
+    monkeypatch.setitem(sys.modules, "split_registration", SimpleNamespace(read=pytest.fail))
+    with pytest.raises(SystemExit) as error:
+        release_review.main()
+    assert error.value.code == 2
+
+
+def test_review_rejects_unsafe_api_inputs():
+    import release_review
+
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        release_review.github("example/sité")
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        release_review.current(pytest.fail, {"event": "pull_request&created=2026-01-01"})
+
+
+@pytest.mark.parametrize("mode", ["prepare", "before"])
+def test_premerge_rejects_postmerge_entry(handoff, mode):
+    invoke, _, key, entry, _ = handoff
+    message = bytes.fromhex(invoke("prepare")["message_hex"])
+    entry["signature"] = key.sign(message).hex()
+    entry["commit"] = "0" * 40
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        invoke(mode)
