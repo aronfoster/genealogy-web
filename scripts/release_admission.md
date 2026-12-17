@@ -39,20 +39,23 @@ In both repositories, use **Create a merge commit**. Squash and rebase
 merges cannot supply the two parents this verifier requires. The owner
 can disable those options in repository settings if desired.
 
-Preserve the original authenticated review while the PR is open. Owner
-merges may proceed in parallel. Advancing main alone requires no rebase,
-repeat review or additional merge approval. Keep the reviewed head and
-target unchanged. A conflict, unexpected edit or material interaction
-outside the reviewed scope needs focused review. No approval can waive a
-failed check or replace missing evidence.
+**Current command limitation.** Immediately before merging, check whether
+the signed capture still covers the current head, main base, test tree
+and successful attempts. After merging, verify the actual parents and
+tree. The shipped commands require an exact base. A moved base blocks
+verification of that merge and all later changes in the same history,
+including subsequent review preparation. Preserve the original signed
+capture and hold issuance until command integration. Do not rewrite
+history, move the anchor or manufacture replacement evidence.
 
 ### Parallel verification (Packet C revision 7)
 
-The current commands still enforce the older exact-base restriction.
-If they stop on branch movement, retain the signed original and hold
-issuance pending command integration. Never substitute the actual first
-parent for the tested base in a signed capture. The independent library
-below grants no release authority.
+Once the commands use the independent verifier, a clean owner merge
+on newer main can pass automatically. Branch movement alone requires
+no rebase, repeat review or second merge approval. Keep the reviewed
+head and target unchanged. Conflicts, unexpected edits and material
+interactions outside the approved scope require focused review.
+No approval can waive a failed check or replace missing evidence.
 
 For each source, `release_integration.integrated_history` takes the
 existing history inputs plus the object directory of a complete trusted
@@ -68,7 +71,10 @@ Supply the actual push attempts separately in `entry.pushes`.
   closure and explicit PR-to-push equivalences in the independent register
   as `policy_sha256`. Both profiles must be independently accepted. Only
   classify a push as equivalent when it covers the same required work,
-  including inputs and execution conditions.
+  including inputs and execution conditions. Original PR checks cover
+  the integrated result directly only with the same parent and identical
+  approved profile. The profile covers every check except run and attempt
+  numbers, which are independently verified against signed evidence.
 * `final_checks(target)` supplies the nonempty set of required final
   check digests for that exact candidate, including dependency pins.
 * `execute(request)` must use the independent isolated runner. Resolve
