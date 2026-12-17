@@ -50,7 +50,15 @@ def digest(value: Doc) -> str:
     return hashlib.sha256(encode(value)).hexdigest()
 
 
-def replay(objects: Path, base: str, head: str, parent: str, commit: str) -> tuple[str, str]:
+def replay(
+    objects: Path,
+    base: str,
+    head: str,
+    parent: str,
+    commit: str,
+    *,
+    original_trees: dict[str, Doc] | None = None,
+) -> tuple[str, str]:
     """Use only objects from a trusted complete mirror. Ignore its refs, config and grafts."""
     with TemporaryDirectory() as scratch:
         env = dict(
@@ -67,9 +75,10 @@ def replay(objects: Path, base: str, head: str, parent: str, commit: str) -> tup
                 cwd=scratch,
                 env=env,
                 text=True,
+                errors="surrogateescape",
                 timeout=120,
                 stderr=subprocess.DEVNULL,
-            ).strip()
+            ).rstrip("\n")
 
         git("init", "--bare", "--template=", "-q")
         path = str(objects.resolve(strict=True))
@@ -83,6 +92,17 @@ def replay(objects: Path, base: str, head: str, parent: str, commit: str) -> tup
             original if parent == base else oid(git("merge-tree", "--write-tree", parent, head))
         )
         require(actual == tree)
+        if original_trees is not None:
+            # The test commit and even its tree may have disappeared from GitHub.
+            # Preserve Git's modes and names for the same workflow_blob walk.
+            for suffix in ("", ":.github", ":.github/workflows"):
+                sha = oid(git("rev-parse", original + suffix))
+                nodes = []
+                for row in git("ls-tree", "-z", sha).split("\0")[:-1]:
+                    metadata, name = row.split("\t", 1)
+                    mode, _, child = metadata.split()
+                    nodes.append(dict(mode=mode, path=name, sha=oid(child)))
+                original_trees["git/trees/" + sha] = dict(sha=sha, truncated=False, tree=nodes)
         return original, actual
 
 
@@ -106,7 +126,11 @@ def verify_change(
         and pr["merged_by"]["login"] == source["owner"]
         and base in prefix
     )
-    tested, tree = replay(objects, base, head, parent, commit)
+    local: dict[str, Doc] = {}
+    needs_tree = any(c["event"] == "pull_request" for c in entry["checks"])
+    tested, tree = replay(
+        objects, base, head, parent, commit, original_trees=local if needs_tree else None
+    )
     require(merge(api, commit, parent, head) == tree)
     original = dict(pull=pull, repository=repo, base=base, head=head, tree=tested)
     checks = entry["checks"]
@@ -120,10 +144,16 @@ def verify_change(
     def original_api(path: str) -> Doc:
         if path == "git/commits/" + tested:
             return dict(sha=tested, tree=dict(sha=tested))
-        return api(path)
+        return local[path] if path in local else api(path)
 
     results = [
-        check_run(original_api, repo, dict(original, commit=tested), c, capture=False)
+        check_run(
+            original_api if c["event"] == "pull_request" else api,
+            repo,
+            dict(original, commit=tested),
+            c,
+            capture=False,
+        )
         for c in checks
     ]
     require(encode(signed) == encode(dict(original, results=results)))
@@ -170,8 +200,12 @@ def integrated_history(
     require(repo == identity(anchor) == [number(revision["repository_id"]), revision["repository"]])
     require(number(source["owner_id"]) == number(anchor["owner_id"]))
     require(oid(source["accepted"]) == anchor["commit"])
+    policy = anchor.get("policy_sha256")
+    require(isinstance(policy, str) and bool(re.fullmatch("[0-9a-f]{64}", policy)))
     prefix = [source["accepted"]]
-    final = dict(repository=repo, commit=oid(revision["commit"]), tree=oid(revision["tree"]))
+    final = dict(
+        policy=policy, repository=repo, commit=oid(revision["commit"]), tree=oid(revision["tree"])
+    )
 
     def check_tip() -> None:
         tip = api("commits/main")
@@ -185,8 +219,7 @@ def integrated_history(
         route = classify(deepcopy(change))
         if route.within_scope is not True:
             raise ScopeReviewRequired("review affected change")
-        require(bool(re.fullmatch("[0-9a-f]{64}", route.policy_sha256)))
-        require(route.policy_sha256 == anchor["policy_sha256"])
+        require(route.policy_sha256 == policy)
         integrated = route.integrated
         require(
             route.original_profile in anchor["profiles"]
@@ -210,6 +243,7 @@ def integrated_history(
         for check in entry["checks"] + pushes:
             current(api, check)
         required = integrated["checks"]
+        require(all(type(k) is int for k in route.equivalents))
         require(bool(required) and route.equivalents.keys() <= set(range(len(required))))
         missing = []
         for i, check in enumerate(required):
@@ -257,4 +291,4 @@ def integrated_history(
         for check in entry["checks"] + entry["pushes"]:
             current(api, check)
     check_tip()
-    return dict(accepted=prefix[0], merges=decisions, final=results)
+    return dict(policy=policy, accepted=prefix[0], merges=decisions, final=results)
