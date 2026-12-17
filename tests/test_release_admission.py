@@ -533,7 +533,11 @@ def test_only_inactive_metadata_can_follow_validation(handoff):
         ],
     ],
 )
-def test_changed_first_parent(pull, base, head, tree, commit, actual_base, actual_tree):
+# A moved base is valid only through a verified prefix and independent replay.
+# The low-level parent check must still reject substituting the original base.
+def test_cannot_substitute_tested_base_for_actual_parent(
+    pull, base, head, tree, commit, actual_base, actual_tree
+):
     api = {
         "git/commits/" + commit: dict(
             sha=commit, parents=[dict(sha=actual_base), dict(sha=head)], tree=dict(sha=actual_tree)
