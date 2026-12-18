@@ -13,7 +13,6 @@ import stat
 from pathlib import Path
 from typing import Any
 
-import backup_archive
 from operation_files import Stop, no_links, read_json
 
 SPLIT_STATE_NAMES = (
@@ -69,6 +68,8 @@ def legacy_state(state: Path, *, host: bool) -> None:
 
 
 def rows(payload: dict[str, Any]) -> dict[str, list[str]]:
+    import backup_archive
+
     backup_archive.metadata(payload)
     return {
         table: sorted(json.dumps(row, sort_keys=True, allow_nan=False) for row in values)
@@ -83,6 +84,8 @@ def compare_backup(
     live: dict[str, Any],
 ) -> None:
     """Compare a previously restore-tested copy with fresh live measurements."""
+    import backup_archive
+
     backup_archive.verify_copy(copy, digest)
     manifest, files = backup_archive.read_archive(copy)
     if (

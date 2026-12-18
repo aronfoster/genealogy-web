@@ -153,3 +153,30 @@ people and source search boxes do not index story prose. Story pages and protect
 photos use private, no-store responses that vary by credentials. The archive requests
 no search-engine indexing. Source links open the existing source page; the story adds
 no original document download or external image URL.
+
+## Updating a combined installation
+
+For an existing Linux installation with the combined reader and PostgreSQL
+schema, run `sh scripts/site.sh deploy` in a dedicated root-owned main clone.
+The root-only sibling file `genealogy-site.json` supplies the installation paths and asset reader settings. The private operator clone supplies the input repository origin. The launcher
+refreshes the public checkout, builds the installed software and validates
+private assets and both projections before downtime. A complete local database
+dump must succeed before import. No schema changes run.
+
+Use `sh scripts/site.sh rollback` from the same clone to switch to the previous
+reader offline or recover an interrupted switch. Both automatic startup recovery
+and manual rollback keep the live database, including newer permission decisions.
+After a completed rollback, another rollback stops with `No previous release`.
+Use deploy to advance again. After an interrupted rollback, the first retry
+restores the last working reader, which may be the newer one. The command
+reports which reader is serving. Run rollback again to reach the older reader
+if it is still available.
+
+A data-only deploy keeps the prior distinct reader available. Keep both installed
+releases and protect backups from web access. Older readers may omit newer features.
+
+This path uses the existing systemd units, operator config and service guard.
+It supersedes the release admission and enrollment instructions for this installation.
+Use the private runbook for Cloud Shell access. The disposable test in
+`tests/test_site_update.py` uses PostgreSQL 16, real reader processes, invented
+data and local substitutes for service management and identity verification.
