@@ -39,12 +39,57 @@ In both repositories, use **Create a merge commit**. Squash and rebase
 merges cannot supply the two parents this verifier requires. The owner
 can disable those options in repository settings if desired.
 
-Immediately before merging, confirm the signed capture below covers
-the current PR head, current `main` base, test merge tree and successful
-check attempts. If another PR landed first, update the branch, wait for
-the required checks and obtain a fresh review and signed capture while
-the PR is open. Repeat the check if the head, tree or attempts change.
-After merging, verify the actual parents and tree against the capture.
+**Current command limitation.** Immediately before merging, check whether
+the signed capture still covers the current head, main base, test tree
+and successful attempts. After merging, verify the actual parents and
+tree. The shipped commands require an exact base. A moved base blocks
+verification of that merge and all later changes in the same history,
+including subsequent review preparation. Preserve the original signed
+capture and hold issuance until command integration. Do not rewrite
+history, move the anchor or manufacture replacement evidence.
+
+### Parallel verification (Packet C revision 7)
+
+Once the commands use the independent verifier, a clean owner merge
+on newer main can pass automatically. Branch movement alone requires
+no rebase, repeat review or second merge approval. Keep the reviewed
+head and target unchanged. Conflicts, unexpected edits and material
+interactions outside the approved scope require focused review.
+No approval can waive a failed check or replace missing evidence.
+
+For each source, `release_integration.integrated_history` takes the
+existing history inputs plus the object directory of a complete trusted
+mirror and three installed functions. Use Git 2.38 or newer. Preserve the
+v1 payload as `entry.original` and keep the planned push descriptions
+as `entry.original_pushes`. Keep the original checks and signature.
+Supply the actual push attempts separately in `entry.pushes`.
+
+* `classify(change)` must verify current authorization and review scope,
+  inspect the original and actual changes using trusted objects, and
+  return the approved original profile and complete integrated matrix.
+  Reject unknown inputs and stale approvals. Pin the classifier, dependency
+  closure and explicit PR-to-push equivalences in the independent register
+  as `policy_sha256`. Both profiles must be independently accepted. Only
+  classify a push as equivalent when it covers the same required work,
+  including inputs and execution conditions. Original PR checks cover
+  the integrated result directly only with the same parent and identical
+  approved profile. The profile covers every check except run and attempt
+  numbers, which are independently verified against signed evidence.
+* `final_checks(target)` supplies the nonempty set of required final
+  check digests for that exact candidate, including dependency pins.
+* `execute(request)` must use the independent isolated runner. Resolve
+  the requested digest against trusted definitions, verify the exact
+  checkout, run uncovered work and return the exact request, current
+  run and attempt numbers and conclusion. Reuse only authenticated,
+  current evidence for identical inputs. Never run candidate code in
+  the controller, accept a candidate's receipt or give a runner signing
+  access. Never expose private inputs to public workflows.
+
+Keep the returned decision private. Bind it to the owner-signed request
+and revalidate under the reservation guard before issuance. The caller
+must supply these trusted functions independently of both candidates.
+The library does not install a classifier, provision a runner, enroll an
+installation or change any signing, permission, recovery or deployment gate.
 
 ## Recording and verifying a change
 
