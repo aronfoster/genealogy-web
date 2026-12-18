@@ -598,24 +598,39 @@ def test_album_letter_and_catalogue_pagination(tmp_path, database):
     assert "Workshop note 22" not in last and "Workshop note 24" in last
 
 
-def test_standalone_text_story(tmp_path):
+def test_public_story_private_subject(tmp_path):
     inputs, row, _ = setup_story(tmp_path, "public")
-    row["subjects"] = []
-    with pytest.raises(ValueError, match="text only"):
-        approve(row, "public", tmp_path / "corpus")
+    corpus = tmp_path / "corpus"
+    pid = identifier("person", 753, historical=True)
+    write_record(
+        corpus, dict(type="person", id=pid, schema_version=1, visibility="family", retired=False)
+    )
+    grant = dict(
+        type="consent",
+        id=identifier("consent", 753, historical=True),
+        schema_version=1,
+        visibility="admin",
+        retired=False,
+        decision="grant",
+        audience="public",
+        recorded_at="2026-01-01",
+        method="Synthetic permission",
+        person_id=pid,
+        scope=[pid, row["id"]],
+    )
+    write_record(corpus, grant)
+    row["subjects"] = [pid]
     row["assertions"] = []
     row["story"]["figures"] = []
-    row["body"] = "From the workshop."
-    with pytest.raises(ValueError, match="page citation"):
-        approve(row, "public", tmp_path / "corpus")
-    row["body"] += " [[cit_01755555-1111-7000-8000-000000000258]]"
-    approve(row, "public", tmp_path / "corpus")
-    write_record(tmp_path / "corpus", row)
-    for doc in outputs(tmp_path, inputs, STORIES):
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, "public", corpus)
+    write_record(corpus, row)
+    public, family = outputs(tmp_path, inputs, STORIES)
+    assert pid not in str(public)
+    for doc, subjects in [(public, []), (family, [pid])]:
         story = next(r for r in doc["narratives"] if r["id"] == row["id"])
-        assert story["subjects"] == []
+        assert story["subjects"] == subjects
         assert story["body"] == row["body"]
-    row["body"] += " Changed."
-    write_record(tmp_path / "corpus", row)
-    for doc in outputs(tmp_path, inputs, STORIES):
-        assert row["id"] not in str(doc)
+    for change in [{"audience": "family"}, {"decision": "deny"}]:
+        write_record(corpus, {**grant, **change})
+        assert row["id"] not in str(outputs(tmp_path, inputs, STORIES)[0])

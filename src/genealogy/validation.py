@@ -270,6 +270,8 @@ class CorpusValidator:
             elif kind == "narrative":
                 if "story" in r:
                     try:
+                        if not r["subjects"]:
+                            raise ValueError("a canonical story requires a subject")
                         refs = story_references(r)
                     except ValueError as exc:
                         fail("story.references", r, detail=str(exc))
@@ -444,6 +446,18 @@ class CorpusValidator:
             # Evidence/dependencies are intentionally exempt; content references are not.
             for target in content_refs(r):
                 other = indexed.get(target)
+                # Public text can omit a family profile. The producer still
+                # checks all grants before it filters living subject links.
+                if (
+                    "story" in r
+                    and not r["story"]["figures"]
+                    and not r["assertions"]
+                    and target in r["subjects"]
+                    and other
+                    and other["visibility"] == "family"
+                    and r["visibility"] == "public"
+                ):
+                    continue
                 if (
                     other
                     and VISIBILITY_RANK[r["visibility"]] > VISIBILITY_RANK[other["visibility"]]

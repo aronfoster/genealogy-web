@@ -109,7 +109,10 @@ def effective_visibility(records: list[dict[str, Any]], build_year: int) -> dict
                 for c in matching
             ) or any(c["decision"] != "grant" for c in matching):
                 visibility = "withheld"
-        if subjects and visibility == "public":
+        # Only reviewed, citation-only text can have public prose and private
+        # profile links. Every living subject still needs a public grant above.
+        plain_story = "story" in r and not r["assertions"] and not r["story"]["figures"]
+        if subjects and visibility == "public" and not plain_story:
             visibility = "family"
         # Publishing testimony words requires separate informant permission.
         citations = []

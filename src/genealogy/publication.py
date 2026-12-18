@@ -11,7 +11,7 @@ from .indicators import annotate_indicators
 from .model import VISIBILITY_RANK, canonical_bytes
 from .name_policy import NamePolicy, fold
 from .names import select_name
-from .policy import content_refs, effective_visibility, superseded_ids
+from .policy import content_refs, effective_visibility, living_people, superseded_ids
 from .profile_fields import eligible_photos, prune_profile_evidence, select_fields
 from .projection_contract import BASELINE, PROFILES, STORIES
 from .publication_inputs import PublicationInputs
@@ -102,7 +102,10 @@ def _compile_publication(
     # Add a story, its ordinary pages and its derivatives together. No speculative
     # evidence enters the output, and explicitly profile-only pages keep their scope.
     if profile == STORIES:
+        private = living_people(records, inputs.build_year) if audience == "public" else set()
         for story in stories:
+            if private and not story["assertions"] and not story["story"]["figures"]:
+                story = {**story, "subjects": [p for p in story["subjects"] if p not in private]}
             pages = {}
             for cid in sorted(story_references(story)):
                 if not cid.startswith("cit_") or cid in visible:
