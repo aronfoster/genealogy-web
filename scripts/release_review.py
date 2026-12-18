@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import re
 import subprocess
@@ -14,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from operation_files import Stop
 from operator_settings import absolute_path
 from release_admission import API, DOMAIN, Doc, encode, number, oid, require
+from release_documents import read
 
 
 def github(repo: str) -> API:
@@ -22,6 +22,7 @@ def github(repo: str) -> API:
     def get(path: str) -> Doc:
         raw = subprocess.check_output(
             ["gh", "api", "--hostname", "github.com", "--method", "GET", f"repos/{repo}/{path}"],
+            stderr=subprocess.DEVNULL,
             timeout=60,
         )
         result: Doc = json.loads(raw)
@@ -138,13 +139,14 @@ def main() -> None:
     args = parser.parse_args()
     try:
         register_path = absolute_path(args.register)
+        register = read(register_path)
+        api = github(register[args.role]["full_name"])
+        result = review(api, register, args.role, read(args.request), args.mode)
+        print(encode(result).decode())
     except Stop as exc:
-        parser.error(str(exc))
-    read = importlib.import_module("split_registration").read
-    register = read(register_path)
-    api = github(register[args.role]["full_name"])
-    result = review(api, register, args.role, read(args.request), args.mode)
-    print(encode(result).decode())
+        parser.error(f"Release review failed: {exc}")
+    except Exception:
+        parser.error("Release review failed")
 
 
 if __name__ == "__main__":
