@@ -1,0 +1,397 @@
+"""Update an existing combined installation. Only software moves backwards."""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import grp
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from asset_transfer import sync_directory
+from combined_preflight import held_lock, legacy_state
+from operation_files import Stop, locked, private_dir, private_read, read_json, write_json
+from serving_statistics import STATISTICS_SQL
+
+READY = "locally_ready_live_acceptance_pending"
+WEB = Path(__file__).resolve().parents[1]
+DATABASE = ["-h", "/var/run/postgresql", "-p", "5432", "-d", "genealogy"]
+ADMIN = ["runuser", "-u", "postgres", "--"]
+
+
+def run(*args, timeout=600, output=subprocess.DEVNULL, **kwargs):
+    return subprocess.run(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=output,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+        check=True,
+        **kwargs,
+    ).stdout
+
+
+def git(repo, *args):
+    return run("git", "-C", repo, *args, output=subprocess.PIPE).decode().strip()
+
+
+def release(root, commit):
+    if not re.fullmatch("[0-9a-f]{40}", commit):
+        raise Stop("Invalid release")
+    path = root / "releases" / commit
+    if path.resolve() != path or not (path / "checkout/.venv/bin/uvicorn").is_file():
+        raise Stop("Missing installation")
+    return path
+
+
+class Site:
+    root = Path("/srv/genealogy")
+    operator = Path("/etc/genealogy/operator")
+    assets = Path("/srv/genealogy-assets")
+    data = Path("/root/genealogy-operator")
+    web = WEB
+    interpreter = "/usr/bin/python3"
+    group = "genealogy"
+    address = "http://127.0.0.1:8000"
+    service = "service=genealogy_import"
+    profile = "private-bytes"
+    asset_mount = "/"
+
+    def install(self, target):
+        path = self.root / "releases" / target
+        if path.exists():
+            if not (release(self.root, target) / "installed").is_file():
+                raise Stop("Incomplete installation")
+            return
+        path.mkdir(mode=0o700)
+        repo = path / "checkout"
+        try:
+            run("git", "clone", "--no-local", "--depth=1", "--branch=main", self.web, repo)
+            if git(repo, "rev-parse", "HEAD") != target:
+                raise Stop("Software changed during preparation")
+            run(
+                "uv",
+                "sync",
+                "--locked",
+                "--no-dev",
+                "--no-editable",
+                "--python",
+                self.interpreter,
+                "--no-managed-python",
+                "--link-mode",
+                "copy",
+                cwd=repo,
+            )
+            group = grp.getgrnam(self.group).gr_gid
+            env = repo / ".venv"
+            for item in (repo, env, *env.rglob("*")):
+                if not item.is_symlink():
+                    os.chown(item, -1, group)
+                    item.chmod(0o750 if item.is_dir() or item.stat().st_mode & 0o111 else 0o640)
+            os.chown(path, -1, group)
+            path.chmod(0o750)
+            (path / "installed").touch()
+        except BaseException:
+            shutil.rmtree(path)
+            raise
+
+    def database(self):
+        service = self.operator / "pg_service.conf"
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.read_string(private_read(service).decode())
+        db = cfg["genealogy_import"]
+        if (
+            (db.get("host"), db.get("port", "5432"), db.get("dbname"))
+            != ("/var/run/postgresql", "5432", "genealogy")
+            or db.get("hostaddr")
+            or db.get("service")
+        ):
+            raise Stop("Backup and import must use the same local database")
+        os.environ["PGSERVICEFILE"] = str(service)
+        if (
+            run(
+                "psql",
+                "-XwAt",
+                "-d",
+                self.service,
+                "-c",
+                "SELECT current_user, current_database()",
+                output=subprocess.PIPE,
+                timeout=15,
+            ).strip()
+            != b"genealogy_deploy|genealogy"
+        ):
+            raise Stop("Unexpected importer role or database")
+
+    def dump(self, stream):
+        run(*ADMIN, "pg_dump", "-w", "-Fc", *DATABASE, output=stream)
+
+    def backup(self):
+        directory = self.root / "backups"
+        private_dir(directory)
+        path = directory / f"{time.time_ns()}.partial"
+        with path.open("xb") as stream:
+            self.dump(stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        run("pg_restore", "--list", path)
+        path.rename(path.with_suffix(".dump"))
+        sync_directory(directory)
+
+    def statistics(self):
+        run(
+            *ADMIN,
+            "psql",
+            "-Xw",
+            "-v",
+            "ON_ERROR_STOP=1",
+            *DATABASE,
+            "-c",
+            STATISTICS_SQL,
+            timeout=120,
+        )
+
+    def prepare(self, work, target):
+        self.database()
+        self.install(target)
+        repo = release(self.root, target) / "checkout"
+        data = work / "inputs"
+        run(
+            "git",
+            "clone",
+            "--depth=1",
+            "--branch=main",
+            "--single-branch",
+            "--",
+            git(self.data, "remote", "get-url", "origin"),
+            data,
+        )
+        corpus = data / "corpus"
+        inputs = data / "private_inputs"
+        config = self.config
+        op = self.operator
+        settings = work / "settings.json"
+        write_json(
+            settings,
+            dict(
+                version=1,
+                **{
+                    k: config[k]
+                    for k in ("domain", "project", "region", "zone", "instance", "runtime_sa")
+                },
+                reader_account="genealogy-asset-reader",
+                reader_role="genealogyAssetReader",
+                asset_root=str(self.assets),
+                asset_mount=self.asset_mount,
+                data_mount="/srv/genealogy-data",
+                operator_dir=str(op),
+                release_root=str(self.root),
+                asset_source=str(op / "asset-source.json"),
+                reader_key=str(op / "asset-reader-key.json"),
+                reader_pin=str(op / "pin.json"),
+                web_environment=str(op / "web.env"),
+                database_service=str(op / "pg_service.conf"),
+            ),
+        )
+        bin_dir = repo / ".venv/bin"
+        run(
+            bin_dir / "python",
+            "-B",
+            repo / "scripts/private_assets.py",
+            "deliver",
+            "--settings",
+            settings,
+            "--corpus",
+            corpus,
+            "--receipt",
+            work / "delivery.json",
+            timeout=1800,
+        )
+        common = [
+            "--build-year",
+            str(config["build_year"]),
+            "--asset-root",
+            self.assets,
+            "--name-policy",
+            data / "scripts/canonical-shared-names.json",
+            "--family-roots",
+            inputs / "family-roots.json",
+            "--historical-name-rules",
+            inputs / "historical-names.json",
+            "--reviewed-name-contexts",
+            inputs / "reviewed-name-contexts.json",
+            "--validation-profile",
+            self.profile,
+            "--projection-profile",
+            "stories-v1",
+            "--target-runtime",
+            target,
+        ]
+        descriptor = work / "descriptor.json"
+        cli = bin_dir / "genealogy"
+        run(cli, "projection-descriptor", corpus, descriptor, *common)
+        return [
+            cli,
+            "import",
+            corpus,
+            self.service,
+            "--commit",
+            git(data, "rev-parse", "HEAD"),
+            "--descriptor",
+            descriptor,
+            "--descriptor-sha256",
+            hashlib.sha256(descriptor.read_bytes()).hexdigest(),
+            *common,
+        ]
+
+    def control(self, action):
+        if action == "is-active":
+            for unit in self.units:
+                run("systemctl", action, unit, timeout=15)
+            return
+        if action == "start":
+            run("systemctl", "reset-failed", *self.units, timeout=15)
+        run("systemctl", action, *self.units, timeout=180)
+
+    def probe(self):
+        args = [
+            "curl",
+            "-q",
+            "--noproxy",
+            "*",
+            "--silent",
+            "--max-time",
+            "20",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+        ]
+        domain = self.config["domain"]
+        probes = [
+            ["-H", "Host: " + domain, self.address + path]
+            for path in ("/", "/api/people", "/robots.txt")
+        ]
+        if len(self.units) > 1:
+            probes.append(
+                [
+                    "--unix-socket",
+                    "/run/genealogy-owner/http.sock",
+                    "-H",
+                    "Host: owner." + domain,
+                    "http://localhost/internal/ready",
+                ]
+            )
+        deadline = time.monotonic() + 90
+        while True:
+            try:
+                if all(run(*args, *p, output=subprocess.PIPE) == b"200" for p in probes):
+                    self.control("is-active")
+                    return
+            except subprocess.CalledProcessError:
+                pass
+            if time.monotonic() >= deadline:
+                raise Stop("Readiness failed")
+            time.sleep(1)
+
+    def start(self, target, previous, recovery):
+        link = self.root / "current.next"
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(release(self.root, target))
+        link.replace(self.root / "current")
+        state = dict(runtime_commit=target, previous_commit=previous, phase="starting")
+        write_json(self.journal, dict(state, recovery=recovery))
+        self.control("start")
+        self.probe()
+        write_json(self.journal, dict(state, phase=READY))
+
+    def update(self, action):
+        state = self.operator / "provision"
+        self.journal = self.root / "operation.json"
+        self.units = ["genealogy.service"]
+        if Path("/etc/systemd/system/genealogy-owner.service").exists():
+            self.units.append("genealogy-owner.service")
+        lock = self.root / "deploy.lock"
+        with locked(state / "operation.lock"), locked(lock) as fd:
+            held_lock(lock, fd)
+            legacy_state(state / "updates", host=True)
+            self.config = read_json(self.operator / "config.json")
+            old = read_json(self.journal)
+            if (
+                old["phase"] in ("stopping", "starting")
+                and action == "rollback"
+                and "recovery" in old
+            ):
+                recovery = old["recovery"]
+                release(self.root, recovery["runtime_commit"])
+                self.control("stop")
+                self.start(recovery["runtime_commit"], recovery["previous_commit"], recovery)
+                print("Interrupted switch recovered.")
+                return
+            active = old["runtime_commit"]
+            previous = old.get("previous_commit")
+            if old["phase"] != READY or (self.root / "current").resolve() != release(
+                self.root, active
+            ):
+                raise Stop("Check previous operation")
+            with tempfile.TemporaryDirectory() as directory:
+                command = None
+                if action == "deploy":
+                    print("Preparing software and private inputs", flush=True)
+                    target = git(self.web, "rev-parse", "HEAD")
+                    command = self.prepare(Path(directory), target)
+                    print("Saving database", flush=True)
+                    self.backup()
+                else:
+                    if not previous or previous == active:
+                        raise Stop("No previous release")
+                    target = previous
+                    release(self.root, target)
+                print("Switching service", flush=True)
+                recovery = dict(runtime_commit=active, previous_commit=previous)
+                write_json(self.journal, dict(old, phase="stopping", recovery=recovery))
+                try:
+                    self.control("stop")
+                    if command:
+                        run(*command, pass_fds=(fd,))
+                        self.statistics()
+                    self.start(target, active if active != target else previous, recovery)
+                except BaseException:
+                    print(
+                        "Switch failed. Restarting original software on current database.",
+                        flush=True,
+                    )
+                    self.control("stop")
+                    self.start(active, previous, recovery)
+                    print("Original software ready.", flush=True)
+                    raise
+                print("Service ready.", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("deploy", "rollback"))
+    args = parser.parse_args()
+    os.umask(0o077)
+    for key in list(os.environ):
+        if key.startswith(("PG", "PYTHON", "UV_")):
+            del os.environ[key]
+    try:
+        Site().update(args.action)
+    except Stop as error:
+        raise SystemExit(str(error)) from None
+    except Exception:
+        raise SystemExit(
+            "Update failed. Check service readiness and the last reported phase."
+        ) from None
+
+
+if __name__ == "__main__":
+    main()
