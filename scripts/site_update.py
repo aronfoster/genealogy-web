@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -22,6 +23,14 @@ from serving_statistics import STATISTICS_SQL
 READY = "locally_ready_live_acceptance_pending"
 WEB = Path(__file__).resolve().parents[1]
 ADMIN = ["runuser", "-u", "postgres", "--"]
+
+
+def say(message):
+    try:
+        print(message, flush=True)
+    except OSError:
+        # A disconnected operator must never interrupt service recovery.
+        pass
 
 
 def run(*args, timeout=600, output=subprocess.DEVNULL, **kwargs):
@@ -82,9 +91,19 @@ class Site:
     def install(self, target):
         path = self.root / "releases" / target
         if path.exists():
-            if not (release(self.root, target) / "installed").is_file():
-                raise Stop("Incomplete installation")
-            return
+            if path.is_symlink() or not path.is_dir():
+                raise Stop("Unsafe release directory")
+            if (path / "installed").is_file():
+                release(self.root, target)
+                return
+            current = read_json(self.journal)
+            if (
+                target in (current["runtime_commit"], current.get("previous_commit"))
+                or (self.root / "current").resolve() == path
+            ):
+                raise Stop("Cannot replace a protected release")
+            # Preserve interrupted builds for inspection. A venv cannot be relocated.
+            path.rename(path.with_name(f".incomplete-{target}-{time.time_ns()}"))
         path.mkdir(mode=0o700)
         repo = path / "checkout"
         try:
@@ -158,6 +177,13 @@ class Site:
             os.fsync(stream.fileno())
         run("pg_restore", "--list", path)
         path.rename(path.with_suffix(".dump"))
+        for partial in directory.glob("*.partial"):
+            if (
+                re.fullmatch(r"[0-9]+[.]partial", partial.name)
+                and partial.is_file()
+                and not partial.is_symlink()
+            ):
+                partial.unlink()
         sync_directory(directory)
 
     def statistics(self):
@@ -175,8 +201,10 @@ class Site:
 
     def prepare(self, work, target):
         self.database()
+        say("Installing reader")
         self.install(target)
         repo = release(self.root, target) / "checkout"
+        say("Fetching private inputs")
         data = work / "inputs"
         run(
             "git",
@@ -212,6 +240,7 @@ class Site:
                 database_service=str(op / "pg_service.conf"),
             ),
         )
+        say("Checking private assets")
         bin_dir = repo / ".venv/bin"
         run(
             bin_dir / "python",
@@ -248,6 +277,7 @@ class Site:
         ]
         descriptor = work / "descriptor.json"
         cli = bin_dir / "genealogy"
+        say("Validating both audiences")
         run(cli, "projection-descriptor", corpus, descriptor, *common)
         return [
             cli,
@@ -351,7 +381,7 @@ class Site:
                 release(self.root, recovery["runtime_commit"])
                 self.control("stop")
                 self.start(recovery["runtime_commit"], recovery["previous_commit"], recovery)
-                print("Interrupted switch recovered.")
+                say("Interrupted switch recovered.")
                 return
             active = old["runtime_commit"]
             previous = old.get("previous_commit")
@@ -362,17 +392,17 @@ class Site:
             with tempfile.TemporaryDirectory() as directory:
                 command = None
                 if action == "deploy":
-                    print("Preparing software and private inputs", flush=True)
+                    say("Preparing software and private inputs")
                     target = git(self.web, "rev-parse", "HEAD")
                     command = self.prepare(Path(directory), target)
-                    print("Saving database", flush=True)
+                    say("Saving database")
                     self.backup()
                 else:
                     if not previous or previous == active:
                         raise Stop("No previous release")
                     target = previous
                     release(self.root, target)
-                print("Switching service", flush=True)
+                say("Switching service")
                 recovery = dict(runtime_commit=active, previous_commit=previous)
                 write_json(self.journal, dict(old, phase="stopping", recovery=recovery))
                 try:
@@ -380,23 +410,27 @@ class Site:
                     if command:
                         run(*command, pass_fds=(fd,))
                         self.statistics()
-                    self.start(target, active if active != target else previous, recovery)
+                    # Consume the rollback target. A retry must never roll forward.
+                    next_previous = (
+                        None if action == "rollback" else (active if active != target else previous)
+                    )
+                    self.start(target, next_previous, recovery)
                 except BaseException:
-                    print(
+                    say(
                         "Switch failed. Restarting original software on current database.",
-                        flush=True,
                     )
                     self.control("stop")
                     self.start(active, previous, recovery)
-                    print("Original software ready.", flush=True)
+                    say("Original software ready.")
                     raise
-                print("Service ready.", flush=True)
+                say("Service ready.")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("deploy", "rollback"))
     args = parser.parse_args()
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     os.umask(0o077)
     for key in list(os.environ):
         if key.startswith(("PG", "PYTHON", "UV_")):

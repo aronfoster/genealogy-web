@@ -166,7 +166,9 @@ dump must succeed before import. No schema changes run.
 Use `sh scripts/site.sh rollback` from the same clone to switch to the previous
 reader offline or recover an interrupted switch. Both automatic startup recovery
 and manual rollback keep the live database, including newer permission decisions.
-A data-only deploy keeps the prior distinct reader available. Keep both installed
+A completed rollback consumes its target. Repeating rollback cannot move
+forward. Use deploy to advance again. Recovery does not depend on terminal
+output. A data-only deploy keeps the prior distinct reader available. Keep both installed
 releases and protect backups from web access. Older readers may omit newer features.
 
 This path uses the existing systemd units, operator config and service guard.

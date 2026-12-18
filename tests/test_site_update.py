@@ -5,6 +5,7 @@ import grp
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -247,11 +248,13 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret):
                 ):
                     assert client.get(path).status_code == 404
 
+    hangup = signal.getsignal(signal.SIGHUP)
     mask = os.umask(0o077)
     try:
         site.control("start")
         site.probe()
         check(True)
+        (root / "releases" / new / "checkout").mkdir(parents=True)
         site.fail_backup = True
         original = site.proc
         with pytest.raises(SystemExit):
@@ -260,6 +263,8 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret):
         site.fail_backup = False
         command("deploy")
         assert (root / "current").resolve().name == new
+        assert not list((root / "backups").glob("*.partial"))
+        assert list((root / "releases").glob(".incomplete-*"))
         check(True)
         for _, row in read_records(data / "corpus"):
             if (
@@ -280,10 +285,23 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret):
         assert (root / "current").resolve().name == old
         check(False)
         assert export(db, tmp_path / "after.json")["tables"] == saved["tables"]
+        running = site.proc
+        with pytest.raises(SystemExit, match="No previous release"):
+            command("rollback")
+        assert site.proc is running and (root / "current").resolve().name == old
         offline.rename(data)
         site.fail_start = True
-        with pytest.raises(SystemExit):
-            command("deploy")
+
+        class Disconnected:
+            def write(self, message):
+                raise BrokenPipeError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", Disconnected())
+            with pytest.raises(SystemExit):
+                command("deploy")
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+        assert read_json(site.journal)["phase"] == updater.READY
         assert site.proc and (root / "current").resolve().name == old
         check(False)
         assert len(list((root / "backups").glob("*.dump"))) == 3
@@ -307,6 +325,7 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret):
     finally:
         site.control("stop")
         os.umask(mask)
+        signal.signal(signal.SIGHUP, hangup)
 
 
 def test_launcher_refresh_and_offline_rollback(tmp_path):
@@ -324,6 +343,9 @@ def test_launcher_refresh_and_offline_rollback(tmp_path):
     commit(source)
     launcher = ["sh", clone / "scripts/site.sh"]
     assert subprocess.check_output([*launcher, "deploy"]) == b"deploy\n"
+    (clone / "dirty").touch()
+    dirty = subprocess.run([*launcher, "deploy"], capture_output=True)
+    assert dirty.returncode and b"local changes" in dirty.stderr
     source.rename(tmp_path / "offline")
     assert subprocess.check_output([*launcher, "rollback"]) == b"rollback\n"
 
