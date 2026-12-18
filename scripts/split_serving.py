@@ -53,6 +53,7 @@ def eligible(
     known_epoch: int,
     baseline: bool = False,
     gateway_covers_all: bool = False,
+    independent_handler: bool = False,
     audience_items: frozenset[str] = frozenset(),
     maximum_age: int | None = None,
     snapshot: PublicSnapshot | None = None,
@@ -71,6 +72,10 @@ def eligible(
             or current.epoch < known_epoch
         ):
             return False
+        # Only the gateway can attest both the exact handler and its signed
+        # declaration. An empty measured result alone is never this proof.
+        if independent_handler and gateway_covers_all and not baseline and not route.items:
+            return True
         # Exact native lists are usable only inside a complete generation inventory.
         if gateway_covers_all and (
             not route.items <= audience_items

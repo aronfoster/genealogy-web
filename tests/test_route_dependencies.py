@@ -1,5 +1,6 @@
 """Use independently cited invented material for same-audience controls."""
 
+import pytest
 from browser_scenarios.records import identifier
 from route_dependencies import dependencies
 from test_projection_contract import outputs
@@ -94,7 +95,6 @@ def test_direct_routes(tmp_path):
 def test_review_boundary(tmp_path):
     import asyncio
 
-    import pytest
     from route_dependencies import refine
 
     from genealogy.projection_contract import COLLECTIONS
@@ -138,7 +138,6 @@ class Native:
 def test_refine_measured_results(tmp_path, monkeypatch):
     import asyncio
 
-    import pytest
     import route_dependencies as routes
 
     from genealogy.projection_contract import COLLECTIONS
@@ -203,3 +202,172 @@ def test_refine_measured_results(tmp_path, monkeypatch):
     assert limited["GET /sources/" + source] == "audience"
     assert limited["GET /api/sources/" + source] == [source]
     assert limited["GET " + first] == "audience"
+
+
+def test_protected_review(tmp_path):
+    from route_review import checked, prepare
+
+    from genealogy.projection_contract import COLLECTIONS
+
+    inputs, story, asset, other = independent_story(tmp_path, "public")
+    doc, family = outputs(tmp_path, inputs, STORIES)
+    records = {r["id"]: r for _, r in read_records(tmp_path / "corpus")}
+    ids = sorted(r["id"] for c in COLLECTIONS for r in doc[c])
+    pin = dict(recovery=False, projection_profile=STORIES, epoch=5)
+    generation = "a" * 64
+    path = "/stories/" + other["id"]
+    selected = dependencies(doc, "public")[path]
+    # The projection omits a permission edge across otherwise isolated stories.
+    person = other["subjects"][0]
+    records[asset["id"]]["portrait"]["depicted_people"].append(person)
+    review = prepare(generation, "public", doc, pin, records, reviewed=selected, extra_links=())
+    approved, links = checked(review, generation, "public", doc, pin, ids)
+    assert (asset["id"], person) in links
+    assert (rid("assertion", 901), rid("assertion", 900)) in links
+    joined = dependencies(doc, "public", links)
+    assert story["id"] in joined[path] and not joined[path] <= approved
+    assert other["id"] in joined["/stories/" + story["id"]]
+    for row, gen, scope, view, reader in [
+        (review, "b" * 64, "public", doc, pin),
+        (review, generation, "family", family, pin),
+        (review, generation, "public", doc, pin | dict(epoch=6)),
+        (review, generation, "public", doc | dict(people=[]), pin),
+        (review | dict(links=[]), generation, "public", doc, pin),
+        (review | dict(reviewed=ids), generation, "public", doc, pin),
+    ]:
+        with pytest.raises(ValueError, match="stale"):
+            checked(row, gen, scope, view, reader, ids)
+    with pytest.raises(ValueError, match="untracked"):
+        prepare(
+            generation,
+            "public",
+            doc,
+            pin,
+            records,
+            reviewed=selected,
+            extra_links=((person, "absent"),),
+        )
+
+
+def hidden_support(root):
+    rows = {r["id"]: r for _, r in read_records(root / "corpus")}
+    hidden = dict(rows[rid("assertion", 900)], id=rid("assertion", 903), visibility="admin")
+    hidden["value"] = {"raw": "Confidential alias"}
+    claim = rows[rid("assertion", 901)]
+    claim["dependencies"].append(hidden["id"])
+    write_record(root / "corpus", hidden)
+    write_record(root / "corpus", claim)
+    return hidden["id"]
+
+
+def test_hidden_support(tmp_path):
+    import json
+
+    from route_review import prepare
+
+    inputs, _, asset, other = independent_story(tmp_path, "public")
+    hidden = hidden_support(tmp_path)
+    records = {r["id"]: r for _, r in read_records(tmp_path / "corpus")}
+    for doc in outputs(tmp_path, inputs, STORIES):
+        scope = doc["audience"]
+        selected = dependencies(doc, scope)["/stories/" + other["id"]]
+
+        def review():
+            return prepare("a" * 64, scope, doc, {}, records, reviewed=selected, extra_links=())
+
+        result = review()
+        assert hidden not in json.dumps([doc, result])
+        assert selected - set(result["reviewed"]) == {rid("assertion", 901)}
+        assert [rid("assertion", 901), rid("assertion", 900)] in result["links"]
+        for key, change in [
+            (asset["id"], dict(portrait=None)),
+            (asset["id"], dict(portrait=dict(depicted_people=None))),
+            (asset["id"], dict(portrait=dict(depicted_people=["absent"]))),
+            (rid("assertion", 901), dict(dependencies=None)),
+            (rid("assertion", 901), dict(dependencies=["missing"])),
+        ]:
+            original = records[key]
+            records[key] = original | change
+            with pytest.raises(ValueError):
+                review()
+            records[key] = original
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_installed_measurement(tmp_path, database, monkeypatch, hidden):
+    """Run the paired native worker path in public CI without a host receiver."""
+    import asyncio
+    from contextlib import ExitStack, nullcontext
+
+    import split_routes
+    from route_review import prepare
+    from test_stories import stage
+
+    from genealogy.web.app import create_app
+    from genealogy.web.repository import PostgresStore
+
+    monkeypatch.chdir(tmp_path)
+    inputs, story, asset, other = independent_story(tmp_path, "public")
+    if hidden:
+        hidden_support(tmp_path)
+    admin, dsns = database
+    docs = {d["audience"]: d for d in stage(tmp_path, inputs, admin, STORIES)}
+    (tmp_path / "portraits").symlink_to(tmp_path / "assets")
+    records = {r["id"]: r for _, r in read_records(tmp_path / "corpus")}
+    generation = "a" * 64
+    pin = dict(epoch=5, projection_profile=STORIES, recovery=False)
+    path = "/stories/" + other["id"]
+    control = "/api/sources/" + rid("source", 3)
+    paths = dependencies(docs["public"], "public")
+    selected = paths[path] | paths[control]
+
+    with ExitStack() as stack:
+        store = PostgresStore(*dsns)
+        views = {a: stack.enter_context(store.open(a)) for a in docs}
+        tokens = {a: view.listing_token() for a, view in views.items()}
+
+        class Snapshot:
+            def open(self, audience):
+                return nullcontext(views[audience])
+
+        app = create_app(
+            store=Snapshot(),
+            authorize_family=lambda req: bool(req.cookies.get("session")),
+            portrait_root=tmp_path / "portraits",
+        )
+        apps = {a: (app, {}) for a in docs}
+
+        def measure(links, wrong=False):
+            review = prepare(
+                generation,
+                "public",
+                docs["public"],
+                pin,
+                records,
+                reviewed=selected,
+                extra_links=links,
+            )
+            inventory = dict(
+                assets=[asset["id"]],
+                stories=[story["id"], other["id"]],
+                generation=generation,
+                route_reviews={"public": review},
+            )
+            approvals = {"public": "0" * 64 if wrong else review["binding"]}
+            return asyncio.run(
+                split_routes.measure_reader(
+                    apps, tokens, docs, inventory, pin, accepted_reviews=approvals
+                )
+            )
+
+        with pytest.raises(ValueError, match="unapproved"):
+            measure((), wrong=True)
+        exact = measure(())
+        _, _, key, _ = asyncio.run(split_routes.request(app, path, {}))
+        assert exact["public"]["results"][key] == ("audience" if hidden else sorted(paths[path]))
+        _, _, independent, _ = asyncio.run(split_routes.request(app, control, {}))
+        assert exact["public"]["results"][independent] == sorted(paths[control])
+        assert not (tmp_path / "fence.json").exists() and not (tmp_path / "fence.lock").exists()
+        assert set(exact["family"]["results"].values()) == {"audience"}
+        joined = measure(((other["subjects"][0], asset["id"]),))
+        assert joined["public"]["results"][key] == "audience"
