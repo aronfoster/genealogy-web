@@ -256,7 +256,12 @@ class Site:
                 run("systemctl", action, unit, timeout=15)
             return
         if action == "start":
-            run("systemctl", "reset-failed", *self.units, timeout=15)
+            # Clear start limits after a crash loop. A stopped unit can already
+            # be unloaded, in which case systemd has no failure state to reset.
+            try:
+                run("systemctl", "reset-failed", *self.units, timeout=15)
+            except subprocess.CalledProcessError:
+                pass
         run("systemctl", action, *self.units, timeout=180)
 
     def probe(self):

@@ -326,3 +326,29 @@ def test_launcher_refresh_and_offline_rollback(tmp_path):
     assert subprocess.check_output([*launcher, "deploy"]) == b"deploy\n"
     source.rename(tmp_path / "offline")
     assert subprocess.check_output([*launcher, "rollback"]) == b"rollback\n"
+
+
+def test_unloaded_unit_can_start_but_start_failure_propagates(monkeypatch):
+    calls = []
+    site = updater.Site()
+    site.units = ["reader.service", "owner.service"]
+
+    def systemctl(tool, action, *units, timeout):
+        assert tool == "systemctl"
+        calls.append((action, units))
+        if action == "reset-failed" or (action == "start" and fail):
+            raise subprocess.CalledProcessError(1, tool)
+
+    monkeypatch.setattr(updater, "run", systemctl)
+    fail = False
+    site.control("start")
+    site.control("is-active")
+    assert calls == [
+        ("reset-failed", tuple(site.units)),
+        ("start", tuple(site.units)),
+        ("is-active", ("reader.service",)),
+        ("is-active", ("owner.service",)),
+    ]
+    fail = True
+    with pytest.raises(subprocess.CalledProcessError):
+        site.control("start")
