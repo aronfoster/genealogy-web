@@ -381,7 +381,11 @@ class Site:
                 release(self.root, recovery["runtime_commit"])
                 self.control("stop")
                 self.start(recovery["runtime_commit"], recovery["previous_commit"], recovery)
-                say("Interrupted switch recovered.")
+                say(
+                    f"Recovered the last working reader. {recovery['runtime_commit'][:12]} is serving."
+                )
+                if recovery["previous_commit"]:
+                    say("To switch to the previous reader, run rollback again.")
                 return
             active = old["runtime_commit"]
             previous = old.get("previous_commit")

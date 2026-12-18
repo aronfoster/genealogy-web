@@ -56,16 +56,16 @@ def commit(path):
     return git(path, "rev-parse", "HEAD")
 
 
-def test_site_commands(tmp_path, monkeypatch):
+def test_site_commands(tmp_path, monkeypatch, capsys):
     binaries = os.getenv("FIRST_SWITCH_PG16", "/usr/lib/postgresql/16/bin")
     monkeypatch.setenv("PATH", binaries + ":" + os.environ["PATH"])
     with postgres_cluster(("combined",), ("public_ro", "family_ro", "authz_runtime")) as cluster:
         dsn, _, secret, connect = cluster
         with connect("combined", autocommit=True, row_factory=dict_row) as db:
-            exercise(tmp_path, monkeypatch, db, dsn, secret)
+            exercise(tmp_path, monkeypatch, db, dsn, secret, capsys)
 
 
-def exercise(tmp_path, monkeypatch, db, dsn, secret):
+def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
     root = tmp_path / "site"
     operator = tmp_path / "op"
     updates = operator / "provision/updates"
@@ -308,16 +308,25 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret):
         db.execute(
             "SELECT authz.transition(member_id,2,'revoke','operator','test') FROM authz.email_identity WHERE normalized_email='reader@example.org'"
         )
+        # The rollback had switched to old but had not yet confirmed readiness.
+        site.fail_start = False
         site.control("stop")
         write_json(
             root / "operation.json",
             dict(
                 phase="starting",
-                runtime_commit=new,
-                recovery=dict(runtime_commit=old, previous_commit=new),
+                runtime_commit=old,
+                recovery=dict(runtime_commit=new, previous_commit=old),
             ),
         )
+        capsys.readouterr()
         command("rollback")
+        output = capsys.readouterr().out
+        assert new[:12] + " is serving" in output and "run rollback again" in output
+        assert (root / "current").resolve().name == new
+        command("rollback")
+        assert (root / "current").resolve().name == old
+        assert read_json(site.journal)["previous_commit"] is None
         with httpx.Client(
             base_url=site.address, trust_env=False, cookies={"fixture": "reader"}
         ) as revoked:
