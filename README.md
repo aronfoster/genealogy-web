@@ -8,6 +8,21 @@ First-party software uses the [MIT license](LICENSE). The
 [attribution record](src/genealogy/notices/ATTRIBUTION.txt) identifies the
 bundled libraries, fonts and statistical data and their respective terms.
 
+## Source fidelity
+
+Preserve the supplied wording of source passages, names, titles, bylines,
+captions and credits, including uncertainty, marked gaps and verse line breaks.
+Keep normalized search forms, identity links and commentary separate. Preserve
+the words when rendering layout and citation links. Label excerpts and editorial
+cuts in visible passages without revealing hidden records or evidence. Any edited
+version needs explicit authorization and its own label. Never replace an original
+with a summary or a redaction.
+
+Resolve false name matches in validation or reviewed metadata. For a genuine
+restriction, withhold the affected material from that audience and respect
+withdrawals. Test both the visible wording and the absence of private details
+using invented examples.
+
 ## Browsing people and sources
 
 Home, `/people` and `/api/people` start with the established family tree, including
@@ -81,9 +96,11 @@ The [invented workshop letter](tests/fixtures/stories/workshop-letter.json) is a
 authoring example. Its [integration tests](tests/test_stories.py) supply the invented people,
 permissions, page citation and photograph, then compile, import and read it.
 
+Follow [source fidelity](#source-fidelity) when preparing or rendering a story.
 Keep a single canonical `narrative` with its existing ID, title, body, subjects and assertion
-list. Linked claims must use explicit person endpoints listed in the story. Add `story` only to reader stories. List **every identified person** in the text, byline,
-photos and captions in `subjects`. Keep uncertain readings in the text. Use `byline` and
+list. Linked claims must use explicit person endpoints listed in the story. Add `story` only to reader stories. List **every identified person** in the text,
+photos and captions in `subjects`. A byline is a credit. Add the author to `subjects`
+only when the story is about them. Keep uncertain readings in the text. Use `byline` and
 `date_label` to preserve the author's wording or say what is unknown. Set `edition` to
 `original`, `transcription` or `edited`. Keep the original document and editorial history
 in the private archive.
