@@ -4,11 +4,11 @@ FIRST_SWITCH_PG16=/usr/lib/postgresql/16/bin python -m pytest -qs tests/test_fir
 
 This exercises a locally assembled combined installation and offline staging.
 The signatures cover disposable admission inputs. The withdrawal transport
-acknowledges a digest only. No native updater journal, ingress or switch is exercised.
+acknowledges a digest only. FIRST_SWITCH_INGRESS=1 requires nginx and Unix sockets
+(as in Website CI). No systemd, native updater journal or traffic switch.
 """
 
 import argparse
-import fcntl
 import json
 import os
 import shutil
@@ -29,17 +29,21 @@ import psycopg
 import pytest
 from check_synthetic_browser import materialize
 from check_web import serialized_migration
+from combined_preflight import compare_backup, held_lock, legacy_state
+from combined_preflight import rows as normalized
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from operation_files import Stop, write_json
+from operation_files import Stop, locked, write_json
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
+from split_serving import Policy, RouteResult, eligible
+from test_combined_preflight import inherited_check
 from test_release_admission import (
     JOBS,
     controller,
     sample,  # noqa: F401
 )
-from test_withdraw import ITEMS
+from test_withdraw import GENERATIONS, ITEMS
 from test_withdraw import issuer_fixture as policy_issuer  # noqa: F401
 
 import genealogy
@@ -59,12 +63,20 @@ def phase(name):
         print(name, round(time.monotonic() - start, 3), "s")
 
 
+def ingress_required():
+    return (
+        os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("FIRST_SWITCH_INGRESS") == "1"
+    )
+
+
 @pytest.fixture
 def cluster(monkeypatch):
     for key in list(os.environ):
         if key.startswith("PG"):
             monkeypatch.delenv(key)
-    with postgres_cluster(("combined", "candidate"), ("public_ro", "family_ro")) as source:
+    with postgres_cluster(
+        ("combined", "primary", "recovery"), ("public_ro", "family_ro")
+    ) as source:
         yield source
 
 
@@ -72,13 +84,36 @@ def cluster(monkeypatch):
 def postgres_cluster(databases, roles):
     location = os.environ.get("FIRST_SWITCH_PG16", "/usr/lib/postgresql/16/bin")
     if "FIRST_SWITCH_PG16" not in os.environ and not Path(location, "postgres").exists():
+        if ingress_required():
+            pytest.fail("Required ingress rehearsal needs PostgreSQL 16")
         pytest.skip("set FIRST_SWITCH_PG16 to the native PostgreSQL 16 bin directory")
     env = os.environ.copy()
     binaries = Path(location).resolve(strict=True)
 
-    def run(name, *args):
+    def run(name, *args, deployment=None):
+        command = [binaries / name, *args]
+        inherited = ()
+        if deployment:
+            lock, fd = deployment
+            inherited = (fd,)
+            command = [
+                sys.executable,
+                "-c",
+                """
+import os, sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from combined_preflight import held_lock
+held_lock(Path(sys.argv[2]),int(sys.argv[3]))
+os.execv(sys.argv[4], sys.argv[4:])
+""",
+                Path(__file__).resolve().parents[1] / "scripts",
+                lock,
+                str(fd),
+                *command,
+            ]
         subprocess.run(
-            [binaries / name, *args], check=True, timeout=60, stdout=subprocess.DEVNULL, env=env
+            command, pass_fds=inherited, check=True, timeout=60, stdout=subprocess.DEVNULL, env=env
         )
 
     for name in ("postgres", "pg_dump", "pg_restore"):
@@ -127,7 +162,9 @@ def postgres_cluster(databases, roles):
             with connect("postgres", autocommit=True) as admin:
                 assert admin.execute("SHOW data_directory").fetchone() == (str(data),)
                 for name in databases:
-                    admin.execute("CREATE DATABASE " + name)
+                    admin.execute(
+                        psycopg.sql.SQL("CREATE DATABASE {}").format(psycopg.sql.Identifier(name))
+                    )
                     with connect(name, autocommit=True) as db:
                         serialized_migration(admin, db)
                 reader_secret = os.urandom(24).hex()
@@ -183,12 +220,20 @@ def measure(root, db):
 
 
 @contextmanager
-def locked(path):
-    with path.open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with path.open("rb") as competing, pytest.raises(BlockingIOError):
-            fcntl.flock(competing, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        yield
+def first_update(workstation, host, root):
+    # Same order as the workstation and host launchers. No split state exists.
+    with locked(workstation / "update.lock") as local:
+        held_lock(workstation / "update.lock", local)
+        legacy_state(workstation, host=False)
+        with (
+            locked(host.parent / "operation.lock") as operation,
+            locked(root / "deploy.lock") as fd,
+        ):
+            held_lock(host.parent / "operation.lock", operation)
+            legacy_state(host, host=True)
+            inherited_check(root / "deploy.lock", fd)
+            yield fd
+            held_lock(root / "deploy.lock", fd)
 
 
 def export(db, path):
@@ -197,14 +242,7 @@ def export(db, path):
     return json.loads(path.read_bytes())
 
 
-def normalized(payload):
-    return {
-        table: sorted(json.dumps(row, sort_keys=True) for row in rows)
-        for table, rows in payload["tables"].items()
-    }
-
-
-def capture(cluster, folder, source):
+def capture(cluster, folder, source, lock, fd):
     dsn, run, _, connect = cluster
     folder.mkdir()
     write_json(folder / "source-manifest.json", source)
@@ -226,30 +264,20 @@ def capture(cluster, folder, source):
             "--no-acl",
             "--file",
             folder / "authz.dump",
+            deployment=(lock, fd),
         )
     archive.package(folder, source["previous"], archive.metadata(payload))
-    return archive.digest(folder / "backup.tar"), normalized(payload)
-
-
-def check(copy, digest, source, expected):
-    archive.verify_copy(copy, digest)
-    manifest, files = archive.read_archive(copy)
-    if (
-        manifest["release"] != source["previous"]
-        or json.loads(files["source-manifest.json"]) != source
-        or normalized(json.loads(files["authz.json"])) != expected
-    ):
-        raise Stop("inconsistent predecessor")
+    return archive.digest(folder / "backup.tar"), payload
 
 
 def restore(folder, copy, digest, source, expected):
-    check(copy, digest, source, expected)
+    compare_backup(copy, digest, source, expected)
     archive.unpack(copy, folder)
     # Recreate roles, ownership and grants from the supported schema, never
     # from the source cluster or the archive. Only load the operational rows.
     with postgres_cluster(("restore_check",), ("authz_operator", "authz_runtime")) as restored:
         dsn, run, secret, _ = restored
-        restore_rows(dsn, run, secret, folder, expected)
+        restore_rows(dsn, run, secret, folder, normalized(expected))
 
 
 def restore_rows(dsn, run, secret, folder, expected):
@@ -302,11 +330,63 @@ def restore_rows(dsn, run, secret, folder, expected):
 
 
 @contextmanager
-def serving(root, dsn, reader_secret):
-    # Import the reader from the invented combined checkout in a separate process.
-    with socket.socket() as listener, httpx.Client(trust_env=False, timeout=2) as client:
-        listener.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{listener.getsockname()[1]}/api/people"
+def endpoint(directory, dbname):
+    # The Website job installs nginx before running pytest. Sandboxes that
+    # forbid AF_UNIX can still exercise the database path using TCP only.
+    if not ingress_required():
+        with socket.socket() as listener, httpx.Client(trust_env=False, timeout=3) as client:
+            listener.bind(("127.0.0.1", 0))
+            print(dbname, "TCP only, ingress untested")
+            yield listener, client, f"http://127.0.0.1:{listener.getsockname()[1]}/api/people"
+        return
+    path = directory / "reader.sock"
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        if dbname != "combined":
+            # Neither staged reader is routed through the public listener.
+            with httpx.Client(
+                transport=httpx.HTTPTransport(uds=str(path)), trust_env=False, timeout=3
+            ) as client:
+                yield listener, client, "http://localhost/api/people"
+            return
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        config = directory / "nginx.conf"
+        config.write_text(f"""daemon off;
+pid {directory}/pid;
+error_log stderr;
+events {{}}
+http {{
+  access_log off;
+  client_body_temp_path {directory}/client;
+  proxy_temp_path {directory}/proxy;
+  fastcgi_temp_path {directory}/fastcgi;
+  uwsgi_temp_path {directory}/uwsgi;
+  scgi_temp_path {directory}/scgi;
+  server {{
+    listen 127.0.0.1:{port};
+    location / {{ proxy_pass http://unix:{path}:/; }}
+  }}
+}}
+""")
+        with (
+            subprocess.Popen(["nginx", "-p", str(directory), "-c", str(config)]) as proxy,
+            httpx.Client(trust_env=False, timeout=3) as client,
+        ):
+            try:
+                yield listener, client, f"http://127.0.0.1:{port}/api/people"
+                assert proxy.poll() is None
+            finally:
+                proxy.terminate()
+
+
+@contextmanager
+def serving(root, dsn, reader_secret, dbname="combined"):
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp") as directory,
+        endpoint(Path(directory), dbname) as (listener, client, url),
+    ):
         child = """
 import socket, sys, uvicorn
 from genealogy.web.app import create_app
@@ -322,8 +402,8 @@ uvicorn.Server(uvicorn.Config(app,log_level='warning')).run(sockets=[socket.sock
                 "-c",
                 child,
                 str(fd),
-                dsn("combined", "reader_public_ro"),
-                dsn("combined", "reader_family_ro"),
+                dsn(dbname, "reader_public_ro"),
+                dsn(dbname, "reader_family_ro"),
             ],
             cwd=root,
             pass_fds=(fd,),
@@ -331,6 +411,7 @@ uvicorn.Server(uvicorn.Config(app,log_level='warning')).run(sockets=[socket.sock
         )
         stop = threading.Event()
         results = []
+        sampled = threading.Event()
 
         def probe():
             while not stop.wait(0.025):
@@ -338,23 +419,25 @@ uvicorn.Server(uvicorn.Config(app,log_level='warning')).run(sockets=[socket.sock
                     results.append(client.get(url).raise_for_status().json() == baseline)
                 except Exception:
                     results.append(False)
+                sampled.set()
 
         worker = threading.Thread(target=probe)
         try:
-            with phase("cold reader"):
+            with phase(dbname + " socket readiness"):
                 for _ in range(200):
                     assert proc.poll() is None
                     try:
                         baseline = client.get(url).raise_for_status().json()
                         break
-                    except httpx.ConnectError:
+                    except (httpx.ConnectError, httpx.HTTPStatusError):
                         time.sleep(0.05)
                 else:
                     pytest.fail("reader startup timeout")
                 assert baseline["total"] > 0
             worker.start()
             try:
-                yield
+                assert sampled.wait(10)
+                yield baseline
             finally:
                 stop.set()
                 worker.join()
@@ -366,7 +449,7 @@ uvicorn.Server(uvicorn.Config(app,log_level='warning')).run(sockets=[socket.sock
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        print("loopback successful/total", sum(results), len(results))
+        print(dbname, "socket successful/total", sum(results), len(results))
         assert results and all(results)
 
 
@@ -401,9 +484,8 @@ def sign_rehearsal(evidence, issuer, source, digest):
     owner.public_key().verify(signature, approved)
     issued = signer.sign(approved)
 
-    token = withdraw.withdraw(issuer)
-
     def reject_stale():
+        token = withdraw.withdraw(issuer)
         assert withdraw.withdraw(issuer) == token
         raw = next(issuer.glob("withdraw-*.ack")).read_bytes()
         assert withdraw.digest(raw) == token
@@ -419,11 +501,29 @@ def sign_rehearsal(evidence, issuer, source, digest):
         for permissions in state["generations"].values():
             assert set(ITEMS) <= set(permissions["family"]["denied"])
 
-    reject_stale()
+        for generation in GENERATIONS[:2]:
+            denied = frozenset(state["generations"][generation]["family"]["denied"])
+            current = Policy(generation, state["epoch"], denied, ())
+            for item in ITEMS:
+                assert not eligible(
+                    RouteResult(generation, "family", "example", frozenset({item})),
+                    current=current,
+                    now=int(time.time()),
+                    approved_family=True,
+                    known_epoch=state["epoch"],
+                    baseline=generation == GENERATIONS[1],
+                    gateway_covers_all=True,
+                    audience_items=denied,
+                )
+
     return reject_stale
 
 
 def test_first_switch(cluster, tmp_path, request, issuer):
+    rehearse(cluster, tmp_path, request, issuer)
+
+
+def rehearse(cluster, tmp_path, request, issuer, *, receiver=None):
     dsn, _, reader_secret, connect = cluster
     root = tmp_path / "site"
     root.mkdir()
@@ -448,14 +548,37 @@ def test_first_switch(cluster, tmp_path, request, issuer):
     )
     commit = git(root, "rev-parse", "HEAD")
     lock = tmp_path / "deploy.lock"
-    lock.touch(mode=0o600)
+    workstation = tmp_path / "operator"
+    host = tmp_path / "host" / "updates"
+    for state in (workstation, host):
+        state.mkdir(mode=0o700, parents=True)
+        write_json(state / "receipt.json", dict(history=os.urandom(16).hex()))
+    write_json(host / "pending.json", dict(phase="completed"))
 
-    def install(db):
+    def history():
+        return [
+            (
+                state.stat().st_ino,
+                {
+                    p.name: (p.stat().st_ino, p.read_bytes())
+                    for p in state.iterdir()
+                    if p.name != "update.lock"
+                },
+            )
+            for state in (workstation, host)
+        ]
+
+    original = history()
+
+    def attempt():
+        return first_update(workstation, host, tmp_path)
+
+    def install(db, checkout=root):
         import_corpus(
-            root / "corpus",
+            checkout / "corpus",
             db,
             commit,
-            asset_root=root / "assets",
+            asset_root=checkout / "assets",
             build_year=inputs.build_year,
             publication_inputs=inputs,
             name_policy=inputs.name_policy,
@@ -465,59 +588,65 @@ def test_first_switch(cluster, tmp_path, request, issuer):
         with phase("combined import"):
             install(db)
             seed(db)
-        with serving(root, dsn, reader_secret):
-            with locked(lock), phase("backup"):
+        with serving(root, dsn, reader_secret) as baseline:
+            with attempt() as fd, phase("backup"):
                 source = measure(root, db)
-                print(source)
                 folder = tmp_path / "snapshot"
-                digest, expected = capture(cluster, folder, source)
+                digest, expected = capture(cluster, folder, source, lock, fd)
                 copy = tmp_path / "copy.tar"
                 with pytest.raises(FileNotFoundError):
-                    check(copy, digest, source, expected)
+                    compare_backup(copy, digest, source, expected)
                 copy.write_bytes(b"broken")
                 with pytest.raises(Stop):
-                    check(copy, digest, source, expected)
+                    compare_backup(copy, digest, source, expected)
                 shutil.copyfile(folder / "backup.tar", copy)
-                with pytest.raises(Stop, match="inconsistent"):
-                    check(copy, digest, dict(source, previous_assets={}), expected)
-            with locked(lock), phase("restore"):
-                restore(tmp_path / "unpacked", copy, digest, measure(root, db), expected)
+                with pytest.raises(Stop, match="Inconsistent"):
+                    compare_backup(copy, digest, dict(source, previous_assets={}), expected)
+                with phase("restore"):
+                    restore(tmp_path / "unpacked", copy, digest, measure(root, db), expected)
             reject_stale = sign_rehearsal(request.getfixturevalue("sample"), issuer, source, digest)
 
             def preflight():
-                # Staging can proceed offline. The signed candidate cannot serve.
-                reject_stale()
+                held_lock(lock, fd)
                 with connect("combined", row_factory=dict_row) as live:
-                    current = normalized(export(live, tmp_path / str(time.monotonic_ns())))
-                check(copy, digest, measure(root, db), current)
+                    live.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    live.execute("SET LOCAL ROLE genealogy_authz_operator")
+                    current = export(live, tmp_path / str(time.monotonic_ns()))
+                compare_backup(copy, digest, measure(root, db), current)
 
-            with locked(lock):
+            with attempt() as fd:
                 db.execute("UPDATE authz.feedback_receipt SET state='pending'")
-                with pytest.raises(Stop, match="inconsistent"):
+                with pytest.raises(Stop, match="Inconsistent"):
                     preflight()
                 db.execute("UPDATE authz.feedback_receipt SET state='prepared'")
 
-            with connect("candidate", autocommit=True) as target:
-                with locked(lock), phase("failed import"):
+            with attempt() as fd, phase("stage checkouts"):
+                preflight()
+                for role in ("primary", "recovery"):
+                    git(tmp_path, "clone", "--quiet", "--no-local", str(root), role)
+                    (tmp_path / role / "assets/slip.txt").chmod(0o600)
+                    assert measure(tmp_path / role, db) == source
+            with connect("primary", autocommit=True) as target:
+                with attempt() as fd, phase("failed import"):
                     preflight()
                     target.execute(
                         "ALTER TABLE genealogy.projection_stage ADD CONSTRAINT reject_import CHECK(false)"
                     )
                     with pytest.raises(psycopg.errors.CheckViolation):
-                        install(target)
+                        install(target, tmp_path / "primary")
                     target.execute(
                         "ALTER TABLE genealogy.projection_stage DROP CONSTRAINT reject_import"
                     )
                     assert not target.execute("SELECT * FROM operations.import_event").fetchall()
                 with (
-                    locked(lock),
+                    attempt() as fd,
                     phase("interrupted retry"),
-                    connect("candidate") as interrupted,
+                    connect("primary") as interrupted,
                     pytest.raises(psycopg.OperationalError),
                     interrupted.transaction(),
                 ):
                     preflight()
-                    install(interrupted)
+                    install(interrupted, tmp_path / "primary")
                     assert interrupted.execute(
                         "SELECT count(*) FROM operations.import_event"
                     ).fetchone() == (1,)
@@ -526,14 +655,60 @@ def test_first_switch(cluster, tmp_path, request, issuer):
                         "SELECT pg_terminate_backend(%s,5000)", (pid,)
                     ).fetchone() == (True,)
                     interrupted.execute("SELECT 1")
-                with locked(lock), phase("retry"):
+                with attempt() as fd, phase("retry"):
                     assert not target.execute("SELECT * FROM operations.import_event").fetchall()
                     preflight()
-                    install(target)
+                    with phase("primary import"):
+                        install(target, tmp_path / "primary")
                     assert target.execute(
                         "SELECT count(*) FROM operations.import_event"
                     ).fetchone() == (1,)
-                    assert measure(root, target) == source
+                    assert measure(tmp_path / "primary", target) == source
                     assert measure(root, db) == source
-                    with connect("combined", row_factory=dict_row) as live:
-                        assert normalized(export(live, tmp_path / "final.json")) == expected
+                    with phase("recovery import"), connect("recovery", autocommit=True) as fallback:
+                        install(fallback, tmp_path / "recovery")
+                        assert measure(tmp_path / "recovery", fallback) == source
+                    with (
+                        serving(tmp_path / "primary", dsn, reader_secret, "primary") as primary,
+                        serving(tmp_path / "recovery", dsn, reader_secret, "recovery") as recovery,
+                    ):
+                        assert primary == recovery == baseline
+                        preflight()
+                        # Staging does not exclude operational writers.
+                        db.execute("UPDATE authz.feedback_receipt SET state='pending'")
+                        with pytest.raises(Stop, match="Inconsistent"):
+                            preflight()
+                        db.execute("UPDATE authz.feedback_receipt SET state='prepared'")
+                        preflight()
+                        inherited_check(lock, fd, interrupt=True)
+                        held_lock(lock, fd)
+                        if receiver:
+                            receiver(pending=True)
+                        else:
+                            reject_stale()
+            if receiver:
+                reject_stale()
+                receiver(pending=False)
+            # Fresh processes, original archive. Neither role can use stale approval.
+            for role in ("primary", "recovery"):
+                with (
+                    attempt() as fd,
+                    serving(tmp_path / role, dsn, reader_secret, role) as restarted,
+                ):
+                    assert restarted == baseline
+                    preflight()
+                    if receiver:
+                        receiver(pending=False)
+                    else:
+                        reject_stale()
+            # A genuine membership withdrawal invalidates the old backup. Never
+            # restore it into the operational database to make a retry succeed.
+            db.execute(
+                "SELECT authz.transition(member_id,2,'revoke','operator','test') FROM authz.email_identity WHERE normalized_email='reader@example.org'"
+            )
+            with attempt() as fd, pytest.raises(Stop, match="Inconsistent"):
+                preflight()
+            assert db.execute(
+                "SELECT authz.family_allowed('demo','reader','reader@example.org')"
+            ).fetchone() == (False,)
+            assert history() == original
