@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .model import VISIBILITY_RANK
+from .policy import presumed_dead_by_age
 from .projection_contract import BASELINE, FEATURES
 
 Record = dict[str, Any]
@@ -14,21 +15,36 @@ Record = dict[str, Any]
 def documented_deaths(records: list[Record], superseded: set[str]) -> set[str]:
     """A presumed death by age alone cannot waive a photographic consent."""
     current = {r["id"]: r for r in records if not r["retired"] and r["id"] not in superseded}
+    living_until = {
+        r["subject_id"]: r["value"].get("valid_through")
+        for r in current.values()
+        if r.get("assertion_type") == "person.living" and r["status"] == "accepted"
+    }
     deaths: set[str] = set()
-    living: set[str] = set()
     for row in current.values():
-        if row["type"] != "assertion" or row["status"] != "accepted":
+        if row.get("assertion_type") != "person.death" or row["status"] != "accepted":
             continue
-        if row["assertion_type"] == "person.living":
-            living.add(row["subject_id"])
-        if row["assertion_type"] == "person.death" and any(
+        person = row["subject_id"]
+        if person in living_until:
+            # Only a strictly later, comparable death resolves a living observation.
+            end = living_until[person]
+            date = row["value"]["date"]
+            if not (
+                end
+                and date.get("calendar") == "gregorian"
+                and date.get("precision", "exact") == "exact"
+                and date.get("normalized")
+                and end < date["normalized"]
+            ):
+                continue
+        if any(
             e["stance"] == "supports"
             and (page := current.get(e["citation_id"])) is not None
             and page["source_id"] in current
             for e in row["evidence"]
         ):
-            deaths.add(row["subject_id"])
-    return deaths - living
+            deaths.add(person)
+    return deaths
 
 
 def photo_rights(asset: Record, source: Record, metadata_only: set[str]) -> bool:
@@ -36,6 +52,8 @@ def photo_rights(asset: Record, source: Record, metadata_only: set[str]) -> bool
     if asset["redistribution"] != "permitted" or not source:
         return False
     bases = {"public_domain", "permission", "license"}
+    # Albums require independent clearance. Only a standalone record image
+    # can use the metadata-only alternative below.
     cleared = source["redistribution"] == "permitted" and source["rights_basis"] in bases
     portrait = asset["portrait"]
     if "historical_family_photo" not in portrait:
@@ -63,6 +81,7 @@ def eligible_photos(
     visible: dict[str, Record],
     audience: str,
     superseded: set[str],
+    build_year: int,
     verified_portraits: Mapping[tuple[str, str], tuple[int, int]],
 ) -> dict[str, Record]:
     # A standalone photograph may publish a locator, never text or downloads
@@ -83,18 +102,35 @@ def eligible_photos(
         ):
             metadata_only.discard(page["source_id"])
     deceased = documented_deaths(records, superseded)
+    # Age can preserve a scoped public grant, never supply the waiver.
+    presumed: set[str] = set()
+    living: set[str] = set()
     rights: dict[tuple[str, str], list[Record]] = {}
     for r in records:
+        if (
+            r["type"] == "assertion"
+            and r["status"] == "accepted"
+            and not r["retired"]
+            and r["id"] not in superseded
+        ):
+            if r["assertion_type"] == "person.living":
+                living.add(r["subject_id"])
+            elif r["assertion_type"] == "person.birth" and presumed_dead_by_age(
+                r["value"]["date"], build_year
+            ):
+                presumed.add(r["subject_id"])
         if r["type"] == "consent" and "person_id" in r:
             for target in r["scope"]:
                 grants = rights.setdefault((r["person_id"], target), [])
                 if not r["retired"] and r["id"] not in superseded:
                     grants.append(r)
 
+    public_subjects = deceased | (presumed - living)
+
     def granted(person: str, asset: str) -> bool:
         if person not in visible or visible[person]["type"] != "person":
             return False
-        if person not in deceased and audience != "family":
+        if person not in public_subjects and audience != "family":
             return False
         grants = rights.get((person, asset))
         # Never turn retirement of a scoped decision into broader access.

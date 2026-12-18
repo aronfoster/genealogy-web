@@ -85,7 +85,9 @@ def _compile_publication(
         if stories and profile == STORIES
         else {}
     )
-    photos = eligible_photos(records, visible, audience, superseded, verified_portraits or {})
+    photos = eligible_photos(
+        records, visible, audience, superseded, inputs.build_year, verified_portraits or {}
+    )
     fields = select_fields(records, visible, photos, profile, superseded, verified_portraits or {})
     # Fixed point: dropping an endpoint can invalidate another endpoint or narrative.
     while True:

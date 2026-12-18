@@ -12,6 +12,7 @@ from genealogy.policy import superseded_ids
 from genealogy.profile_fields import documented_deaths
 from genealogy.projection_contract import BASELINE, ENHANCED, STORIES, validate_output
 from genealogy.validation import CorpusInvalid, CorpusValidator
+from genealogy.web.source_filters import SOURCE_KINDS
 
 
 def historical(corpus, asset):
@@ -77,7 +78,7 @@ def test_story_review_is_independent_of_historical_photo_and_text_rights(tmp_pat
         assert row["id"] not in str(doc) and asset["id"] not in str(doc)
 
 
-@pytest.mark.parametrize("decision", ["grant", "deny", "withdraw", "expired"])
+@pytest.mark.parametrize("decision", ["grant", "deny", "withdraw", "expired", "retired_grant"])
 def test_existing_decisions_still_limit_deceased_subjects(tmp_path, decision):
     inputs, _, asset = samples(tmp_path, "public")
     corpus = tmp_path / "corpus"
@@ -85,11 +86,20 @@ def test_existing_decisions_still_limit_deceased_subjects(tmp_path, decision):
         (corpus / "consent" / (identifier("consent", 601, historical=True) + ".json")).read_text()
     )
     historical(corpus, asset)
-    grant.update(audience="family", decision=decision)
+    if decision == "retired_grant":
+        grant.update(audience="family", retired=True, retirement_reason="Mistaken retirement")
+    else:
+        grant.update(audience="family", decision=decision)
     write_record(corpus, grant)
     public, family = outputs(tmp_path, inputs, STORIES)
     assert asset["id"] not in str(public)
     assert (asset["id"] in str(family)) == (decision == "grant")
+    if decision == "retired_grant":
+        grant["retired"] = False
+        del grant["retirement_reason"]
+        write_record(corpus, grant)
+        public, family = outputs(tmp_path, inputs, STORIES)
+        assert asset["id"] not in str(public) and asset["id"] in str(family)
 
 
 def test_mixed_group_requires_scoped_family_consent(tmp_path):
@@ -202,3 +212,117 @@ def test_historical_photo_http_withdrawal(tmp_path, database):
         for path in (url, url + "/thumbnail"):
             assert client.get(path).status_code == client.head(path).status_code == 404
             assert client.get(path, headers={"Range": "bytes=0-3"}).status_code == 404
+
+
+@pytest.mark.parametrize("precision", ["exact", "before"])
+def test_presumed_death_preserves_explicit_grant_only(tmp_path, precision):
+    inputs, _, asset = samples(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    people = asset["portrait"]["depicted_people"]
+    for path in (corpus / "assertion").glob("*.json"):
+        rec = json.loads(path.read_text())
+        if rec["assertion_type"] == "person.death" and rec["subject_id"] in people:
+            year = inputs.build_year - 111
+            rec.update(
+                assertion_type="person.birth",
+                value={
+                    "date": {
+                        "raw": str(year),
+                        "normalized": f"{year}-01-01",
+                        "precision": precision,
+                        "calendar": "gregorian",
+                    }
+                },
+            )
+            write_record(corpus, rec)
+    for doc in outputs(tmp_path, inputs, STORIES):
+        assert asset["id"] in str(doc)
+    birth = next(
+        r
+        for r in CorpusValidator().validate(corpus)
+        if r.get("assertion_type") == "person.birth" and r["subject_id"] == people[0]
+    )
+    living = {
+        **birth,
+        "id": identifier("assertion", 770, historical=True),
+        "assertion_type": "person.living",
+        "value": {"as_of": "2025-01-01", "valid_through": "2026-12-31"},
+    }
+    write_record(corpus, living)
+    public, family = outputs(tmp_path, inputs, STORIES)
+    assert asset["id"] not in str(public) and asset["id"] in str(family)
+    (corpus / "assertion" / (living["id"] + ".json")).unlink()
+    (corpus / "consent" / (identifier("consent", 601, historical=True) + ".json")).unlink()
+    for doc in outputs(tmp_path, inputs, STORIES):
+        assert asset["id"] not in str(doc)
+        assert all(p in str(doc) for p in people)
+
+
+@pytest.mark.parametrize("kind", sorted(SOURCE_KINDS))
+def test_historical_source_kinds(tmp_path, kind):
+    inputs, _, asset = samples(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    historical(corpus, asset)
+    source = json.loads((corpus / "source" / (asset["source_id"] + ".json")).read_text())
+    source["source_kind"] = kind
+    write_record(corpus, source)
+    public, _ = outputs(tmp_path, inputs, STORIES)
+    assert (asset["id"] in str(public)) == (kind in {"record_image", "compiled_genealogy"})
+    source.update(rights_basis="unknown", redistribution="unknown")
+    write_record(corpus, source)
+    public, _ = outputs(tmp_path, inputs, STORIES)
+    assert (asset["id"] in str(public)) == (kind == "record_image")
+
+
+@pytest.mark.parametrize("kind", ["source", "citation"])
+@pytest.mark.parametrize("reason", ["retired", "superseded"])
+def test_death_requires_current_support(tmp_path, kind, reason):
+    samples(tmp_path)
+    records = CorpusValidator().validate(tmp_path / "corpus")
+    death = next(r for r in records if r.get("assertion_type") == "person.death")
+    cid = death["evidence"][0]["citation_id"]
+    citation = next(r for r in records if r["id"] == cid)
+    target = cid if kind == "citation" else citation["source_id"]
+    if reason == "retired":
+        next(r for r in records if r["id"] == target)["retired"] = True
+    else:
+        records.append({"type": kind, "id": "replacement", "supersedes": target, "retired": False})
+    assert death["subject_id"] not in documented_deaths(records, superseded_ids(records))
+
+
+@pytest.mark.parametrize(
+    ("end", "date_change", "eligible"),
+    [
+        ("1931-01-01", {}, True),
+        ("1950-01-01", {}, False),
+        ("1950-01-02", {}, False),
+        ("1931-01-01", {"precision": "about"}, False),
+        ("1931-01-01", {"calendar": "julian"}, False),
+        ("1931-01-01", {"normalized": None}, False),
+    ],
+)
+def test_living_period_and_later_death(tmp_path, end, date_change, eligible):
+    inputs, _, asset = samples(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    death = next(
+        r
+        for r in CorpusValidator().validate(corpus)
+        if r.get("assertion_type") == "person.death"
+        and r["subject_id"] == asset["portrait"]["depicted_people"][0]
+    )
+    death["value"] = {
+        "date": {"raw": "1950", "normalized": "1950-01-01", "calendar": "gregorian", **date_change}
+    }
+    write_record(corpus, death)
+    living = {
+        **death,
+        "id": identifier("assertion", 770, historical=True),
+        "assertion_type": "person.living",
+        "value": {"as_of": str(int(end[:4]) - 1) + "-01-01", "valid_through": end},
+    }
+    write_record(corpus, living)
+    public, _ = outputs(tmp_path, inputs, STORIES)
+    assert (asset["id"] in str(public)) == eligible
+    historical(corpus, asset)
+    for doc in outputs(tmp_path, inputs, STORIES):
+        assert (asset["id"] in str(doc)) == eligible

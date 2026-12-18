@@ -77,11 +77,18 @@ The original and its storage locator stay outside both serving projections.
 
 Identify everyone visible, including people in the background. Hold a photograph
 with unidentified subjects. A current accepted death assertion with supporting
-evidence removes the need for a new depiction grant. Age alone is insufficient.
+evidence removes the need for a new depiction grant. An earlier living observation
+is compatible when its validity ended strictly before an exact normalized
+Gregorian death date. An unresolved living observation blocks public use.
+An exact or before birth date over 110 years before the build year can preserve
+an explicit public grant for that image. Age alone never supplies the waiver.
 Living people require family access and an active grant scoped to the image,
 in addition to normal record permissions. The most restrictive subject controls
 a group. Honor existing audience limits, denials, expiry and withdrawals. Retiring
-a decision cannot create a new permission.
+a decision cannot create a new permission. If a grant was retired in error,
+review the original evidence and subsequent decisions, correct the retirement
+at its original scope, and verify both audiences. Keep intentional retirements
+in force. Never invent consent for a deceased person.
 
 Ordinarily both source and derivative need permitted redistribution and a
 documented license, permission or public domain basis. A collection owner who
@@ -98,7 +105,8 @@ each eligible derivative in the private corpus.
   instead use a dedicated `record_image` source with both rights fields
   `"unknown"` and a safe locator. Mark both source and citation `profile_only`.
   Omit reader descriptions, locations and published transcriptions. This publishes
-  descriptive metadata only. Existing source restrictions still apply.
+  descriptive metadata only. Story figures always require independent source
+  and transcription clearance, even if the image is also a profile photo.
 
 Never use the classification for identifiable third-party works, commercial
 clippings, artwork, documents or scans. Review those separately. Story text,
