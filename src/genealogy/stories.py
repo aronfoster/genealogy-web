@@ -51,8 +51,10 @@ def story_references(row: Record) -> set[str]:
     inline = {run["id"] for b in blocks for run in b.get("runs", []) if "id" in run}
     if {r for r in inline if r.startswith("asn_")} != set(row["assertions"]):
         raise ValueError("story assertion references differ")
-    if not any(r.startswith("cit_") for r in inline) or not row["subjects"]:
-        raise ValueError("a story requires a page citation and a subject")
+    if not any(r.startswith("cit_") for r in inline):
+        raise ValueError("a story requires a page citation")
+    if not row["subjects"] and (row["assertions"] or row["story"]["figures"]):
+        raise ValueError("a standalone story must be text only")
     figures = row["story"]["figures"]
     assets = {f["asset_id"] for f in figures}
     if len(assets) != len(figures) or assets != {b["id"] for b in blocks if b["kind"] == "figure"}:

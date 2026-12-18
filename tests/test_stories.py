@@ -596,3 +596,26 @@ def test_album_letter_and_catalogue_pagination(tmp_path, database):
     assert 'href="?offset=25"' in first and 'href="?offset=0"' in last and "Next page" not in last
     assert "Workshop note 22" in first and "Workshop note 23" not in first
     assert "Workshop note 22" not in last and "Workshop note 24" in last
+
+
+def test_standalone_text_story(tmp_path):
+    inputs, row, _ = setup_story(tmp_path, "public")
+    row["subjects"] = []
+    with pytest.raises(ValueError, match="text only"):
+        approve(row, "public", tmp_path / "corpus")
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop."
+    with pytest.raises(ValueError, match="page citation"):
+        approve(row, "public", tmp_path / "corpus")
+    row["body"] += " [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, "public", tmp_path / "corpus")
+    write_record(tmp_path / "corpus", row)
+    for doc in outputs(tmp_path, inputs, STORIES):
+        story = next(r for r in doc["narratives"] if r["id"] == row["id"])
+        assert story["subjects"] == []
+        assert story["body"] == row["body"]
+    row["body"] += " Changed."
+    write_record(tmp_path / "corpus", row)
+    for doc in outputs(tmp_path, inputs, STORIES):
+        assert row["id"] not in str(doc)
