@@ -133,7 +133,6 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret):
         port = sock.getsockname()[1]
 
     class Local(updater.Site):
-        asset_mount = str(next(p for p in assets.parents if p.is_mount()))
         group = grp.getgrgid(os.getgid()).gr_name
         interpreter = sys.executable
         service = dsn("combined")
@@ -194,8 +193,9 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret):
             else:
                 assert action == "is-active" and self.proc.poll() is None
 
-    site = Local()
-    site.root, site.data, site.operator, site.assets, site.web = root, data, operator, assets, web
+    settings = layout(tmp_path, root, operator, assets, data)
+    site = Local(settings)
+    site.web = web
     site.units = ["genealogy.service"]
     site.config = read_json(operator / "config.json")
     monkeypatch.setattr(updater, "Site", lambda: site)
@@ -328,9 +328,38 @@ def test_launcher_refresh_and_offline_rollback(tmp_path):
     assert subprocess.check_output([*launcher, "rollback"]) == b"rollback\n"
 
 
-def test_unloaded_unit_can_start_but_start_failure_propagates(monkeypatch):
+def layout(tmp_path, root, operator, assets, data):
+    settings = tmp_path / "site.json"
+    write_json(
+        settings,
+        dict(
+            release_root=str(root),
+            operator_dir=str(operator),
+            asset_root=str(assets),
+            private_clone=str(data),
+            owner_unit=str(tmp_path / "owner.service"),
+            owner_socket=str(tmp_path / "http.sock"),
+            pg_host=str(tmp_path / "pg"),
+            reader_account="workshop-reader",
+            reader_role="workshopReader",
+            asset_mount=str(next(p for p in assets.parents if p.is_mount())),
+            data_mount=str(tmp_path / "storage"),
+        ),
+    )
+    return settings
+
+
+def test_unloaded_unit_can_start_but_start_failure_propagates(monkeypatch, tmp_path):
     calls = []
-    site = updater.Site()
+    site = updater.Site(
+        layout(
+            tmp_path,
+            tmp_path / "releases",
+            tmp_path / "operator",
+            tmp_path / "assets",
+            tmp_path / "data",
+        )
+    )
     site.units = ["reader.service", "owner.service"]
 
     def systemctl(tool, action, *units, timeout):
@@ -352,3 +381,23 @@ def test_unloaded_unit_can_start_but_start_failure_propagates(monkeypatch):
     fail = True
     with pytest.raises(subprocess.CalledProcessError):
         site.control("start")
+
+
+def test_backup_and_import_share_endpoint(tmp_path, monkeypatch):
+    operator = tmp_path / "operator"
+    operator.mkdir()
+    site = updater.Site(
+        layout(tmp_path, tmp_path / "release", operator, tmp_path / "assets", tmp_path / "source")
+    )
+    alias = tmp_path / "alias"
+    alias.symlink_to(site.pg_host)
+    service = operator / "pg_service.conf"
+    service.write_text(f"[genealogy_import]\nhost={alias}\ndbname=genealogy\n")
+    service.chmod(0o600)
+    monkeypatch.setenv("PGSERVICEFILE", "")
+    monkeypatch.setattr(updater, "run", lambda *a, **kw: b"genealogy_deploy|genealogy")
+    site.database()
+    assert os.environ["PGSERVICEFILE"] == str(service)
+    service.write_text(f"[genealogy_import]\nhost={alias}\nport=9876\ndbname=genealogy\n")
+    with pytest.raises(updater.Stop):
+        site.database()

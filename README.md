@@ -158,7 +158,7 @@ no original document download or external image URL.
 
 For an existing Linux installation with the combined reader and PostgreSQL
 schema, run `sh scripts/site.sh deploy` in a dedicated root-owned main clone.
-The private operator clone supplies the input repository origin. The launcher
+The root-only sibling file `genealogy-site.json` supplies the installation paths and asset reader settings. The private operator clone supplies the input repository origin. The launcher
 refreshes the public checkout, builds the installed software and validates
 private assets and both projections before downtime. A complete local database
 dump must succeed before import. No schema changes run.

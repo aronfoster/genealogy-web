@@ -21,7 +21,6 @@ from serving_statistics import STATISTICS_SQL
 
 READY = "locally_ready_live_acceptance_pending"
 WEB = Path(__file__).resolve().parents[1]
-DATABASE = ["-h", "/var/run/postgresql", "-p", "5432", "-d", "genealogy"]
 ADMIN = ["runuser", "-u", "postgres", "--"]
 
 
@@ -51,17 +50,34 @@ def release(root, commit):
 
 
 class Site:
-    root = Path("/srv/genealogy")
-    operator = Path("/etc/genealogy/operator")
-    assets = Path("/srv/genealogy-assets")
-    data = Path("/root/genealogy-operator")
+    def __init__(self, settings=WEB.parent / "genealogy-site.json"):
+        layout = read_json(settings)
+
+        def directory(name):
+            path = Path(layout[name])
+            if not path.is_absolute() or path == Path("/") or path.resolve() != path:
+                raise Stop("Expected an absolute installation path")
+            return path
+
+        self.root = directory("release_root")
+        self.operator = directory("operator_dir")
+        self.assets = directory("asset_root")
+        self.data = directory("private_clone")
+        self.owner_unit = directory("owner_unit")
+        self.owner_socket = directory("owner_socket")
+        self.pg_host = str(directory("pg_host"))
+        self.db_args = ["-h", self.pg_host, "-p", "5432", "-d", "genealogy"]
+        self.delivery = {
+            key: layout[key]
+            for key in ("reader_account", "reader_role", "asset_mount", "data_mount")
+        }
+
     web = WEB
     interpreter = "/usr/bin/python3"
     group = "genealogy"
     address = "http://127.0.0.1:8000"
     service = "service=genealogy_import"
     profile = "private-bytes"
-    asset_mount = "/"
 
     def install(self, target):
         path = self.root / "releases" / target
@@ -107,8 +123,8 @@ class Site:
         cfg.read_string(private_read(service).decode())
         db = cfg["genealogy_import"]
         if (
-            (db.get("host"), db.get("port", "5432"), db.get("dbname"))
-            != ("/var/run/postgresql", "5432", "genealogy")
+            (str(Path(db["host"]).resolve()), db.get("port", "5432"), db.get("dbname"))
+            != (self.pg_host, "5432", "genealogy")
             or db.get("hostaddr")
             or db.get("service")
         ):
@@ -130,7 +146,7 @@ class Site:
             raise Stop("Unexpected importer role or database")
 
     def dump(self, stream):
-        run(*ADMIN, "pg_dump", "-w", "-Fc", *DATABASE, output=stream)
+        run(*ADMIN, "pg_dump", "-w", "-Fc", *self.db_args, output=stream)
 
     def backup(self):
         directory = self.root / "backups"
@@ -151,7 +167,7 @@ class Site:
             "-Xw",
             "-v",
             "ON_ERROR_STOP=1",
-            *DATABASE,
+            *self.db_args,
             "-c",
             STATISTICS_SQL,
             timeout=120,
@@ -185,11 +201,8 @@ class Site:
                     k: config[k]
                     for k in ("domain", "project", "region", "zone", "instance", "runtime_sa")
                 },
-                reader_account="genealogy-asset-reader",
-                reader_role="genealogyAssetReader",
+                **self.delivery,
                 asset_root=str(self.assets),
-                asset_mount=self.asset_mount,
-                data_mount="/srv/genealogy-data",
                 operator_dir=str(op),
                 release_root=str(self.root),
                 asset_source=str(op / "asset-source.json"),
@@ -287,7 +300,7 @@ class Site:
             probes.append(
                 [
                     "--unix-socket",
-                    "/run/genealogy-owner/http.sock",
+                    self.owner_socket,
                     "-H",
                     "Host: owner." + domain,
                     "http://localhost/internal/ready",
@@ -321,7 +334,7 @@ class Site:
         state = self.operator / "provision"
         self.journal = self.root / "operation.json"
         self.units = ["genealogy.service"]
-        if Path("/etc/systemd/system/genealogy-owner.service").exists():
+        if self.owner_unit.exists():
             self.units.append("genealogy-owner.service")
         lock = self.root / "deploy.lock"
         with locked(state / "operation.lock"), locked(lock) as fd:
