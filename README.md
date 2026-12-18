@@ -98,8 +98,9 @@ permissions, page citation and photograph, then compile, import and read it.
 
 Follow [source fidelity](#source-fidelity) when preparing or rendering a story.
 Keep a single canonical `narrative` with its existing ID, title, body, subjects and assertion
-list. Linked claims must use explicit person endpoints listed in the story. Add `story` only to reader stories. List **every identified person** in the text, byline,
-photos and captions in `subjects`. Keep uncertain readings in the text. Use `byline` and
+list. Linked claims must use explicit person endpoints listed in the story. Add `story` only to reader stories. List **every identified person** in the text,
+photos and captions in `subjects`. A byline is a credit. Add the author to `subjects`
+only when the story is about them. Keep uncertain readings in the text. Use `byline` and
 `date_label` to preserve the author's wording or say what is unknown. Set `edition` to
 `original`, `transcription` or `edited`. Keep the original document and editorial history
 in the private archive.
