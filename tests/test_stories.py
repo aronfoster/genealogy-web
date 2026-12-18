@@ -256,7 +256,10 @@ def test_marker_validation(tmp_path):
         outputs(tmp_path, inputs, STORIES)
 
 
-def test_living_consent_must_cover_the_letter_itself(tmp_path):
+@pytest.mark.parametrize("dependency", ["claim", "figure", "both"])
+def test_living_consent_must_cover_the_letter_itself(tmp_path, dependency):
+    from genealogy.policy import effective_visibility
+
     inputs, row, _ = setup_story(tmp_path, "public")
     corpus = tmp_path / "corpus"
     pid = identifier("person", 752, historical=True)
@@ -277,6 +280,12 @@ def test_living_consent_must_cover_the_letter_itself(tmp_path):
         scope=[pid],
     )
     write_record(corpus, consent)
+    if dependency == "claim":
+        row["story"]["figures"] = []
+        row["body"] = row["body"].replace("[[ast_01755555-1111-7000-8000-000000000258]]", "")
+    elif dependency == "figure":
+        row["assertions"] = []
+        row["body"] = row["body"].split("Editorial note:")[0]
     row["subjects"].append(pid)
     approve(row, "public", corpus)
     write_record(corpus, row)
@@ -289,6 +298,9 @@ def test_living_consent_must_cover_the_letter_itself(tmp_path):
         public, family = outputs(tmp_path, inputs, STORIES)
         assert row["id"] not in str(public)
         assert (row["id"] in str(family)) is expect_family
+        if expect_family:
+            records = [r for _, r in read_records(corpus)]
+            assert effective_visibility(records, inputs.build_year)[row["id"]] == "family"
 
 
 def test_testimony_needs_separate_informant_story_permission(tmp_path):
@@ -596,3 +608,57 @@ def test_album_letter_and_catalogue_pagination(tmp_path, database):
     assert 'href="?offset=25"' in first and 'href="?offset=0"' in last and "Next page" not in last
     assert "Workshop note 22" in first and "Workshop note 23" not in first
     assert "Workshop note 22" not in last and "Workshop note 24" in last
+
+
+@pytest.mark.parametrize("deceased", [False, True])
+def test_public_story_private_subject(tmp_path, deceased):
+    inputs, row, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    pid = identifier("person", 753, historical=True)
+    write_record(
+        corpus, dict(type="person", id=pid, schema_version=1, visibility="family", retired=False)
+    )
+    if deceased:
+        death = next(
+            r for _, r in read_records(corpus) if r.get("assertion_type") == "person.death"
+        )
+        write_record(
+            corpus,
+            {
+                **death,
+                "id": identifier("assertion", 753, historical=True),
+                "subject_id": pid,
+                "visibility": "family",
+            },
+        )
+    grant = dict(
+        type="consent",
+        id=identifier("consent", 753, historical=True),
+        schema_version=1,
+        visibility="admin",
+        retired=False,
+        decision="grant",
+        audience="public",
+        recorded_at="2026-01-01",
+        method="Synthetic permission",
+        person_id=pid,
+        scope=[pid, row["id"]],
+    )
+    write_record(corpus, grant)
+    row["subjects"] = [pid]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, "public", corpus)
+    write_record(corpus, row)
+    public, family = outputs(tmp_path, inputs, STORIES)
+    assert pid not in str(public)
+    for doc, subjects in [(public, []), (family, [pid])]:
+        story = next(r for r in doc["narratives"] if r["id"] == row["id"])
+        assert story["subjects"] == subjects
+        assert story["body"] == row["body"]
+    if deceased:
+        return
+    for change in [{"audience": "family"}, {"decision": "deny"}]:
+        write_record(corpus, {**grant, **change})
+        assert row["id"] not in str(outputs(tmp_path, inputs, STORIES)[0])

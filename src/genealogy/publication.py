@@ -103,6 +103,8 @@ def _compile_publication(
     # evidence enters the output, and explicitly profile-only pages keep their scope.
     if profile == STORIES:
         for story in stories:
+            if audience == "public" and not story["assertions"] and not story["story"]["figures"]:
+                story = {**story, "subjects": [p for p in story["subjects"] if p in visible]}
             pages = {}
             for cid in sorted(story_references(story)):
                 if not cid.startswith("cit_") or cid in visible:
