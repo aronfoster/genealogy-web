@@ -338,7 +338,12 @@ class Presenter:
                 result["place"] = place["label"]
         if "relationship_kind" in value:
             result["text"] = value["relationship_kind"].capitalize() + " relationship"
-            if value["relationship_kind"] == "guardian":
+            if (
+                assertion_type == "relationship.parent_child"
+                and value["relationship_kind"] == "unknown"
+            ):
+                result["text"] = "Parent-child relationship"
+            elif value["relationship_kind"] == "guardian":
                 result["label"] = "Guardianship"
                 result["text"] = "Guardianship connection"
         if "identity_state" in value:

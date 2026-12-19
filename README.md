@@ -224,6 +224,11 @@ refreshes the public checkout, builds the installed software and validates
 private assets and both projections before downtime. A complete local database
 dump must succeed before import. No schema changes run.
 
+A new reader release copies the optional public browser icon from
+`src/genealogy/web/static/favicon-32.png` in the private checkout. Use a
+32×32 PNG up to 64 KiB. Data-only updates and rollback retain the icon
+installed with that reader. The artwork stays outside the software package.
+
 Use `sh scripts/site.sh rollback` from the same clone to switch to the previous
 reader offline or recover an interrupted switch. Both automatic startup recovery
 and manual rollback keep the live database, including newer permission decisions.

@@ -11,7 +11,7 @@ SIBLING_KINDS = {"biological", "adoptive", "unknown"}
 
 def parent_label(kind: str, role: str) -> str:
     if kind == "unknown":
-        return role.capitalize() + " (type of relationship not recorded)"
+        return role.capitalize()
     return kind.capitalize() + " " + role
 
 

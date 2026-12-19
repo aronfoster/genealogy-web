@@ -34,7 +34,7 @@ BASELINE_SHA = "bff431ac4bba664f2e2b7250c995150fbca4d153"
 TARGET = "2" * 40  # Synthetic accepted target for compatibility tests.
 
 
-def png(rgb=b"\x00\x80\x80"):
+def png(rgb=b"\x00\x80\x80", *, size=1):
     def chunk(kind, value):
         return (
             struct.pack(">I", len(value))
@@ -45,8 +45,8 @@ def png(rgb=b"\x00\x80\x80"):
 
     return (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(b"\0" + rgb))
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress((b"\0" + rgb * size) * size))
         + chunk(b"IEND", b"")
     )
 
@@ -606,3 +606,60 @@ def test_installed_projection_tokens_and_native_rows(tmp_path, database, monkeyp
         pass
     with bound.open("public") as reader:
         assert reader.listing_token() == tokens["public"]
+
+
+def test_parent_labels_without_a_subtype():
+    from unittest.mock import Mock
+
+    from genealogy.web.presentation import Presenter
+    from genealogy.web.relationships import parent_label
+
+    assert parent_label("unknown", "parent") == "Parent"
+    assert parent_label("unknown", "child") == "Child"
+    assert parent_label("adoptive", "parent") == "Adoptive parent"
+    presenter = Presenter(Mock())
+    presenter.reference = Mock(return_value={"name": "Example"})
+    claim = presenter.claim(
+        dict(
+            id="sample",
+            subject_id="one",
+            status="accepted",
+            assertion_type="relationship.parent_child",
+            value={"relationship_kind": "unknown"},
+        )
+    )
+    assert claim["text"] == "Parent-child relationship"
+
+
+def test_deployed_favicon(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    import site_update
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    source = tmp_path / "src/genealogy/web/static/favicon-32.png"
+    source.parent.mkdir(parents=True)
+    site_update.install_favicon(tmp_path, tmp_path)
+    bare = TestClient(create_app(store=MagicMock()))
+    assert bare.get("/favicon.ico").status_code == 404
+    assert 'rel="icon"' not in bare.get("/about").text
+    source.symlink_to(tmp_path / "other")
+    with pytest.raises(site_update.Stop):
+        site_update.install_favicon(tmp_path, tmp_path)
+    source.unlink()
+    source.write_bytes(png())
+    with pytest.raises(site_update.Stop):
+        site_update.install_favicon(tmp_path, tmp_path)
+    icon = png(size=32)
+    source.write_bytes(icon)
+    site_update.install_favicon(tmp_path, tmp_path)
+    source.unlink()
+    client = TestClient(create_app(store=MagicMock()))
+    url = "/static/favicon-32.png?v=" + hashlib.sha256(icon).hexdigest()[:16]
+    assert f'rel="icon" href="{url}"' in client.get("/about").text
+    for path in (url, "/favicon.ico"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "image/png"
+        assert response.content == icon
+    assert client.get("/static/other.png").status_code == 404

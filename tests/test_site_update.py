@@ -19,6 +19,7 @@ from check_synthetic_browser import materialize
 from operation_files import read_json, write_json
 from psycopg.rows import dict_row
 from test_first_switch import export, git, postgres_cluster, seed
+from test_projection_contract import png
 
 from genealogy.importer import import_corpus
 from genealogy.input_options import load_publication_inputs
@@ -100,6 +101,9 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
     ):
         (data / dest).parent.mkdir(exist_ok=True)
         shutil.copy(combined / paths[field], data / dest)
+    icon = data / "src/genealogy/web/static/favicon-32.png"
+    icon.parent.mkdir(parents=True)
+    icon.write_bytes(png(size=32))
     commit(data)
     git(data, "remote", "add", "origin", data.as_uri())
     git(combined, "init", "-qb", "main")
@@ -265,6 +269,8 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
         assert (root / "current").resolve().name == new
         assert not list((root / "backups").glob("*.partial"))
         assert list((root / "releases").glob(".incomplete-*"))
+        with httpx.Client(base_url=site.address, trust_env=False) as client:
+            assert client.get("/favicon.ico").content == icon.read_bytes()
         check(True)
         for _, row in read_records(data / "corpus"):
             if (

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sys
 import traceback
 from collections import OrderedDict
 from collections.abc import Callable
@@ -84,6 +85,10 @@ def create_app(
     EVERY request. Readers without authorization see only public records. asset_url
     must return a short-lived HTTPS URL for the supplied authorized asset only.
     """
+    icon_path = Path(sys.prefix) / "site-icons" / "favicon-32.png"
+    favicon = icon_path.read_bytes() if icon_path.is_file() else None
+    icon_version = hashlib.sha256(favicon).hexdigest()[:16] if favicon else None
+
     # Keep only verified digests in this app's bounded cache, never image bytes or permissions.
     validated_pngs: OrderedDict[str, None] = OrderedDict()
     png_lock = Lock()
@@ -146,6 +151,7 @@ def create_app(
         # Per-app context avoids leaking enablement between injected test apps.
         return render(
             template,
+            icon_version=icon_version,
             site_name=site_name,
             admin_contact=admin_contact,
             feedback_enabled=bool(family_auth and feedback),
@@ -492,6 +498,10 @@ def create_app(
 
     def static_asset(request: Request) -> Response:
         name = request.path_params.get("name", "favicon-32.png")
+        if name == "favicon-32.png" and favicon:
+            return Response(
+                favicon, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"}
+            )
         types = {
             "inter-latin-normal.woff2": "font/woff2",
             "source-serif-4-latin-normal.woff2": "font/woff2",
@@ -557,6 +567,7 @@ def create_app(
         Route("/me", me),
         Route("/static/site.css", stylesheet),
         Route("/static/{name}.js", script),
+        Route("/favicon.ico", static_asset),
         Route("/static/{name}", static_asset),
         Route("/robots.txt", robots),
         Route("/sitemap.xml", sitemap),

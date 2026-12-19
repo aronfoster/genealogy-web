@@ -58,6 +58,23 @@ def release(root, commit):
     return path
 
 
+def install_favicon(data, env):
+    """Keep optional site artwork outside the software distribution."""
+    source = data / "src/genealogy/web/static/favicon-32.png"
+    if source.resolve() != source.absolute():
+        raise Stop("Invalid favicon path")
+    if not source.exists():
+        return
+    if not source.is_file() or source.stat().st_size > 65536:
+        raise Stop("Invalid favicon file")
+    image = source.read_bytes()
+    if not image.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (32).to_bytes(4, "big") * 2):
+        raise Stop("Expected a 32 by 32 PNG favicon")
+    icons = env / "site-icons"
+    icons.mkdir()
+    (icons / source.name).write_bytes(image)
+
+
 class Site:
     def __init__(self, settings=WEB.parent / "genealogy-site.json"):
         layout = read_json(settings)
@@ -88,7 +105,7 @@ class Site:
     service = "service=genealogy_import"
     profile = "private-bytes"
 
-    def install(self, target):
+    def install(self, target, data):
         path = self.root / "releases" / target
         if path.exists():
             if path.is_symlink() or not path.is_dir():
@@ -125,6 +142,7 @@ class Site:
             )
             group = grp.getgrnam(self.group).gr_gid
             env = repo / ".venv"
+            install_favicon(data, env)
             for item in (repo, env, *env.rglob("*")):
                 if not item.is_symlink():
                     os.chown(item, -1, group)
@@ -201,9 +219,6 @@ class Site:
 
     def prepare(self, work, target):
         self.database()
-        say("Installing reader")
-        self.install(target)
-        repo = release(self.root, target) / "checkout"
         say("Fetching private inputs")
         data = work / "inputs"
         run(
@@ -216,6 +231,9 @@ class Site:
             git(self.data, "remote", "get-url", "origin"),
             data,
         )
+        say("Installing reader")
+        self.install(target, data)
+        repo = release(self.root, target) / "checkout"
         corpus = data / "corpus"
         inputs = data / "private_inputs"
         config = self.config
