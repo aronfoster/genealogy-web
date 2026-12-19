@@ -13,6 +13,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 from asset_transfer import sync_directory
@@ -58,6 +59,69 @@ def release(root, commit):
     return path
 
 
+def valid_favicon(image):
+    """Check bounded, non-interlaced 32px RGB or RGBA PNGs using system Python."""
+    if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset = 8
+    compressed = bytearray()
+    stride = 0
+    while offset + 12 <= len(image):
+        length = int.from_bytes(image[offset : offset + 4], "big")
+        kind = image[offset + 4 : offset + 8]
+        end = offset + 8 + length
+        if end + 4 > len(image) or zlib.crc32(image[offset + 4 : end]) != int.from_bytes(
+            image[end : end + 4], "big"
+        ):
+            return False
+        chunk = image[offset + 8 : end]
+        if offset == 8:
+            if kind != b"IHDR" or length != 13 or chunk[:8] != (32).to_bytes(4, "big") * 2:
+                return False
+            if chunk[8:] not in (bytes((8, 2, 0, 0, 0)), bytes((8, 6, 0, 0, 0))):
+                return False
+            stride = 1 + 32 * (4 if chunk[9] == 6 else 3)
+        elif kind == b"IDAT":
+            compressed.extend(chunk)
+        elif kind == b"IEND":
+            if length or end + 4 != len(image) or not compressed:
+                return False
+            decoder = zlib.decompressobj()
+            try:
+                rows = decoder.decompress(compressed, stride * 32 + 1)
+            except zlib.error:
+                return False
+            return (
+                decoder.eof
+                and not decoder.unused_data
+                and len(rows) == stride * 32
+                and all(value <= 4 for value in rows[::stride])
+            )
+        elif kind[:1].isupper() and kind != b"PLTE":
+            return False
+        offset = end + 4
+    return False
+
+
+def install_favicon(data, env):
+    """Keep optional site artwork outside the software distribution."""
+    source = data.resolve()
+    for part in Path("src/genealogy/web/static/favicon-32.png").parts:
+        source = source / part
+        if source.is_symlink():
+            raise Stop("Invalid favicon path")
+    if not source.exists():
+        return
+    if not source.is_file() or source.stat().st_size > 65536:
+        raise Stop("Invalid favicon file")
+    image = source.read_bytes()
+    if not valid_favicon(image):
+        raise Stop("Expected a 32 by 32 PNG favicon")
+    icons = env / "site-icons"
+    icons.mkdir()
+    (icons / source.name).write_bytes(image)
+
+
 class Site:
     def __init__(self, settings=WEB.parent / "genealogy-site.json"):
         layout = read_json(settings)
@@ -88,7 +152,7 @@ class Site:
     service = "service=genealogy_import"
     profile = "private-bytes"
 
-    def install(self, target):
+    def install(self, target, data):
         path = self.root / "releases" / target
         if path.exists():
             if path.is_symlink() or not path.is_dir():
@@ -125,6 +189,7 @@ class Site:
             )
             group = grp.getgrnam(self.group).gr_gid
             env = repo / ".venv"
+            install_favicon(data, env)
             for item in (repo, env, *env.rglob("*")):
                 if not item.is_symlink():
                     os.chown(item, -1, group)
@@ -201,9 +266,6 @@ class Site:
 
     def prepare(self, work, target):
         self.database()
-        say("Installing reader")
-        self.install(target)
-        repo = release(self.root, target) / "checkout"
         say("Fetching private inputs")
         data = work / "inputs"
         run(
@@ -216,6 +278,9 @@ class Site:
             git(self.data, "remote", "get-url", "origin"),
             data,
         )
+        say("Installing reader")
+        self.install(target, data)
+        repo = release(self.root, target) / "checkout"
         corpus = data / "corpus"
         inputs = data / "private_inputs"
         config = self.config

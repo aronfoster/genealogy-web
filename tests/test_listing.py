@@ -30,6 +30,11 @@ def readers(tmp_path, database):
     names = {person(n): n for n in range(10, 57)}
     titles = {identifier("source", n): n for n in range(3, 37)}
     for row in records:
+        if row.get("assertion_type") == "relationship.parent_child" and row["value"][
+            "child_id"
+        ] == person(2):
+            row["value"]["relationship_kind"] = "unknown"
+            write_record(corpus, row)
         if row["id"] in titles:
             n = titles[row["id"]]
             title = {3: "A", 35: "Z"}.get(n, "TIE" if n % 2 else "tie")
@@ -209,3 +214,14 @@ def test_invalid_listing_options_rejected_before_access():
         if "sources" not in path:
             for scope in ("", "other", "tree&scope=all"):
                 assert client.get(f"{path}?scope={scope}").status_code == 400
+
+
+def test_rendered_parent_labels(readers):
+    for client in readers:
+        for subject, role in ((1, "Child"), (2, "Parent")):
+            for route in ("people", "family"):
+                response = client.get(f"/{route}/{person(subject)}")
+                assert response.status_code == 200
+                assert f'<p class="relationship-label">{role}</p>' in response.text
+                assert "type of relationship not recorded" not in response.text
+                assert "Unknown relationship" not in response.text
