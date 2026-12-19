@@ -13,6 +13,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 from asset_transfer import sync_directory
@@ -58,17 +59,63 @@ def release(root, commit):
     return path
 
 
+def valid_favicon(image):
+    """Check bounded, non-interlaced 32px RGB or RGBA PNGs using system Python."""
+    if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset = 8
+    compressed = bytearray()
+    stride = 0
+    while offset + 12 <= len(image):
+        length = int.from_bytes(image[offset : offset + 4], "big")
+        kind = image[offset + 4 : offset + 8]
+        end = offset + 8 + length
+        if end + 4 > len(image) or zlib.crc32(image[offset + 4 : end]) != int.from_bytes(
+            image[end : end + 4], "big"
+        ):
+            return False
+        chunk = image[offset + 8 : end]
+        if offset == 8:
+            if kind != b"IHDR" or length != 13 or chunk[:8] != (32).to_bytes(4, "big") * 2:
+                return False
+            if chunk[8:] not in (bytes((8, 2, 0, 0, 0)), bytes((8, 6, 0, 0, 0))):
+                return False
+            stride = 1 + 32 * (4 if chunk[9] == 6 else 3)
+        elif kind == b"IDAT":
+            compressed.extend(chunk)
+        elif kind == b"IEND":
+            if length or end + 4 != len(image) or not compressed:
+                return False
+            decoder = zlib.decompressobj()
+            try:
+                rows = decoder.decompress(compressed, stride * 32 + 1)
+            except zlib.error:
+                return False
+            return (
+                decoder.eof
+                and not decoder.unused_data
+                and len(rows) == stride * 32
+                and all(value <= 4 for value in rows[::stride])
+            )
+        elif kind[:1].isupper() and kind != b"PLTE":
+            return False
+        offset = end + 4
+    return False
+
+
 def install_favicon(data, env):
     """Keep optional site artwork outside the software distribution."""
-    source = data / "src/genealogy/web/static/favicon-32.png"
-    if source.resolve() != source.absolute():
-        raise Stop("Invalid favicon path")
+    source = data.resolve()
+    for part in Path("src/genealogy/web/static/favicon-32.png").parts:
+        source = source / part
+        if source.is_symlink():
+            raise Stop("Invalid favicon path")
     if not source.exists():
         return
     if not source.is_file() or source.stat().st_size > 65536:
         raise Stop("Invalid favicon file")
     image = source.read_bytes()
-    if not image.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (32).to_bytes(4, "big") * 2):
+    if not valid_favicon(image):
         raise Stop("Expected a 32 by 32 PNG favicon")
     icons = env / "site-icons"
     icons.mkdir()

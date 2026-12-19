@@ -45,7 +45,7 @@ def png(rgb=b"\x00\x80\x80", *, size=1):
 
     return (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6 if len(rgb) == 4 else 2, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress((b"\0" + rgb * size) * size))
         + chunk(b"IEND", b"")
     )
@@ -637,22 +637,35 @@ def test_deployed_favicon(tmp_path, monkeypatch):
     import site_update
 
     monkeypatch.setattr(sys, "prefix", str(tmp_path))
-    source = tmp_path / "src/genealogy/web/static/favicon-32.png"
-    source.parent.mkdir(parents=True)
-    site_update.install_favicon(tmp_path, tmp_path)
+    data = tmp_path / "input-link"
+    data.symlink_to(tmp_path / "inputs", target_is_directory=True)
+    (tmp_path / "inputs").mkdir()
+    source = data / "src/genealogy/web/static/favicon-32.png"
+    site_update.install_favicon(data, tmp_path)
+    assert not (tmp_path / "site-icons").exists()
     bare = TestClient(create_app(store=MagicMock()))
     assert bare.get("/favicon.ico").status_code == 404
     assert 'rel="icon"' not in bare.get("/about").text
+    (data / "src").symlink_to(tmp_path / "outside")
+    with pytest.raises(site_update.Stop):
+        site_update.install_favicon(data, tmp_path)
+    (data / "src").unlink()
+    source.parent.mkdir(parents=True)
     source.symlink_to(tmp_path / "other")
     with pytest.raises(site_update.Stop):
-        site_update.install_favicon(tmp_path, tmp_path)
+        site_update.install_favicon(data, tmp_path)
     source.unlink()
-    source.write_bytes(png())
-    with pytest.raises(site_update.Stop):
-        site_update.install_favicon(tmp_path, tmp_path)
-    icon = png(size=32)
+    icon = png(b"\x00\x80\x80\xff", size=32)
+    damaged = bytearray(icon)
+    damaged[icon.index(b"IDAT") + 4] ^= 1
+    for invalid in (png(), icon[:-4], damaged, icon + b"x", icon.ljust(65537, b"x")):
+        source.write_bytes(invalid)
+        with pytest.raises(
+            site_update.Stop, match="Invalid favicon file" if len(invalid) > 65536 else "Expected"
+        ):
+            site_update.install_favicon(data, tmp_path)
     source.write_bytes(icon)
-    site_update.install_favicon(tmp_path, tmp_path)
+    site_update.install_favicon(data, tmp_path)
     source.unlink()
     client = TestClient(create_app(store=MagicMock()))
     url = "/static/favicon-32.png?v=" + hashlib.sha256(icon).hexdigest()[:16]
