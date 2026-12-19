@@ -33,6 +33,16 @@ def content_refs(record: dict[str, Any]) -> list[str]:
     return []
 
 
+def presumed_dead_by_age(birth: dict[str, Any], build_year: int) -> bool:
+    """Apply the pinned age threshold only to exact or upper-bound dates."""
+    normalized = birth.get("normalized") or ""
+    return (
+        bool(normalized)
+        and birth.get("precision", "exact") in {"exact", "before"}
+        and int(normalized[:4]) < build_year - 110
+    )
+
+
 def living_people(records: list[dict[str, Any]], build_year: int) -> set[str]:
     superseded = superseded_ids(records)
     deceased: set[str] = set()
@@ -43,13 +53,10 @@ def living_people(records: list[dict[str, Any]], build_year: int) -> set[str]:
             continue
         if r["assertion_type"] == "person.death":
             deceased.add(r["subject_id"])
-        elif r["assertion_type"] == "person.birth":
-            date = r["value"]["date"]
-            normalized = date.get("normalized")
-            # An approximate/after/unknown date does not prove the person is over 110.
-            if normalized and date.get("precision", "exact") in {"exact", "before"}:
-                if int(normalized[:4]) < build_year - 110:
-                    deceased.add(r["subject_id"])
+        elif r["assertion_type"] == "person.birth" and presumed_dead_by_age(
+            r["value"]["date"], build_year
+        ):
+            deceased.add(r["subject_id"])
     return {r["id"] for r in records if r["type"] == "person"} - deceased
 
 

@@ -220,6 +220,10 @@ class CorpusValidator:
                 asset_hashes.add(r["sha256"])
                 asset_keys.add(r["storage_key"])
                 if "portrait" in r:
+                    if "historical_family_photo" in r["portrait"] and (
+                        r["rights_basis"] != "unknown" or not r["portrait"]["attribution"].strip()
+                    ):
+                        fail("portrait.invalid_historical_photo", r)
                     for person in r["portrait"]["depicted_people"]:
                         ref(r, person, ("per_",))
                     if r["media_type"] != "image/png" or r["byte_size"] > MAX_BYTES:

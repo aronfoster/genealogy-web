@@ -6,9 +6,74 @@ from collections.abc import Mapping
 from typing import Any
 
 from .model import VISIBILITY_RANK
+from .policy import presumed_dead_by_age
 from .projection_contract import BASELINE, FEATURES
 
 Record = dict[str, Any]
+
+
+def documented_deaths(records: list[Record], superseded: set[str]) -> set[str]:
+    """A presumed death by age alone cannot waive a photographic consent."""
+    current = {r["id"]: r for r in records if not r["retired"] and r["id"] not in superseded}
+    living_until = {
+        r["subject_id"]: r["value"].get("valid_through")
+        for r in current.values()
+        if r.get("assertion_type") == "person.living" and r["status"] == "accepted"
+    }
+    deaths: set[str] = set()
+    for row in current.values():
+        if row.get("assertion_type") != "person.death" or row["status"] != "accepted":
+            continue
+        person = row["subject_id"]
+        if person in living_until:
+            # Only a strictly later, comparable death resolves a living observation.
+            end = living_until[person]
+            date = row["value"]["date"]
+            if not (
+                end
+                and date.get("calendar") == "gregorian"
+                and date.get("precision", "exact") == "exact"
+                and date.get("normalized")
+                and end < date["normalized"]
+            ):
+                continue
+        if any(
+            e["stance"] == "supports"
+            and (page := current.get(e["citation_id"])) is not None
+            and page["source_id"] in current
+            for e in row["evidence"]
+        ):
+            deaths.add(person)
+    return deaths
+
+
+def photo_rights(asset: Record, source: Record, metadata_only: set[str]) -> bool:
+    """A collection decision applies to the stripped copy alone."""
+    if asset["redistribution"] != "permitted" or not source:
+        return False
+    bases = {"public_domain", "permission", "license"}
+    # Albums require independent clearance. Only a standalone record image
+    # can use the metadata-only alternative below.
+    cleared = source["redistribution"] == "permitted" and source["rights_basis"] in bases
+    portrait = asset["portrait"]
+    if "historical_family_photo" not in portrait:
+        return cleared and asset["rights_basis"] in bases
+    return (
+        portrait["historical_family_photo"] == "unknown_photographer"
+        and asset["rights_basis"] == "unknown"
+        and asset["media_type"] == "image/png"
+        and bool(portrait["attribution"].strip())
+        and source["source_kind"] in {"record_image", "compiled_genealogy"}
+        and (
+            cleared
+            or (
+                source["source_kind"] == "record_image"
+                and source["id"] in metadata_only
+                and source["redistribution"] == "unknown"
+                and source["rights_basis"] == "unknown"
+            )
+        )
+    )
 
 
 def eligible_photos(
@@ -16,25 +81,63 @@ def eligible_photos(
     visible: dict[str, Record],
     audience: str,
     superseded: set[str],
+    build_year: int,
     verified_portraits: Mapping[tuple[str, str], tuple[int, int]],
 ) -> dict[str, Record]:
+    # A standalone photograph may publish a locator, never text or downloads
+    # from the archive. Ignore private transcriptions that cannot reach this audience.
+    metadata_only = {
+        r["id"]
+        for r in visible.values()
+        if r["type"] == "source" and r.get("profile_only") and not r.get("reader_description")
+    }
+    for page in visible.values():
+        if page["type"] == "citation" and (
+            not page.get("profile_only")
+            or page.get("locations")
+            or (
+                page["transcription"]
+                and VISIBILITY_RANK[page["transcription_visibility"]] >= VISIBILITY_RANK[audience]
+            )
+        ):
+            metadata_only.discard(page["source_id"])
+    deceased = documented_deaths(records, superseded)
+    # Age can preserve a scoped public grant, never supply the waiver.
+    presumed: set[str] = set()
+    living: set[str] = set()
     rights: dict[tuple[str, str], list[Record]] = {}
     for r in records:
         if (
-            r["type"] == "consent"
-            and "person_id" in r
+            r["type"] == "assertion"
+            and r["status"] == "accepted"
             and not r["retired"]
             and r["id"] not in superseded
         ):
+            if r["assertion_type"] == "person.living":
+                living.add(r["subject_id"])
+            elif r["assertion_type"] == "person.birth" and presumed_dead_by_age(
+                r["value"]["date"], build_year
+            ):
+                presumed.add(r["subject_id"])
+        if r["type"] == "consent" and "person_id" in r:
             for target in r["scope"]:
-                rights.setdefault((r["person_id"], target), []).append(r)
+                grants = rights.setdefault((r["person_id"], target), [])
+                if not r["retired"] and r["id"] not in superseded:
+                    grants.append(r)
+
+    public_subjects = deceased | (presumed - living)
 
     def granted(person: str, asset: str) -> bool:
-        grants = rights.get((person, asset), [])
-        return (
-            bool(grants)
-            and all(g["decision"] == "grant" for g in grants)
-            and any(VISIBILITY_RANK[g["audience"]] >= VISIBILITY_RANK[audience] for g in grants)
+        if person not in visible or visible[person]["type"] != "person":
+            return False
+        if person not in public_subjects and audience != "family":
+            return False
+        grants = rights.get((person, asset))
+        # Never turn retirement of a scoped decision into broader access.
+        if grants is None:
+            return person in deceased
+        return all(g["decision"] == "grant" for g in grants) and any(
+            VISIBILITY_RANK[g["audience"]] >= VISIBILITY_RANK[audience] for g in grants
         )
 
     return {
@@ -42,12 +145,9 @@ def eligible_photos(
         for aid, asset in visible.items()
         if "portrait" in asset
         and (aid, asset["sha256"]) in verified_portraits
-        and all(p in visible and granted(p, aid) for p in asset["portrait"]["depicted_people"])
-        and all(
-            r.get("redistribution") == "permitted"
-            and r.get("rights_basis") in {"public_domain", "permission", "license"}
-            for r in (asset, visible.get(asset["source_id"], {}))
-        )
+        and asset["portrait"]["depicted_people"]
+        and all(granted(p, aid) for p in asset["portrait"]["depicted_people"])
+        and photo_rights(asset, visible.get(asset["source_id"], {}), metadata_only)
     }
 
 

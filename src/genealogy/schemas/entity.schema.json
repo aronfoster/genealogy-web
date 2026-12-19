@@ -615,6 +615,9 @@
         "portrait": {
           "type": "object",
           "properties": {
+            "historical_family_photo": {
+              "const": "unknown_photographer"
+            },
             "depicted_people": {
               "type": "array",
               "items": {

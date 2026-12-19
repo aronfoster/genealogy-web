@@ -78,8 +78,8 @@ only through a new supported profile and an explicit migration. Install the
 dual-reading software before enabling a new producer profile.
 
 A portrait uses a cited `person.photo` assertion and a stripped RGB PNG
-derivative. Both source and derivative need suitable rights, and every identified
-subject needs a current scoped grant. An eligible portrait is delivered from
+derivative. Apply the photograph policy below to portraits and story figures.
+An eligible portrait is delivered from
 `GENEALOGY_PORTRAIT_ROOT` by content digest through an audience-scoped route.
 Keep that directory outside all static mounts. The route verifies current access
 and the byte digest on each request. Profile-only sources and citations can be
@@ -87,6 +87,50 @@ marked `profile_only` so their catalog entries disappear when unsupported.
 The thumbnail route serves the same verified derivative at its intrinsic aspect ratio.
 A field's source links lead to its supporting citations in the same audience.
 The original and its storage locator stay outside both serving projections.
+
+## Photograph policy
+
+Identify everyone visible, including people in the background. Hold a photograph
+with unidentified subjects. A current accepted death assertion with supporting
+evidence removes the need for a new depiction grant. An earlier living observation
+is compatible when its validity ended strictly before an exact normalized
+Gregorian death date. An unresolved living observation blocks public use.
+An exact or before birth date over 110 years before the build year can preserve
+an explicit public grant for that image. Age alone never supplies the waiver.
+Living people require family access and an active grant scoped to the image,
+in addition to normal record permissions. The most restrictive subject controls
+a group. Honor existing audience limits, denials, expiry and withdrawals. Retiring
+a decision cannot create a new permission. If a grant was retired in error,
+review the original evidence and subsequent decisions, correct the retirement
+at its original scope, and verify both audiences. Keep intentional retirements
+in force. Never invent consent for a deceased person.
+
+Ordinarily both source and derivative need permitted redistribution and a
+documented license, permission or public domain basis. A collection owner who
+accepts the risk of historical family photographs by unknown photographers
+may classify those verified derivatives together. Set the following fields on
+each eligible derivative in the private corpus.
+
+- Set `portrait.historical_family_photo` to `"unknown_photographer"` and
+  `rights_basis` to `"unknown"`. Set `redistribution` to `"permitted"` for
+  that derivative only. Keep the chosen audience explicit.
+- Credit the collection and any known provenance in `portrait.attribution`.
+  State that the photographer is unknown. Preserve the original privately.
+- Cite a cleared album or record image. A standalone family photograph can
+  instead use a dedicated `record_image` source with both rights fields
+  `"unknown"` and a safe locator. Mark both source and citation `profile_only`.
+  Omit reader descriptions, locations and published transcriptions. This publishes
+  descriptive metadata only. Story figures always require independent source
+  and transcription clearance, even if the image is also a profile photo.
+
+Never use the classification for identifiable third-party works, commercial
+clippings, artwork, documents or scans. Review those separately. Story text,
+transcriptions and download permissions remain independent.
+
+For a credit correction or takedown, record the request privately, withdraw the
+affected derivative, and check both audiences, direct and thumbnail URLs, source
+listings and dependent stories. Keep the withdrawal in force through restore.
+Only reinstate after resolving the claim and checking the new audience outputs.
 
 ## Illustrated stories
 
@@ -118,8 +162,8 @@ external images and HTML display as text. For each distinct image provide a `sto
 entry with `asset_id`, `citation_id`, descriptive `alt` and the original `caption`. The
 citation and asset must belong to the same source. The asset uses the existing stripped PNG
 derivative format with `portrait.depicted_people` and `portrait.attribution`. A group photograph
-can illustrate a story without appearing as anyone's profile photo. Every depicted person
-needs an active grant scoped to the derivative. Unidentified subjects or unresolved rights
+can illustrate a story without appearing as anyone's profile photo. Apply the same
+photograph policy to each figure. Unidentified subjects or unresolved rights
 belong in the private draft. Leave original scans outside the reader.
 
 Start at `visibility: admin` with no `story.review`. For publication, review the **entire**
