@@ -83,6 +83,7 @@ def main(*, legacy: Callable[[int, NamePolicy | None], PublicationInputs] | None
     prepare.add_argument("corpus", type=Path)
     prepare.add_argument("output", type=Path)
     prepare.add_argument("--target-runtime", required=True)
+    prepare.add_argument("--portrait-output", type=Path)
     publication_arguments(prepare)
     imp.add_argument("--target-runtime", default="")
     imp.add_argument("--descriptor", type=Path)
@@ -148,6 +149,10 @@ def main(*, legacy: Callable[[int, NamePolicy | None], PublicationInputs] | None
                     args.target_runtime,
                     inputs.metadata()["publication_inputs_digest"],
                 )
+                if args.portrait_output is not None:
+                    from .portrait import stage_portraits
+
+                    stage_portraits(args.portrait_output, args.asset_root, records, public, family)
             else:
                 document = compile_publication(
                     records,

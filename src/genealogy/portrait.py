@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 import zlib
+from pathlib import Path
+from typing import Any
 
 MAX_BYTES = 8 * 1024 * 1024
 
@@ -49,3 +52,41 @@ def safe_png(data: bytes) -> bool:
             return False
         offset = end + 4
     return False
+
+
+def stage_portraits(
+    destination: Path,
+    asset_root: Path,
+    records: list[dict[str, Any]],
+    *documents: dict[str, Any],
+) -> None:
+    """Export only the union authorized by completed, byte-checked projections."""
+    selected = {
+        row["id"]: row["sha256"]
+        for doc in documents
+        for row in doc["assets"]
+        if row.get("portrait_attribution") and row["bytes_available"]
+    }
+    destination.mkdir(mode=0o700)
+    for row in records:
+        if row["id"] not in selected:
+            continue
+        sha = selected.pop(row["id"])
+        path = asset_root / row["storage_key"]
+        if (
+            "portrait" not in row
+            or row["sha256"] != sha
+            or path.resolve() != path.absolute()
+            or not path.resolve().is_relative_to(asset_root.resolve())
+            or not path.is_file()
+            or path.stat().st_size > MAX_BYTES
+        ):
+            raise ValueError("unsafe portrait input")
+        with path.open("rb") as stream:
+            data = stream.read(MAX_BYTES + 1)
+        if hashlib.sha256(data).hexdigest() != sha or not safe_png(data):
+            raise ValueError("invalid portrait bytes")
+        with (destination / sha).open("xb") as target:
+            target.write(data)
+    if selected:
+        raise ValueError("missing authorized portrait")

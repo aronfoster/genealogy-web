@@ -19,7 +19,7 @@ from check_synthetic_browser import materialize
 from operation_files import read_json, write_json
 from psycopg.rows import dict_row
 from test_first_switch import export, git, postgres_cluster, seed
-from test_projection_contract import png
+from test_projection_contract import png, samples
 
 from genealogy.importer import import_corpus
 from genealogy.input_options import load_publication_inputs
@@ -122,6 +122,42 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
         publication_inputs=inputs,
         name_policy=inputs.name_policy,
     )
+    # Exercise the installed reader, separate private archive and real updater.
+    example = tmp_path / "portrait-fixture"
+    example.mkdir()
+    _, _, portrait = samples(example, "public")
+    name = next(
+        r
+        for _, r in read_records(data / "corpus")
+        if r.get("assertion_type") == "person.name" and r["subject_id"] == identifier("person", 1)
+    )
+    for _, item in read_records(example / "corpus"):
+        if item["id"] not in {
+            identifier(k, n, historical=True)
+            for k, n in [
+                ("assertion", 601),
+                ("asset", 600),
+                ("source", 600),
+                ("citation", 600),
+                ("consent", 600),
+                ("consent", 601),
+            ]
+        }:
+            continue
+        if item["type"] == "assertion":
+            item["dependencies"] = [name["id"]]
+            item["subject_id"] = identifier("person", 1)
+        if item["type"] == "consent":
+            item["person_id"] = identifier(
+                "person", 1 if item["person_id"] == identifier("person", 1, historical=True) else 2
+            )
+        if item["type"] == "asset":
+            item["portrait"]["depicted_people"] = [identifier("person", i) for i in (1, 2)]
+        write_record(data / "corpus", item)
+    file = assets / portrait["sha256"]
+    file.write_bytes(png())
+    file.chmod(0o600)
+    commit(data)
     seed(db)
     repo = root / "releases" / old / "checkout"
     repo.parent.mkdir(parents=True)
@@ -271,8 +307,15 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
         assert list((root / "releases").glob(".incomplete-*"))
         with httpx.Client(base_url=site.address, trust_env=False) as client:
             assert client.get("/favicon.ico").content == icon.read_bytes()
+            url = "/portraits/public/" + portrait["id"]
+            assert client.get(url).content == png()
+            assert client.get(url + "/thumbnail").content == png()
+            assert url in client.get("/people/" + identifier("person", 1)).text
         check(True)
         for _, row in read_records(data / "corpus"):
+            if row["id"] == identifier("consent", 600, historical=True):
+                row["decision"] = "withdraw"
+                write_record(data / "corpus", row)
             if (
                 row["id"] in (person, identifier("narrative", 92))
                 or row.get("subject_id") == person
@@ -282,6 +325,8 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
         commit(data)
         command("deploy")
         check(False)
+        assert not (root / "reader-portraits" / portrait["sha256"]).exists()
+        assert httpx.get(site.address + url, trust_env=False).status_code == 404
         db.execute("SELECT authz.submit_request('demo','waiting','waiting@example.org','updated')")
         saved = export(db, tmp_path / "before.json")
         assert len(list((root / "backups").glob("*.dump"))) == 2
@@ -290,6 +335,7 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
         command("rollback")
         assert (root / "current").resolve().name == old
         check(False)
+        assert httpx.get(site.address + url, trust_env=False).status_code == 404
         assert export(db, tmp_path / "after.json")["tables"] == saved["tables"]
         running = site.proc
         with pytest.raises(SystemExit, match="No previous release"):
@@ -438,3 +484,65 @@ def test_backup_and_import_share_endpoint(tmp_path, monkeypatch):
     service.write_text(f"[genealogy_import]\nhost={alias}\nport=9876\ndbname=genealogy\n")
     with pytest.raises(updater.Stop):
         site.database()
+
+
+def test_verified_portrait_union_and_withdrawal(tmp_path):
+    import hashlib
+
+    from genealogy.portrait import stage_portraits
+
+    root = tmp_path / "site"
+    root.mkdir()
+    site = object.__new__(updater.Site)
+    site.root = root
+    site.group = grp.getgrgid(os.getgid()).gr_name
+    archive = tmp_path / "private"
+    archive.mkdir()
+    records = []
+    for i in range(3):
+        data = png(size=i + 1)
+        digest = hashlib.sha256(data).hexdigest()
+        (archive / digest).write_bytes(data)
+        records.append(dict(id=str(i), sha256=digest, storage_key=digest, portrait={}))
+
+    def doc(*indices):
+        return {
+            "assets": [
+                dict(
+                    id=str(i),
+                    sha256=records[i]["sha256"],
+                    portrait_attribution="Album",
+                    bytes_available=True,
+                )
+                for i in indices
+            ]
+        }
+
+    staged = tmp_path / "first"
+    stage_portraits(staged, archive, records, doc(0), doc(0, 1))
+    site.prune_portraits(site.install_portraits(staged))
+    folder = root / "reader-portraits"
+    assert {p.name for p in folder.iterdir()} == {r["sha256"] for r in records[:2]}
+    for path in folder.iterdir():
+        assert path.stat().st_mode & 0o777 == 0o640
+        assert path.read_bytes() == (archive / path.name).read_bytes()
+    second = tmp_path / "second"
+    stage_portraits(second, archive, records, doc(), doc(1))
+    # Simulate an interrupted import. The first set must still be complete.
+    pending = site.install_portraits(second)
+    assert len(pending) == 1 and pending[0].is_file()
+    site.prune_portraits(site.install_portraits(second))
+    assert {p.name for p in folder.iterdir()} == {records[1]["sha256"]}
+    source = archive / records[1]["sha256"]
+    source.write_bytes(b"bad")
+    with pytest.raises(ValueError, match="invalid portrait"):
+        stage_portraits(tmp_path / "third", archive, records, doc(1))
+    source.unlink()
+    source.symlink_to(archive / records[0]["sha256"])
+    with pytest.raises(ValueError, match="unsafe portrait"):
+        stage_portraits(tmp_path / "fourth", archive, records, doc(1))
+    assert (folder / source.name).read_bytes() == png(size=2)
+    empty = tmp_path / "empty"
+    stage_portraits(empty, archive, records, doc(), doc())
+    site.prune_portraits(site.install_portraits(empty))
+    assert not list(folder.iterdir())

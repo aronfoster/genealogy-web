@@ -109,6 +109,8 @@ def create_app(
 
     if portrait_root is None and os.environ.get("GENEALOGY_PORTRAIT_ROOT"):
         portrait_root = Path(os.environ["GENEALOGY_PORTRAIT_ROOT"])
+    if portrait_root is None and (Path(sys.prefix) / "site-portraits").is_dir():
+        portrait_root = Path(sys.prefix) / "site-portraits"
     if store is None:
         auth_config = AuthConfig.from_env()
         feedback_config = FeedbackConfig.from_env()

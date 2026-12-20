@@ -18,7 +18,16 @@ from pathlib import Path
 
 from asset_transfer import sync_directory
 from combined_preflight import held_lock, legacy_state
-from operation_files import Stop, locked, private_dir, private_read, read_json, write_json
+from operation_files import (
+    Stop,
+    atomic,
+    locked,
+    no_links,
+    private_dir,
+    private_read,
+    read_json,
+    write_json,
+)
 from serving_statistics import STATISTICS_SQL
 
 READY = "locally_ready_live_acceptance_pending"
@@ -190,6 +199,8 @@ class Site:
             group = grp.getgrnam(self.group).gr_gid
             env = repo / ".venv"
             install_favicon(data, env)
+            # Software rollback keeps the active database and its current images.
+            (env / "site-portraits").symlink_to(self.root / "reader-portraits")
             for item in (repo, env, *env.rglob("*")):
                 if not item.is_symlink():
                     os.chown(item, -1, group)
@@ -343,7 +354,15 @@ class Site:
         descriptor = work / "descriptor.json"
         cli = bin_dir / "genealogy"
         say("Validating both audiences")
-        run(cli, "projection-descriptor", corpus, descriptor, *common)
+        run(
+            cli,
+            "projection-descriptor",
+            corpus,
+            descriptor,
+            "--portrait-output",
+            work / "portraits",
+            *common,
+        )
         return [
             cli,
             "import",
@@ -357,6 +376,64 @@ class Site:
             hashlib.sha256(descriptor.read_bytes()).hexdigest(),
             *common,
         ]
+
+    def install_portraits(self, staged: Path) -> list[Path]:
+        """Install verified additions without touching the active image set."""
+        directory = self.root / "reader-portraits"
+        no_links(directory)
+        group = grp.getgrnam(self.group).gr_gid
+        if not directory.exists():
+            directory.mkdir(mode=0o700)
+            os.chown(directory, -1, group)
+            directory.chmod(0o750)
+        st = directory.stat()
+        if (st.st_uid, st.st_gid, st.st_mode & 0o7777) != (os.geteuid(), group, 0o750):
+            raise Stop("Unsafe reader portrait directory")
+        wanted = {item.name for item in staged.iterdir()}
+        obsolete = []
+        for item in directory.iterdir():
+            if (
+                not re.fullmatch("[0-9a-f]{64}", item.name)
+                or item.is_symlink()
+                or not item.is_file()
+            ):
+                raise Stop("Unexpected reader portrait entry")
+            if item.name not in wanted:
+                obsolete.append(item)
+        for checksum in sorted(wanted):
+            path = staged / checksum
+            no_links(path)
+            if not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
+                raise Stop("Unsafe staged portrait")
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != checksum:
+                raise Stop("Staged portrait changed")
+            target = directory / checksum
+            if target.exists():
+                current = target.stat()
+                if (
+                    (current.st_uid, current.st_gid, current.st_mode & 0o7777)
+                    == (os.geteuid(), group, 0o640)
+                    and current.st_size == len(data)
+                    and current.st_nlink == 1
+                    and target.read_bytes() == data
+                ):
+                    continue
+            # A hard stop can strand temporary files. Keep them out of the
+            # serving inventory and on the same filesystem as the final file.
+            with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                ready = Path(scratch) / checksum
+                atomic(ready, data, 0o640, group=group)
+                ready.replace(target)
+        sync_directory(directory)
+        return obsolete
+
+    def prune_portraits(self, obsolete: list[Path]) -> None:
+        # SQL authorization already denies these after import. A restart or
+        # interrupted cleanup cannot restore access to a withdrawn portrait.
+        for path in obsolete:
+            path.unlink()
+        sync_directory(self.root / "reader-portraits")
 
     def control(self, action):
         if action == "is-active":
@@ -477,7 +554,9 @@ class Site:
                 try:
                     self.control("stop")
                     if command:
+                        obsolete = self.install_portraits(Path(directory) / "portraits")
                         run(*command, pass_fds=(fd,))
+                        self.prune_portraits(obsolete)
                         self.statistics()
                     # Consume the rollback target. A retry must never roll forward.
                     next_previous = (

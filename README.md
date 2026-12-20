@@ -246,3 +246,19 @@ It supersedes the release admission and enrollment instructions for this install
 Use the private runbook for Cloud Shell access. The disposable test in
 `tests/test_site_update.py` uses PostgreSQL 16, real reader processes, invented
 data and local substitutes for service management and identity verification.
+
+### Photograph delivery on an existing site
+
+The site updater stages the photographs selected by either audience during
+`projection-descriptor`. It checks the digest and PNG again, then installs
+only those copies under `reader-portraits` in the release root. Keep that
+directory reserved for the updater. The web service needs no access to the
+archive. An explicit `GENEALOGY_PORTRAIT_ROOT` takes precedence over the
+installed link. Check existing overrides before deploying.
+
+New bytes arrive before import. After import the updater removes old files.
+An interrupted import can leave unused copies on disk until the next update.
+Neither the direct route nor the thumbnail route serves a file without an
+authorized database row for that audience. Software rollback keeps the current
+database and photo inventory. Older installations without the link may hide
+images until the next compatible deploy.
