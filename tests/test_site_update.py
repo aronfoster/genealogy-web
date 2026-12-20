@@ -519,7 +519,18 @@ def test_verified_portrait_union_and_withdrawal(tmp_path):
         }
 
     staged = tmp_path / "first"
-    stage_portraits(staged, archive, records, doc(0), doc(0, 1))
+    alias = tmp_path / "archive-link"
+    alias.symlink_to(archive, target_is_directory=True)
+    records.append(dict(records[0], id="3"))
+    stage_portraits(staged, alias, records, doc(0), doc(0, 1, 3))
+    assert len(list(staged.iterdir())) == 2
+    with pytest.raises(ValueError, match="invalid portrait"):
+        stage_portraits(
+            tmp_path / "mismatch",
+            alias,
+            records[:3] + [dict(records[3], storage_key=records[2]["sha256"])],
+            doc(0, 3),
+        )
     site.prune_portraits(site.install_portraits(staged))
     folder = root / "reader-portraits"
     assert {p.name for p in folder.iterdir()} == {r["sha256"] for r in records[:2]}

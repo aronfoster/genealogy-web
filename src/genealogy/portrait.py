@@ -67,17 +67,19 @@ def stage_portraits(
         for row in doc["assets"]
         if row.get("portrait_attribution") and row["bytes_available"]
     }
+    base = asset_root.resolve()
+    written: set[str] = set()
     destination.mkdir(mode=0o700)
     for row in records:
         if row["id"] not in selected:
             continue
         sha = selected.pop(row["id"])
-        path = asset_root / row["storage_key"]
+        path = base / row["storage_key"]
         if (
             "portrait" not in row
             or row["sha256"] != sha
-            or path.resolve() != path.absolute()
-            or not path.resolve().is_relative_to(asset_root.resolve())
+            or path.resolve() != path
+            or not path.is_relative_to(base)
             or not path.is_file()
             or path.stat().st_size > MAX_BYTES
         ):
@@ -86,7 +88,9 @@ def stage_portraits(
             data = stream.read(MAX_BYTES + 1)
         if hashlib.sha256(data).hexdigest() != sha or not safe_png(data):
             raise ValueError("invalid portrait bytes")
-        with (destination / sha).open("xb") as target:
-            target.write(data)
+        if sha not in written:
+            with (destination / sha).open("xb") as target:
+                target.write(data)
+            written.add(sha)
     if selected:
         raise ValueError("missing authorized portrait")
