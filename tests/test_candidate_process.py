@@ -150,7 +150,10 @@ def test_command_drops_inherited_configuration(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
 def test_owner_death_closes_live_child_pipe():
+    import contextlib
+    import os
     import select
+    import signal
     import subprocess
     from pathlib import Path
 
@@ -169,15 +172,18 @@ sys.stdin.read()
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         bufsize=0,
+        start_new_session=True,
     ) as process:
         try:
             assert select.select([process.stdout], [], [], 5)[0]
             assert process.stdout.readline() == b"ready\n"
             assert process.poll() is None
             process.kill()
-            process.wait(timeout=5)
             assert select.select([process.stdout], [], [], 5)[0]
             assert process.stdout.read(1) == b""
         finally:
-            if process.poll() is None:
-                process.kill()
+            # Keep the group leader unreaped until cleanup so its PID cannot
+            # be reused. A broken parent-death signal must leave no sleeper.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
