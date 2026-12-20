@@ -124,3 +124,60 @@ def test_candidate_probe_checks_all_routes_on_success():
         (path, "candidate.invalid")
         for path in ("/", "/api/people", "/robots.txt", "/static/site.css")
     ]
+
+
+def test_command_drops_inherited_configuration(monkeypatch):
+    import json
+    import os
+
+    for key in ("PGHOST", "PGPASSWORD", "PYTHONPATH", "HTTPS_PROXY", "GENEALOGY_TEST"):
+        monkeypatch.setenv(key, "synthetic")
+    result = candidate.execute(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import json,os,sys; assert not sys.stdin.read(); print(json.dumps(dict(os.environ)))",
+        ],
+        phase="environment",
+    )
+    assert json.loads(result) == {
+        "PATH": os.defpath,
+        "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
+def test_owner_death_closes_live_child_pipe():
+    import select
+    import subprocess
+    from pathlib import Path
+
+    # Only the exec'd child holds the pipe open after its owner dies. It must
+    # exit promptly even if the owner has no opportunity to run cleanup.
+    owner = """
+import subprocess, sys
+from candidate_process import owned_command
+child = "import time; print('ready', flush=True); time.sleep(20)"
+subprocess.Popen(owned_command([sys.executable, '-I', '-c', child]))
+sys.stdin.read()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", owner],
+        cwd=Path(candidate.__file__).parent,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        bufsize=0,
+    ) as process:
+        try:
+            assert select.select([process.stdout], [], [], 5)[0]
+            assert process.stdout.readline() == b"ready\n"
+            assert process.poll() is None
+            process.kill()
+            process.wait(timeout=5)
+            assert select.select([process.stdout], [], [], 5)[0]
+            assert process.stdout.read(1) == b""
+        finally:
+            if process.poll() is None:
+                process.kill()
