@@ -68,7 +68,10 @@ approved scope. Check related records, `reader_description_visibility` and
   retirement decisions in force.
 
 Only `public` and `family` are reader audiences. A target audience supplies
-neither permission nor editorial review. Cite the accepted source and record
+neither permission nor editorial review. Only narratives with `story` metadata
+wait for a story review receipt. Plain narratives and other eligible records
+can appear at the next import, so clear them before setting a reader audience.
+Cite the accepted source and record
 only grants backed by actual authority for the particular use. Keep restricted
 originals separate from eligible excerpts and derivatives. Compare both reader
 versions against the source, including names, gaps, titles, bylines and captions.
@@ -84,13 +87,25 @@ and its links stay hidden.
    report labels either hold `unpublished`. Account roles are unchanged.
 2. Before importing new labels, have the operator use `genealogy db-migrate` to
    apply separately approved migrations through `010_unpublished_visibility.sql`.
-   The combined site update does not run migrations. The new check
-   accepts both spellings without changing existing rows or reader views.
+   The new check accepts both spellings without changing existing rows or reader
+   views. The combined updater verifies 010 before downtime for staged records
+   with `visibility: unpublished`. It never applies migrations. Nested fields and
+   private governance records do not use the constrained database column.
 3. Run `genealogy validate CORPUS --legacy-visibility` privately. The last stderr
    line maps legacy record IDs to affected fields. It changes no files. Leave
    signed inputs intact. Even a spelling change in cited evidence can invalidate
    a story receipt. Review changed evidence and renew affected receipts only
    after approval. Rebuild both outputs and check exclusions and withdrawals.
+4. For manual imports, regenerate the projection descriptor and have its new
+   digest approved and pinned. The contract includes the changed entity schema,
+   even when both reader documents are identical. The combined updater generates
+   its descriptor during preparation.
+
+**A failed preflight leaves pending withdrawals unapplied.** If the check cannot
+verify 010, the current reader keeps serving the previous records. Resolve the
+prerequisite, retry the update and verify the affected pages and direct URLs.
+For urgent withdrawals on 009, keep legacy labels on staged records and publish
+the withdrawal separately with compatible tooling.
 
 Older validators and importers reject the new spelling. A software rollback
 keeps the database and does not convert records. Leave the expanded check in
@@ -216,7 +231,10 @@ photograph policy to each figure. Unidentified subjects or unresolved rights
 belong in the private draft. Leave original scans outside the reader.
 
 Choose the [intended audience at intake](#choosing-visibility-at-intake) and omit
-`story.review` until approval. For publication, review the **entire**
+`story.review` until approval. Keep the story `unpublished` until its references
+are cleared for that audience. A broader visibility than a required reference can
+fail validation of the entire corpus, even without a review receipt.
+For publication, review the **entire**
 record, source text, identifiers, image bytes, labels, captions, credit and audience, including
 how the asset will appear on its source page and at its direct URL. The cited pages and
 sources must independently qualify for that audience, including transcription permission

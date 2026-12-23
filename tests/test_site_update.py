@@ -9,9 +9,11 @@ import signal
 import socket
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import httpx
+import psycopg
 import pytest
 import site_update as updater
 from browser_scenarios.records import identifier
@@ -21,6 +23,7 @@ from psycopg.rows import dict_row
 from test_first_switch import export, git, postgres_cluster, seed
 from test_projection_contract import png, samples
 
+from genealogy.database import migrate_database
 from genealogy.importer import import_corpus
 from genealogy.input_options import load_publication_inputs
 from genealogy.model import read_records, write_record
@@ -57,11 +60,14 @@ def commit(path):
     return git(path, "rev-parse", "HEAD")
 
 
-def test_site_commands(tmp_path, monkeypatch, capsys):
+def test_site_commands(tmp_path, monkeypatch, capsys, migrations_through_009):
     binaries = os.getenv("FIRST_SWITCH_PG16", "/usr/lib/postgresql/16/bin")
     monkeypatch.setenv("PATH", binaries + ":" + os.environ["PATH"])
-    with postgres_cluster(("combined",), ("public_ro", "family_ro", "authz_runtime")) as cluster:
-        dsn, _, secret, connect = cluster
+    with ExitStack() as stack:
+        with migrations_through_009:
+            dsn, _, secret, connect = stack.enter_context(
+                postgres_cluster(("combined",), ("public_ro", "family_ro", "authz_runtime"))
+            )
         with connect("combined", autocommit=True, row_factory=dict_row) as db:
             exercise(tmp_path, monkeypatch, db, dsn, secret, capsys)
 
@@ -236,6 +242,8 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
 
     settings = layout(tmp_path, root, operator, assets, data)
     site = Local(settings)
+    monkeypatch.setattr(updater, "ADMIN", [])
+    site.db_args = ["-d", site.service]
     site.web = web
     site.units = ["genealogy.service"]
     site.config = read_json(operator / "config.json")
@@ -312,6 +320,19 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
             assert client.get(url + "/thumbnail").content == png()
             assert url in client.get("/people/" + identifier("person", 1)).text
         check(True)
+        # The first deployment worked on 009. Now one unrelated unpublished
+        # record would prevent the withdrawal from importing on that schema.
+        write_record(
+            data / "corpus",
+            dict(
+                id=identifier("place", 990),
+                type="place",
+                schema_version=1,
+                visibility="unpublished",
+                retired=False,
+                label="Private workshop",
+            ),
+        )
         for _, row in read_records(data / "corpus"):
             if row["id"] == identifier("consent", 600, historical=True):
                 row["decision"] = "withdraw"
@@ -323,6 +344,16 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
                 row["visibility"] = "family"
                 write_record(data / "corpus", row)
         commit(data)
+        running = site.proc
+        journal = site.journal.read_bytes()
+        with pytest.raises(SystemExit, match="migration 010.*withdrawals have not taken effect"):
+            command("deploy")
+        assert site.proc is running and running.poll() is None
+        assert site.journal.read_bytes() == journal
+        assert len(list((root / "backups").glob("*.dump"))) == 1
+        assert httpx.get(site.address + url, trust_env=False).status_code == 200
+        with psycopg.connect(site.service, password=db.info.password) as operator_db:
+            assert migrate_database(operator_db)[0] == "010_unpublished_visibility.sql"
         command("deploy")
         check(False)
         assert not (root / "reader-portraits" / portrait["sha256"]).exists()

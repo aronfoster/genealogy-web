@@ -4,7 +4,6 @@ import json
 import subprocess
 import sys
 from dataclasses import replace
-from importlib.resources import files
 
 import psycopg
 import pytest
@@ -135,15 +134,8 @@ def test_intake_holds_and_withdrawal(tmp_path, database):
             CorpusValidator().validate(corpus)
 
 
-def test_upgrade_from_009_preserves_staged_records(tmp_path, monkeypatch, request):
-    # Exercise the actual versioned scripts and checksum ledger against an old database.
-    sql = tmp_path / "old" / "sql"
-    sql.mkdir(parents=True)
-    for migration in files("genealogy").joinpath("sql").iterdir():
-        if migration.name.endswith(".sql") and migration.name < "010":
-            (sql / migration.name).write_bytes(migration.read_bytes())
-    with monkeypatch.context() as old:
-        old.setattr("genealogy.database.files", lambda _: sql.parent)
+def test_upgrade_from_009_preserves_staged_records(tmp_path, migrations_through_009, request):
+    with migrations_through_009:
         admin, _ = request.getfixturevalue("database")
     inputs, story, _ = setup_story(tmp_path, "family")
     story["story"].pop("review")
