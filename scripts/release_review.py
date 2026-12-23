@@ -31,23 +31,60 @@ def github(repo: str) -> API:
     return get
 
 
-def notice(api: API, run: Doc) -> bool:
-    if (
-        run["event"] == "push"
-        or run["display_title"] != "Metadata only (no validation)"
-        or run["status"] != "completed"
-        or run["conclusion"] not in ("success", "skipped")
-    ):
-        return False
-    jobs = api(
-        f"actions/runs/{number(run['id'])}/attempts/{number(run['run_attempt'])}/jobs?per_page=100"
+def notice(api: API, run: Doc, check: Doc, original: Doc, anchor: Doc) -> None:
+    """REST omits the edit fields and executed workflow blob. Require an authenticated capture."""
+    from release_integration import digest
+
+    policy = anchor["qualification"]
+    require(digest(policy) == anchor["policy_sha256"])
+    run_id, attempt = number(run["id"]), number(run["run_attempt"])
+    evidence = policy.get("notices", {}).get(str(run_id))
+    require(bool(evidence))
+    require(
+        evidence["review"] == digest(original)
+        and number(evidence["attempt"]) == attempt
+        and evidence["action"] == "edited"
+        and type(evidence["changes"]) is list
+        and bool(evidence["changes"])
+        and set(evidence["changes"]) <= {"title", "body"}
+        and evidence["blob"] == oid(check["blob"])
+        and run["event"] == check["event"] == evidence["event"] == "pull_request"
+        and number(run["workflow_id"]) == number(check["workflow"]) == number(evidence["workflow"])
+        and run["path"] == check["path"]
+        and run["head_sha"] == original["head"]
+        and admission.identity(run["repository"])
+        == admission.identity(run["head_repository"])
+        == original["repository"]
+        and run.get("referenced_workflows", []) == check["references"]
+        and run["status"] == "completed"
+        and run["conclusion"] == "skipped"
     )
-    return number(jobs["total_count"]) == len(jobs["jobs"]) and all(
-        j["status"] == "completed" and j["conclusion"] == "skipped" for j in jobs["jobs"]
+    jobs = api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    require(
+        number(jobs["total_count"]) == len(jobs["jobs"]) == len(check["jobs"])
+        and {j["name"] for j in jobs["jobs"]} == check["jobs"].keys()
+        and all(
+            number(j["run_id"]) == run_id
+            and number(j["run_attempt"]) == attempt
+            and j["head_sha"] == original["head"]
+            and j["status"] == "completed"
+            and j["conclusion"] == "skipped"
+            and j["steps"] == []
+            and j["runner_id"] is None
+            and j["runner_name"] is None
+            for j in jobs["jobs"]
+        )
+    )
+    latest = api(f"actions/runs/{run_id}")
+    require(
+        number(latest["id"]) == run_id
+        and number(latest["run_attempt"]) == attempt
+        and latest["status"] == "completed"
+        and latest["conclusion"] == "skipped"
     )
 
 
-def current(api: API, check: Doc) -> None:
+def current(api: API, check: Doc, original: Doc | None = None, anchor: Doc | None = None) -> None:
     """Reject a superseding run as well as a new attempt of the selected run."""
     require(check["event"] in ("push", "pull_request", "pull_request_target"))
     run = api(f"actions/runs/{number(check['run'])}")
@@ -67,7 +104,9 @@ def current(api: API, check: Doc) -> None:
     require(any(r["id"] == run["id"] and r["run_attempt"] == check["attempt"] for r in runs))
     for other in runs:
         if number(other["run_number"]) > number(run["run_number"]):
-            require(notice(api, other))
+            if original is None or anchor is None or check["event"] != "pull_request":
+                raise ValueError("superseding validation")
+            notice(api, other, check, original, anchor)
 
 
 def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
@@ -99,17 +138,19 @@ def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
         result["pending_integration"] = sum(map(len, plan["pending"]))
     elif mode == "before":
         # Keep the reviewed tree and signature and check the open PR's current test merge.
-        payload = classifier.preview(api, source, entry, key, request["test_merge"])
+        payload, result["planned_pushes"] = classifier.preview(
+            api, source, entry, key, request["test_merge"]
+        )
     else:
         payload = admission.review_payload(api, source, entry)
         require(payload["base"] == tip["sha"])
         message = DOMAIN + encode(payload)
         result.update(unsigned=True, payload=payload, message_hex=message.hex())
     require(all(payload[k] == oid(request[k]) for k in ("base", "head", "tree")))
-    recheck(api, source, plan["target"])
+    recheck(api, source, plan["target"], anchor)
     if mode != "after":
         for check in entry["checks"]:
-            current(api, check)
+            current(api, check, payload, anchor)
         pr = api(f"pulls/{entry['pull']}")
         require(
             number(pr["number"]) == entry["pull"]

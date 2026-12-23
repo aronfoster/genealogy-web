@@ -560,8 +560,28 @@ def test_race_during_capture(handoff, change):
     assert reads == 2
 
 
-def test_only_inactive_metadata_can_follow_validation(handoff):
-    invoke, _, _, _, api = handoff
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "absent",
+        "base",
+        "action",
+        "blob",
+        "review",
+        "workflow",
+        "head",
+        "runner",
+        "steps",
+        "attempt",
+        "success",
+        "queued",
+        "failed",
+        "rerun",
+    ],
+)
+def test_only_authenticated_inactive_edits_can_follow_validation(handoff, review_inputs, fault):
+    invoke, _, _, entry, api = handoff
+    payload = invoke("prepare")["payload"]
     run = api["actions/runs/20"]
     batch = next(
         v
@@ -569,19 +589,74 @@ def test_only_inactive_metadata_can_follow_validation(handoff):
         if k.startswith("actions/workflows/") and v["workflow_runs"] == [run]
     )
     batch.update(total_count=2)
-    batch["workflow_runs"].append(
-        dict(
-            run,
-            id=99,
-            run_number=99,
-            display_title="Metadata only (no validation)",
-            conclusion="skipped",
-        )
+    # Website #16 and #9: ordinary titles, no remaining PR association,
+    # one entirely skipped job, no steps or runner allocated.
+    other = dict(
+        run,
+        id=99,
+        run_number=99,
+        display_title="Update the example",
+        conclusion="skipped",
+        pull_requests=[],
     )
-    jobs = [dict(status="completed", conclusion="skipped") for _ in range(2)]
-    api["actions/runs/99/attempts/1/jobs?per_page=100"] = dict(total_count=2, jobs=jobs)
+    batch["workflow_runs"].append(other)
+    api["actions/runs/99"] = deepcopy(other)
+    job = dict(
+        name="validation",
+        status="completed",
+        conclusion="skipped",
+        run_id=99,
+        run_attempt=1,
+        head_sha=run["head_sha"],
+        steps=[],
+        runner_id=None,
+        runner_name=None,
+    )
+    api["actions/runs/99/attempts/1/jobs?per_page=100"] = dict(total_count=1, jobs=[job])
+    anchor = review_inputs["register"]["data"]
+    policy = anchor["qualification"]
+    evidence = dict(
+        review=integration.digest(payload),
+        attempt=1,
+        action="edited",
+        changes=["body"],
+        blob=entry["checks"][0]["blob"],
+        event="pull_request",
+        workflow=run["workflow_id"],
+    )
+    policy["notices"] = {"99": evidence}
+    anchor["policy_sha256"] = integration.digest(policy)
     assert invoke("prepare")["unsigned"]
-    jobs[1]["conclusion"] = "failure"
+    other["display_title"] = "Metadata only (no validation)"
+    if fault == "absent":
+        del policy["notices"]
+    elif fault == "base":
+        evidence["changes"].append("base")
+    elif fault == "action":
+        evidence["action"] = "synchronize"
+    elif fault == "blob":
+        evidence["blob"] = "a" * 40
+    elif fault == "review":
+        evidence["review"] = "a" * 64
+    elif fault == "workflow":
+        other["workflow_id"] += 1
+    elif fault == "head":
+        other["head_sha"] = "f" * 40
+    elif fault == "runner":
+        job["runner_id"] = 1
+    elif fault == "steps":
+        job["steps"] = [{"conclusion": "skipped"}]
+    elif fault == "attempt":
+        job["run_attempt"] += 1
+    elif fault == "success":
+        other["conclusion"] = "success"
+    elif fault == "queued":
+        other["status"] = "queued"
+    elif fault == "failed":
+        job["conclusion"] = "failure"
+    elif fault == "rerun":
+        api["actions/runs/99"]["run_attempt"] += 1
+    anchor["policy_sha256"] = integration.digest(policy)
     with pytest.raises(ValueError):
         invoke("prepare")
 

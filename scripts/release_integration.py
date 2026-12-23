@@ -235,6 +235,7 @@ def history_plan(
     classify: Callable[[Doc], Route],
     *,
     inspect_paths: bool = False,
+    retained: tuple[str, ...] = (),
 ) -> Doc:
     """Verify a complete source without dispatching work from the read-only reviewer."""
     repo = identity(source)
@@ -243,7 +244,8 @@ def history_plan(
     require(oid(source["accepted"]) == anchor["commit"])
     policy = anchor.get("policy_sha256")
     require(isinstance(policy, str) and bool(re.fullmatch("[0-9a-f]{64}", policy)))
-    prefix = [source["accepted"]]
+    prefix = [*retained, source["accepted"]]
+    require(len(prefix) == len(set(prefix)))
     final = dict(
         policy=policy, repository=repo, commit=oid(revision["commit"]), tree=oid(revision["tree"])
     )
@@ -285,7 +287,7 @@ def history_plan(
             require(check["event"] == "push")
             verified.append(check_run(api, repo, actual, check, capture=False))
         for check in entry["checks"] + pushes:
-            current(api, check)
+            current(api, check, entry["original"], anchor)
         required = integrated["checks"]
         require(all(type(k) is int for k in route.equivalents))
         require(bool(required) and route.equivalents.keys() <= set(range(len(required))))
@@ -325,13 +327,15 @@ def history_plan(
     if decisions:
         require(decisions[-1]["change"]["tree"] == final["tree"])
     check_tip()
-    return dict(policy=policy, accepted=prefix[0], merges=decisions, pending=pending, target=final)
+    return dict(
+        policy=policy, accepted=source["accepted"], merges=decisions, pending=pending, target=final
+    )
 
 
-def recheck(api: API, source: Doc, final: Doc) -> None:
+def recheck(api: API, source: Doc, final: Doc, anchor: Doc) -> None:
     for entry in source["merges"]:
         for check in entry["checks"] + entry["pushes"]:
-            current(api, check)
+            current(api, check, entry["original"], anchor)
     tip = api("commits/main")
     require(tip["sha"] == final["commit"] and tip["commit"]["tree"]["sha"] == final["tree"])
 
@@ -359,5 +363,5 @@ def integrated_history(
     """Recompute the decision under trusted policy. Bind returned evidence before signing."""
     plan = history_plan(api, revision, source, reviewer, anchor, objects, classify)
     decision = execute_plan(plan, execute, final_checks(deepcopy(plan["target"])))
-    recheck(api, source, plan["target"])
+    recheck(api, source, plan["target"], anchor)
     return decision

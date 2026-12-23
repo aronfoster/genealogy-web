@@ -10,7 +10,10 @@ Only its isolated installation may have access to the signing identity. Keep the
 existing separate owner approval command. Enforce that separation outside
 Python before enabling issuance. Installing this script alone changes no
 existing service, key permissions or live policy. This describes the off-host
-split adapter only. The existing site updater follows the repository README.
+split adapter only. **For the current installation the README's `site.sh`
+deployment and rollback instructions take precedence over this document
+and conflicting Packet C requirements.** This adapter is not a prerequisite
+for that path.
 
 ## Independent inputs
 
@@ -80,6 +83,54 @@ modes and names of both changes. Only regular files qualify. Intervening
 writes to reviewed paths or dependencies in either direction stop admission.
 The classifier cannot infer undeclared dependencies. Keep a change blocked
 when this conservative policy cannot establish eligibility.
+
+**Overlapping edits.** A clean Git merge can still change the reviewed
+file delta. For example, two topics editing separate lines of the same
+README change the old and new blob IDs. The same applies to concurrent
+edits in publication or story code. While the PR is open, refresh the
+affected change against current main, run all required checks, review the
+interaction and prepare a new independent capture and authorization.
+Retain the superseded evidence privately. For a disjoint, independently
+covered advance keep the original capture. After merge, missing or
+inapplicable evidence blocks issuance; follow the recovery section below.
+
+**Outstanding reviews across acceptance.** If A and B were reviewed on X
+and A is accepted before B merges, the new source `accepted` and register
+`commit` are both A. Only B belongs in the new source history. At the
+independently authenticated register transition preserve the following
+under `qualification.retained`:
+
+* `outstanding`: exact `digest(entry.original)` values for still-authorized
+  reviews that predate the new anchor. Keep each in current `reviews` too.
+* `merges`: the contiguous oldest-first suffix from the oldest outstanding
+  tested base through the new anchor. Each row holds the `change` from
+  the immutable accepted decision and `dependencies` from its approved
+  scope. Preserve the original signed reviews, Git objects and full sealed
+  evidence privately. Never accept a candidate-supplied prefix.
+
+Replay checks the retained signatures, ordered parents, both trees and
+paths. Previously accepted changes supply interaction context only. Their
+sealed checks are not dispatched again. The current anchor stays in force.
+Prune obsolete outstanding IDs and unused history under the same controlled
+transition; omit `retained` entirely when empty. A missing link, unavailable
+key or object, incomplete dependency scope, or register over 4 MiB blocks
+this path. The adapter does not write the register or authorize its advance.
+
+**Skipped metadata events.** A later run supersedes a selected validation
+unless an authenticated, independent event and workflow capture establishes
+an inactive PR edit. Preserve it under `qualification.notices`, keyed by
+the decimal run ID, with `review` (original payload digest), `attempt`,
+`event` (`pull_request`), `action` (`edited`), `changes` (complete nonempty
+list of changed fields limited to `title` and `body`), `workflow` (numeric
+ID) and `blob` (independently verified executing workflow blob). Verify
+the edit and exact workflow against the reviewed head and base at capture.
+Authorize this exception only for audited definitions that skip every job
+on such edits. Admission checks the repository, head, workflow, run and
+attempt and requires the entire expected job set skipped with no steps or
+runner. Push and target events never qualify for this exception. GitHub
+run titles carry no authority. The runs endpoint alone omits the edit
+details and executing blob. Without independent evidence keep issuance
+blocked, including for historical runs.
 
 ### Independent execution and binding
 
@@ -316,8 +367,14 @@ all intervening entries in `source.merges`, mirror the new test merge
 and update `test_merge` to that current commit. Retain the original
 `base`, `head`, `tree` and signed payload. A changed head needs fresh review.
 
-Add the actual merge as `entry.commit` and fill in push run and attempt
-numbers. Run `release_review after software request.json --register "$REGISTER"`
+`before` reports `planned_pushes` from the selected trusted matrix. Keep
+`entry.original_pushes` unchanged. After merge, add `entry.commit` and
+replace `entry.pushes` with the selected push descriptions, including any
+changed job and step requirements. Add the actual run and attempt numbers.
+If main advanced again, reconcile every intervening merge and select the
+approved parallel matrix for the actual parent before proceeding. Never
+learn the matrix from observed jobs. Run
+`release_review after software request.json --register "$REGISTER"`
 while that merge is still main. This verifies the full source chain,
 owner, signed payload, actual parents and tree, and push checks. The
 read-only result counts uncovered checks as `pending_integration`. Even
@@ -325,7 +382,7 @@ zero pending integrations still requires final candidate checks. A later
 tip requires reconciliation of every intervening entry. Missing signatures
 cannot be supplied retroactively. The command fails closed on incomplete
 run listings (over 100 per workflow, event and SHA), or newer runs other
-than completed, entirely skipped metadata notices. GitHub reads are not
+than independently authenticated inactive edits. GitHub reads are not
 atomic. Keep the final admission and locked release checks.
 
 ### First enrollment

@@ -533,6 +533,14 @@ def parallel_policy(case):
 
 def test_installed_parallel_review(case, installed, tmp_path):
     parallel_policy(case)
+    policy = case.anchor["qualification"]
+    latest = policy["reviews"][integration.digest(case.source["merges"][-1]["original"])]
+    matrix = deepcopy(latest["matrix"])
+    matrix["pushes"][0]["jobs"]["validation"].append(["additional check", "success"])
+    matrix["checks"].append(dict(matrix["checks"][0], workflow=99))
+    latest["parallel"] = dict(matrix=matrix, equivalents=[[0, 0]])
+    case.anchor["profiles"].append(admission.profile(matrix))
+    case.anchor["policy_sha256"] = integration.digest(policy)
     run, directory, _ = installed("review")
     register = protected(
         tmp_path / "register",
@@ -586,14 +594,23 @@ with open('api.json') as f:
     api["commits/main"] = dict(sha=parent, commit=api["git/commits/" + parent])
     pr = api["pulls/13"]
     pr.update(state="open", merged=False, merge_commit_sha=test)
-    assert json.loads(invoke("before"))["main"] == parent
+    plan = json.loads(invoke("before"))
+    assert plan["main"] == parent and plan["planned_pushes"] == matrix["pushes"]
     request["tree"] = case.revision["tree"]
     invoke("before", success=False)
     request["tree"] = signed["tree"]
     api["commits/main"] = tip
     pr.update(state="closed", merged=True, merge_commit_sha=commit)
     entry["commit"] = commit
-    assert json.loads(invoke("after"))["pending_integration"] == 1
+    invoke("after", success=False)  # The planned original push no longer suffices.
+    old = deepcopy(entry["original_pushes"])
+    entry["pushes"] = [dict(plan["planned_pushes"][0], run=131, attempt=1)]
+    invoke("after", success=False)  # The additional step must have actually run.
+    api["actions/runs/131/attempts/1/jobs?per_page=100&page=1"]["jobs"][0]["steps"].append(
+        dict(name="additional check", status="completed", conclusion="success")
+    )
+    assert json.loads(invoke("after"))["pending_integration"] == 2
+    assert entry["original_pushes"] == old
     for name in ("release_integration.py", "release_qualification.py"):
         module = directory / name
         raw = module.read_bytes()
@@ -797,6 +814,93 @@ def test_approved_parallel_route_runs_added_checks(candidate):
     assert [r["request"]["check"] for r in row["integration"]] == [
         integration.digest(c) for c in matrix["checks"][1:]
     ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "unlisted",
+        "no-prefix",
+        "gap",
+        "wrong-tip",
+        "signature",
+        "paths",
+        "dependency",
+        "source-anchor",
+        "candidate-prefix",
+        "changed-pin",
+        "revoked",
+    ],
+)
+def test_outstanding_review_across_acceptance(candidate, case, fault):
+    import release_review
+
+    config, sources, _, api, anchors = candidate.values
+    source, anchor = case.source, case.anchor
+    policy = anchor["qualification"]
+    # A and B both signed on X. Qualify A by itself, then advance acceptance to A.
+    b = source["merges"].pop()
+    a = source["merges"][0]
+    tip = api["commits/main"]
+    parent = a["commit"]
+    api["commits/main"] = dict(sha=parent, commit=api["git/commits/" + parent])
+    sources["data"] = dict(
+        case.revision, commit=parent, tree=api["git/commits/" + parent]["tree"]["sha"]
+    )
+    accepted = json.loads(fixtures.controller(candidate.values)())["admission"]["decisions"]["data"]
+    (decision,) = accepted["merges"]
+    source["accepted"] = anchor["commit"] = parent
+    source["merges"].clear()
+    outstanding = integration.digest(b["original"])
+    scope = policy["reviews"].pop(integration.digest(a["original"]))
+    row = dict(change=decision["change"], dependencies=scope["dependencies"])
+    retained = policy["retained"] = dict(outstanding=[outstanding], merges=[row])
+    api["commits/main"] = tip
+    sources["data"] = case.revision
+    candidate.executor.calls.clear()
+    if fault == "unlisted":
+        retained["outstanding"] = ["d" * 64]
+    elif fault == "no-prefix":
+        del policy["retained"]
+    elif fault == "gap":
+        row["change"]["parent"] = case.commits[13]
+    elif fault == "wrong-tip":
+        row["change"]["commit"] = case.commits[13]
+    elif fault == "signature":
+        row["change"]["signature"] = "00" * 64
+    elif fault == "paths":
+        row["change"]["paths"] = ["unrelated"]
+    elif fault == "dependency":
+        row["dependencies"] = ["item13"]
+    elif fault == "source-anchor":
+        source["accepted"] = case.commits[0]
+    elif fault == "candidate-prefix":
+        source["retained"] = policy.pop("retained")
+    elif fault == "revoked":
+        del policy["reviews"][outstanding]
+    if fault != "changed-pin":
+        anchor["policy_sha256"] = integration.digest(policy)
+    if fault is None:
+        request = dict(
+            source=source, entry=b, **{k: b["original"][k] for k in ("base", "head", "tree")}
+        )
+        result = release_review.review(api.__getitem__, anchors, "data", request, "after")
+        assert result["pending_integration"] == 1
+    source["merges"].append(b)
+    if fault:
+        with pytest.raises((ValueError, InvalidSignature)):
+            fixtures.controller(candidate.values)()
+        assert not candidate.executor.calls
+    else:
+        result = json.loads(fixtures.controller(candidate.values)())["admission"]["decisions"][
+            "data"
+        ]
+        assert result["accepted"] == parent
+        (new,) = result["merges"]
+        assert new["change"]["intervening"] == [parent]
+        assert new["change"]["original"] == b["original"]
+        assert new["integration"][0]["request"]["commit"] == b["commit"]
 
 
 @pytest.mark.parametrize("fault", ["register", "superseded", "failed", "wrong-tree", "peer"])

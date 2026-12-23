@@ -10,7 +10,18 @@ import release_integration as integration
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from operation_files import no_links
 from operator_settings import absolute_path
-from release_admission import API, Doc, encode, number, oid, profile, require, workflow_blob
+from release_admission import (
+    API,
+    DOMAIN,
+    Doc,
+    encode,
+    identity,
+    number,
+    oid,
+    profile,
+    require,
+    workflow_blob,
+)
 from release_documents import document
 from release_integration import Route, ScopeReviewRequired, digest
 
@@ -54,11 +65,41 @@ class Qualification:
         require(len(self.final) == len(set(self.final)))
         require(all(re.fullmatch("[0-9a-f]{64}", check) for check in self.final))
         self.scopes: dict[str, tuple[set[str], set[str]]] = {}
+        self.prior: tuple[str, ...] = ()
+
+    def retained_prefix(self, key: Ed25519PublicKey) -> tuple[str, ...]:
+        """Replay the protected suffix of already accepted decisions, never candidate history."""
+        if "retained" not in self.policy:
+            return ()
+        retained = self.policy["retained"]
+        require(type(retained["outstanding"]) is list and bool(retained["outstanding"]))
+        require(type(retained["merges"]) is list and bool(retained["merges"]))
+        cursor = oid(self.anchor["commit"])
+        prior = []
+        for row in reversed(retained["merges"]):
+            change = row["change"]
+            signed = change["original"]
+            key.verify(bytes.fromhex(change["signature"]), DOMAIN + encode(signed))
+            require(signed["repository"] == identity(self.anchor) and change["commit"] == cursor)
+            parent = oid(change["parent"])
+            writes: list[str] = []
+            tested, actual = integration.replay(
+                self.objects, signed["base"], signed["head"], parent, cursor, paths=writes
+            )
+            require(tested == signed["tree"] and actual == change["tree"])
+            require(bool(writes) and writes == change["paths"])
+            self.scopes[cursor] = paths(writes), paths(row["dependencies"])
+            prior.append(parent)
+            cursor = parent
+        return tuple(reversed(prior))
 
     def classify(self, change: Doc) -> Route:
         # The index is built by the independent authority for the original signed
         # change. A new first parent cannot add authority, paths or equivalences.
-        scope = self.policy["reviews"].get(digest(change["original"]))
+        review = digest(change["original"])
+        if self.anchor["commit"] in change["intervening"]:
+            require(review in self.policy["retained"]["outstanding"])
+        scope = self.policy["reviews"].get(review)
         if not scope:
             raise ScopeReviewRequired("missing current review scope")
         writes = paths(change["paths"])
@@ -86,12 +127,23 @@ class Qualification:
         return Route(original, matrix, self.pin, True, equivalents)
 
     def plan(self, api: API, revision: Doc, source: Doc, key: Ed25519PublicKey) -> Doc:
+        self.prior = self.retained_prefix(key)
         return integration.history_plan(
-            api, revision, source, key, self.anchor, self.objects, self.classify, inspect_paths=True
+            api,
+            revision,
+            source,
+            key,
+            self.anchor,
+            self.objects,
+            self.classify,
+            inspect_paths=True,
+            retained=self.prior,
         )
 
-    def preview(self, api: API, source: Doc, entry: Doc, key: Ed25519PublicKey, test: str) -> Doc:
-        prefix = [source["accepted"], *(m["commit"] for m in source["merges"])]
+    def preview(
+        self, api: API, source: Doc, entry: Doc, key: Ed25519PublicKey, test: str
+    ) -> tuple[Doc, list[Doc]]:
+        prefix = [*self.prior, source["accepted"], *(m["commit"] for m in source["merges"])]
         changed: list[str] = []
         change = integration.verify_change(
             api,
@@ -114,7 +166,7 @@ class Qualification:
             require(bool(re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", check["path"])))
             require(workflow_blob(api, revision, check["path"]) == oid(check["blob"]))
         original: Doc = change["original"]
-        return original
+        return original, route.integrated["pushes"]
 
 
 def runner(anchor: Doc, request: Doc, *, lookup: bool) -> Doc:
@@ -169,5 +221,5 @@ def qualify(
                 latest = runner(anchors[role], receipt["request"], lookup=True)
                 require(encode(latest) == encode(receipt))
     for role, api in apis.items():
-        integration.recheck(api, policy[role], plans[role]["target"])
+        integration.recheck(api, policy[role], plans[role]["target"], anchors[role])
     return decisions
