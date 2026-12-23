@@ -157,6 +157,8 @@ def select_fields(
     profile: str,
     superseded: set[str],
     verified_portraits: Mapping[tuple[str, str], tuple[int, int]],
+    *,
+    metadata_only: bool = False,
 ) -> dict[str, Record]:
     fields: dict[str, Record] = {}
     retained_assets: set[str] = set()
@@ -197,12 +199,13 @@ def select_fields(
             ):
                 continue
             field = "profile_photo"
-            width, height = verified_portraits[aid, asset["sha256"]]
-            fields.setdefault(subject, {})[field] = {
-                "asset_id": aid,
-                "width": width,
-                "height": height,
-            }
+            # Select the same evidence for policy review, without inventing
+            # dimensions. Only verified photos can reach a serving profile.
+            photo: Record = {"asset_id": aid}
+            if not metadata_only:
+                width, height = verified_portraits[aid, asset["sha256"]]
+                photo.update(width=width, height=height)
+            fields.setdefault(subject, {})[field] = photo
             retained_assets.add(aid)
         citation_ids = sorted({c["id"] for c in evidence})
         fields[subject].setdefault("profile_citations", {})[field] = citation_ids

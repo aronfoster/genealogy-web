@@ -80,13 +80,36 @@ def review_story_metadata(
         document = _compile_publication(
             records, audience, effective, inputs, STORIES, None, metadata_only=True
         )
-        validate_story_metadata(document, audience)
         if {r["id"] for r in document["narratives"] if "story" in r} != expected:
             raise ValueError("incomplete or unexpected story metadata coverage")
         return document
 
     public, family = review("public"), review("family")
+    # Match exact labels and array positions before removing delivery fields.
     inputs.name_policy.assert_all_used(public, family)
+    for audience, document in (("public", public), ("family", family)):
+        figure_ids = {
+            figure["asset_id"]
+            for row in document["narratives"]
+            for figure in row.get("story", {}).get("figures", [])
+        }
+        document["assets"] = [
+            asset
+            for asset in document["assets"]
+            if "portrait_attribution" not in asset or asset["id"] in figure_ids
+        ]
+        for page in document["citations"]:
+            if "locations" in page:
+                page["locations"] = [
+                    loc for loc in page["locations"] if loc["kind"] != "hosted_copy"
+                ]
+        for person in document["people"]:
+            if "profile_photo" in person:
+                del person["profile_photo"]
+                del person["profile_citations"]["profile_photo"]
+                if not person["profile_citations"]:
+                    del person["profile_citations"]
+        validate_story_metadata(document, audience)
     return public, family
 
 
@@ -124,8 +147,14 @@ def _compile_publication(
     )
     permitted = permitted_photos(records, visible, audience, superseded, inputs.build_year)
     verified = verified_portraits or {}
-    photos = {aid: r for aid, r in permitted.items() if (aid, r["sha256"]) in verified}
-    fields = select_fields(records, visible, photos, profile, superseded, verified)
+    photos = (
+        permitted
+        if metadata_only
+        else {aid: r for aid, r in permitted.items() if (aid, r["sha256"]) in verified}
+    )
+    fields = select_fields(
+        records, visible, photos, profile, superseded, verified, metadata_only=metadata_only
+    )
     # Fixed point: dropping an endpoint can invalidate another endpoint or narrative.
     while True:
         remove = {
@@ -141,7 +170,6 @@ def _compile_publication(
     # Add a story, its ordinary pages and its derivatives together. No speculative
     # evidence enters the output, and explicitly profile-only pages keep their scope.
     if profile == STORIES:
-        figures = permitted if metadata_only else photos
         for story in stories:
             if audience == "public" and not story["assertions"] and not story["story"]["figures"]:
                 story = {**story, "subjects": [p for p in story["subjects"] if p in visible]}
@@ -153,12 +181,12 @@ def _compile_publication(
                 if page and not page.get("profile_only") and page["source_id"] in page_records:
                     pages[cid] = page
                     pages[page["source_id"]] = page_records[page["source_id"]]
-            if eligible_story(story, ChainMap(visible, pages), figures, audience):
+            if eligible_story(story, ChainMap(visible, pages), photos, audience):
                 visible.update(pages)
                 visible[story["id"]] = story
                 for figure in story["story"]["figures"]:
                     aid = figure["asset_id"]
-                    visible[aid] = figures[aid]
+                    visible[aid] = photos[aid]
     reverse_supersession: dict[str, list[str]] = {}
     conflict_members: dict[str, list[str]] = {}
     for r in visible.values():
@@ -257,8 +285,7 @@ def _compile_publication(
                     for location in r["locations"]
                     if location["kind"] != "hosted_copy"
                     or (
-                        not metadata_only
-                        and location["asset_id"] in visible
+                        location["asset_id"] in visible
                         and visible[location["asset_id"]].get("redistribution") == "permitted"
                         and visible[location["asset_id"]].get("source_id") == r["source_id"]
                     )

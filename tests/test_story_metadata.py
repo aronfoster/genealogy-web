@@ -153,3 +153,82 @@ def test_review_scans_illustrated_text_for_restricted_references(tmp_path):
     write_record(corpus, row)
     with pytest.raises(ValueError, match="publication text leak"):
         review_story_metadata(corpus, inputs=metadata_inputs(inputs))
+
+
+def test_profile_only_page_requires_independent_active_profile_evidence(tmp_path):
+    inputs, row, asset = setup_story(tmp_path, "family", keep_photo_claim=True)
+    corpus = tmp_path / "corpus"
+    cid = row["story"]["figures"][0]["citation_id"]
+    page = json.loads((corpus / "citation" / f"{cid}.json").read_bytes())
+    write_record(corpus, {**page, "profile_only": True})
+    approve(row, "family", corpus)
+    write_record(corpus, row)
+    _, backed = outputs(tmp_path, inputs, STORIES)
+    assert "profile_photo" in str(backed) and row["id"] in str(backed)
+    public, family = review_story_metadata(corpus, inputs=metadata_inputs(inputs))
+    assert cid not in str(public)
+    assert family["narratives"] == backed["narratives"]
+    assert cid in {c["id"] for c in family["citations"]}
+    assert "profile_photo" not in str(family)
+
+    # A profile claim by itself supplies evidence, never an output photograph.
+    write_record(corpus, {**row, "title": "Changed"})
+    _, stale = review_story_metadata(corpus, inputs=metadata_inputs(inputs))
+    assert asset["id"] not in str(stale) and "profile_photo" not in str(stale)
+    write_record(corpus, row)
+
+    claim = identifier("assertion", 601, historical=True)
+    record = json.loads((corpus / "assertion" / f"{claim}.json").read_bytes())
+    write_record(corpus, {**record, "status": "rejected"})
+    assert row["id"] not in str(outputs(tmp_path, inputs, STORIES))
+    with pytest.raises(ValueError, match="story metadata coverage"):
+        review_story_metadata(corpus, inputs=metadata_inputs(inputs))
+
+
+def test_hosted_label_policy_applies_at_exact_path_before_redaction(tmp_path):
+    inputs, row, _ = setup_story(tmp_path, "family")
+    corpus = tmp_path / "corpus"
+    cid = row["story"]["figures"][0]["citation_id"]
+    page = json.loads((corpus / "citation" / f"{cid}.json").read_bytes())
+    page["locations"][0]["label"] = "Velmora illustration"
+    write_record(corpus, page)
+    approve(row, "family", corpus)
+    write_record(corpus, row)
+    write_record(
+        corpus,
+        dict(
+            schema_version=1,
+            type="persona",
+            id=identifier("persona", 700, historical=True),
+            visibility="withheld",
+            retired=False,
+            raw_name="Velmora",
+            role="subject",
+            citation_id=cid,
+        ),
+    )
+    occurrence = dict(
+        audience="family",
+        collection="citations",
+        record_id=cid,
+        path=["locations", 0, "label"],
+        value="Velmora illustration",
+        names=["Velmora"],
+    )
+
+    def policy(*occurrences):
+        raw = json.dumps({"version": 1, "occurrences": occurrences}).encode()
+        return metadata_inputs(replace(inputs, name_policy_bytes=raw))
+
+    reviewed = policy(occurrence)
+    full = outputs(tmp_path, reviewed, STORIES)
+    reviewed.name_policy.assert_all_used(*full)
+    descriptor(*full, STORIES, TARGET, reviewed.digest)
+    public, family = review_story_metadata(corpus, inputs=reviewed)
+    assert family["narratives"] == full[1]["narratives"]
+    assert "hosted_copy" not in str(family) and cid not in str(public)
+    with pytest.raises(ValueError, match="publication text leak"):
+        review_story_metadata(corpus, inputs=policy())
+    unused = {**occurrence, "path": ["locations", 1, "label"]}
+    with pytest.raises(ValueError, match="unused name policy"):
+        review_story_metadata(corpus, inputs=policy(occurrence, unused))

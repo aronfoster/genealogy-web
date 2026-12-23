@@ -195,8 +195,11 @@ also report stale and ineligible story counts for each audience. Keep the detail
 
 For a private review without media, call `genealogy.publication.review_story_metadata(corpus,
 inputs=inputs)` with `private-metadata` inputs. It checks the complete story set for each
-audience and returns public and family documents marked `verification: metadata`. Pass both
-to the independent policy checker against the same records. Figures retain their markers,
+audience and returns public and family documents marked `verification: metadata`. Active
+profile evidence can support a shared citation. The reviewer checks exact name occurrences
+before removing hosted locations and profile photos. Independently verify both audiences
+against the same records, including those original locations and their positions when
+checking name policy. Figures retain their markers,
 captions, credits and citations. All assets are unavailable, with no hashes, hosted copies
 or profile photos. These documents cannot produce a serving descriptor. Separately validate
 the protected bytes and independently check both full projections before accepting any images.
