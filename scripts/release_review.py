@@ -55,7 +55,9 @@ def notice(api: API, run: Doc, check: Doc, original: Doc, anchor: Doc) -> None:
         and admission.identity(run["repository"])
         == admission.identity(run["head_repository"])
         == original["repository"]
-        and run.get("referenced_workflows", []) == check["references"]
+        and (
+            "referenced_workflows" not in run or run["referenced_workflows"] == check["references"]
+        )
         and run["status"] == "completed"
         and run["conclusion"] == "skipped"
     )
@@ -81,6 +83,7 @@ def notice(api: API, run: Doc, check: Doc, original: Doc, anchor: Doc) -> None:
         and number(latest["run_attempt"]) == attempt
         and latest["status"] == "completed"
         and latest["conclusion"] == "skipped"
+        and latest.get("referenced_workflows", []) == check["references"]
     )
 
 
@@ -161,7 +164,7 @@ def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
             and pr["merged"] is False
             and pr["draft"] is False
             and pr["head"]["sha"] == payload["head"]
-            and pr["base"]["sha"] == tip["sha"]
+            and pr["base"]["sha"] in (payload["base"], tip["sha"])
             and pr["merge_commit_sha"] == oid(request["test_merge"])
         )
         if mode == "prepare":

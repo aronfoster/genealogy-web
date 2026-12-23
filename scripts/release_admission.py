@@ -96,7 +96,15 @@ def workflow_blob(api: API, revision: str, path: str) -> str:
     return sha
 
 
-def check_run(api: API, repo: list[Any], change: Doc, check: Doc, *, capture: bool) -> Doc:
+def check_run(
+    api: API,
+    repo: list[Any],
+    change: Doc,
+    check: Doc,
+    *,
+    capture: bool,
+    replayed_parent: str | None = None,
+) -> Doc:
     event = check["event"]
     push = event == "push"
     target = event == "pull_request_target"
@@ -122,11 +130,18 @@ def check_run(api: API, repo: list[Any], change: Doc, check: Doc, *, capture: bo
     if not push and (capture or run["pull_requests"]):
         # GitHub can remove this association after the branch is deleted.
         (link,) = run["pull_requests"]
-        require(number(link["number"]) == change["pull"])
-        for side in ("head", "base"):
-            require(
-                link[side]["sha"] == change[side] and number(link[side]["repo"]["id"]) == repo[0]
-            )
+        # Run links can follow the PR's base. Only independent replay establishes
+        # an alternative first parent; target workflows still use the signed base.
+        bases = [change["base"]]
+        if replayed_parent is not None:
+            require(link["base"]["ref"] == "main")
+            bases.append(replayed_parent)
+        require(
+            number(link["number"]) == change["pull"]
+            and link["head"]["sha"] == change["head"]
+            and link["base"]["sha"] in bases
+            and number(link["head"]["repo"]["id"]) == number(link["base"]["repo"]["id"]) == repo[0]
+        )
     revision = change["base"] if target else change["commit"]
     workflow = check["path"]
     require(bool(re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", workflow)))

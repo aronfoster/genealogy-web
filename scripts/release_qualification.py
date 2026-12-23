@@ -176,8 +176,9 @@ def runner(anchor: Doc, request: Doc, *, lookup: bool) -> Doc:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(120)
         client.connect(str(address))
-        peer = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        _, uid, _ = struct.unpack("3i", peer)
+        credentials = struct.Struct("iII")  # Linux ucred: pid_t, uid_t, gid_t
+        peer = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size)
+        _, uid, _ = credentials.unpack(peer)
         require(uid == number(anchor["runner_uid"]))
         client.sendall(encode(dict(operation="current" if lookup else "execute", request=request)))
         client.shutdown(socket.SHUT_WR)

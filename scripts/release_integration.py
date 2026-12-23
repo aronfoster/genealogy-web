@@ -149,12 +149,8 @@ def verify_change(
         and base in prefix
     )
     if preview:
-        require(
-            pr["state"] == "open"
-            and pr["draft"] is False
-            and pr["merged"] is False
-            and pr["base"]["sha"] == parent
-        )
+        # Replay and the GitHub commit below must both prove the current first parent.
+        require(pr["state"] == "open" and pr["draft"] is False and pr["merged"] is False)
     else:
         require(
             pr["merged"] is True
@@ -194,6 +190,7 @@ def verify_change(
             dict(original, commit=tested),
             c,
             capture=preview,
+            replayed_parent=parent,
         )
         for c in checks
     ]

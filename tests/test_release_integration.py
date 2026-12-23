@@ -137,7 +137,8 @@ def scenario(root, schedule, edit=None):
             merge_commit_sha=commit,
             merged_by=dict(id=42, login="example"),
         )
-        pr["base"] = dict(link["base"], sha=git("rev-parse", commit + "^1"))
+        # GitHub can keep the reviewed base on both the PR and its run links.
+        pr["base"] = link["base"].copy()
         source["merges"].append(entry)
     api["commits/main"] = dict(sha=commit, commit=dict(tree=dict(sha=tree)))
     revision = dict(repository_id=repo[0], repository=repo[1], commit=commit, tree=tree)
@@ -518,6 +519,27 @@ def test_final_checks_required_before_dispatch(case):
     assert not calls
 
 
+def test_runner_matches_unsigned_linux_peer_uid(tmp_path, monkeypatch):
+    import io
+    import struct
+    from unittest.mock import MagicMock
+
+    import release_qualification
+
+    uid = 2**31 + 1
+    anchor = dict(runner_socket=str(tmp_path / "runner"), runner_uid=uid)
+    receipt = dict(request={}, run=1, attempt=1, conclusion="success")
+    socket = MagicMock()
+    client = socket.return_value.__enter__.return_value
+    client.getsockopt.return_value = struct.pack("iII", 1, uid, 2)
+    client.makefile.return_value = io.BytesIO(admission.encode(receipt))
+    monkeypatch.setattr(release_qualification.socket, "socket", socket)
+    assert release_qualification.runner(anchor, {}, lookup=True) == receipt
+    with pytest.raises(ValueError):
+        release_qualification.runner(dict(anchor, runner_uid=1), {}, lookup=True)
+    client.sendall.assert_called_once()
+
+
 def parallel_policy(case):
     install_policy(
         case.anchor,
@@ -531,23 +553,7 @@ def parallel_policy(case):
     case.anchor["policy_sha256"] = integration.digest(policy)
 
 
-def test_installed_parallel_review(case, installed, tmp_path):
-    parallel_policy(case)
-    policy = case.anchor["qualification"]
-    latest = policy["reviews"][integration.digest(case.source["merges"][-1]["original"])]
-    matrix = deepcopy(latest["matrix"])
-    matrix["pushes"][0]["jobs"]["validation"].append(["additional check", "success"])
-    matrix["checks"].append(dict(matrix["checks"][0], workflow=99))
-    latest["parallel"] = dict(matrix=matrix, equivalents=[[0, 0]])
-    case.anchor["profiles"].append(admission.profile(matrix))
-    case.anchor["policy_sha256"] = integration.digest(policy)
-    run, directory, _ = installed("review")
-    register = protected(
-        tmp_path / "register",
-        admission.encode(
-            dict(data=case.anchor, reviewer=case.key.public_key().public_bytes_raw().hex())
-        ),
-    )
+def open_parallel(case):
     entry = case.source["merges"].pop()
     commit = entry.pop("commit")
     signed = entry["original"]
@@ -570,12 +576,123 @@ def test_installed_parallel_review(case, installed, tmp_path):
         text=True,
     ).strip()
     api["git/commits/" + test] = dict(api["git/commits/" + commit], sha=test)
-    request = dict(
+    api["commits/main"] = dict(sha=parent, commit=api["git/commits/" + parent])
+    api["pulls/13"].update(state="open", merged=False, merge_commit_sha=test)
+    return dict(
         source=case.source,
         entry=entry,
         test_merge=test,
         **{k: signed[k] for k in ("base", "head", "tree")},
     )
+
+
+@pytest.mark.parametrize("pr_base", [0, 10])
+@pytest.mark.parametrize("link_base", [0, 10])
+def test_before_uses_test_parents_despite_mutable_base_metadata(case, pr_base, link_base):
+    import release_review
+
+    parallel_policy(case)
+    request = open_parallel(case)
+    register = dict(data=case.anchor, reviewer=case.key.public_key().public_bytes_raw().hex())
+    case.api["pulls/13"]["base"]["sha"] = case.commits[pr_base]
+    for check in request["entry"]["checks"]:
+        link = case.api[f"actions/runs/{check['run']}"]["pull_requests"][0]
+        link["base"]["sha"] = case.commits[link_base]
+    original = deepcopy(request)
+    result = release_review.review(case.api.__getitem__, register, "data", request, "before")
+    assert result["main"] == case.commits[10] != request["base"]
+    assert request == original
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "stale-test",
+        "api-parent",
+        "pr-base",
+        "late-base",
+        "link-base",
+        "link-head",
+        "link-repo",
+        "link-target",
+        "missing-link",
+        "late-main",
+    ],
+)
+def test_before_rejects_unverified_parallel_merge(case, fault):
+    import release_review
+
+    parallel_policy(case)
+    request = open_parallel(case)
+    register = dict(data=case.anchor, reviewer=case.key.public_key().public_bytes_raw().hex())
+    api = case.api
+    pr = api["pulls/13"]
+    run = api["actions/runs/130"]
+    link = deepcopy(run["pull_requests"][0])
+    run["pull_requests"] = [link]
+    if fault == "stale-test":
+        # Both the request and GitHub point to the original, still clean test merge.
+        pr["merge_commit_sha"] = request["test_merge"] = next(
+            v["sha"]
+            for k, v in api.items()
+            if k.startswith("git/commits/")
+            and v["parents"] == [dict(sha=request["base"]), dict(sha=request["head"])]
+        )
+    elif fault == "api-parent":
+        api["git/commits/" + request["test_merge"]]["parents"][0]["sha"] = request["base"]
+    elif fault == "pr-base":
+        pr["base"]["sha"] = "f" * 40
+    elif fault == "link-base":
+        link["base"]["sha"] = "f" * 40
+    elif fault == "link-head":
+        link["head"]["sha"] = case.commits[10]
+    elif fault == "link-repo":
+        link["base"]["repo"]["id"] += 1
+    elif fault == "link-target":
+        link["base"]["ref"] = "other"
+    elif fault == "missing-link":
+        run["pull_requests"] = []
+
+    reads = 0
+
+    def get(path):
+        nonlocal reads
+        if path == "pulls/13":
+            reads += 1
+            if reads == 2 and fault == "late-base":
+                return dict(pr, base=dict(pr["base"], sha="f" * 40))
+        if path == "commits/main" and reads == 2 and fault == "late-main":
+            return dict(api[path], sha="f" * 40)
+        return api[path]
+
+    with pytest.raises(ValueError):
+        release_review.review(get, register, "data", request, "before")
+    if fault.startswith("late-"):
+        assert reads == 2
+
+
+def test_installed_parallel_review(case, installed, tmp_path):
+    parallel_policy(case)
+    policy = case.anchor["qualification"]
+    latest = policy["reviews"][integration.digest(case.source["merges"][-1]["original"])]
+    matrix = deepcopy(latest["matrix"])
+    matrix["pushes"][0]["jobs"]["validation"].append(["additional check", "success"])
+    matrix["checks"].append(dict(matrix["checks"][0], workflow=99))
+    latest["parallel"] = dict(matrix=matrix, equivalents=[[0, 0]])
+    case.anchor["profiles"].append(admission.profile(matrix))
+    case.anchor["policy_sha256"] = integration.digest(policy)
+    run, directory, _ = installed("review")
+    register = protected(
+        tmp_path / "register",
+        admission.encode(
+            dict(data=case.anchor, reviewer=case.key.public_key().public_bytes_raw().hex())
+        ),
+    )
+    api = case.api
+    tip = api["commits/main"]
+    request = open_parallel(case)
+    entry = request["entry"]
+    signed = entry["original"]
     gh = tmp_path / "gh"
     gh.write_text(f"""#!{sys.executable} -I
 import json,sys
@@ -590,18 +707,14 @@ with open('api.json') as f:
         protected(tmp_path / "request", admission.encode(request))
         return run(mode, "data", "request", "--register", register, **kwargs)
 
-    tip = api["commits/main"]
-    api["commits/main"] = dict(sha=parent, commit=api["git/commits/" + parent])
-    pr = api["pulls/13"]
-    pr.update(state="open", merged=False, merge_commit_sha=test)
     plan = json.loads(invoke("before"))
-    assert plan["main"] == parent and plan["planned_pushes"] == matrix["pushes"]
+    assert plan["main"] == case.commits[10] and plan["planned_pushes"] == matrix["pushes"]
     request["tree"] = case.revision["tree"]
     invoke("before", success=False)
     request["tree"] = signed["tree"]
     api["commits/main"] = tip
-    pr.update(state="closed", merged=True, merge_commit_sha=commit)
-    entry["commit"] = commit
+    api["pulls/13"].update(state="closed", merged=True, merge_commit_sha=case.commits[13])
+    entry["commit"] = case.commits[13]
     invoke("after", success=False)  # The planned original push no longer suffices.
     old = deepcopy(entry["original_pushes"])
     entry["pushes"] = [dict(plan["planned_pushes"][0], run=131, attempt=1)]
@@ -646,6 +759,64 @@ def candidate(case, sample):
             executor=executor,
             authority=dict(predecessor="previous", recovery_issuer="0" * 64),
         )
+
+
+@pytest.mark.parametrize("mode", ["after", "admit"])
+@pytest.mark.parametrize("fault", [None, "base", "ref", "head"])
+def test_replayed_run_links_may_follow_actual_parent(candidate, case, mode, fault):
+    import release_review
+
+    first, entry = case.source["merges"]
+    parent = first["commit"]
+    signed = entry["original"]
+    assert parent != signed["base"]
+    case.api["pulls/13"]["base"]["sha"] = parent
+    for check in entry["checks"]:
+        run = case.api[f"actions/runs/{check['run']}"]
+        run["pull_requests"] = deepcopy(run["pull_requests"])
+        run["pull_requests"][0]["base"]["sha"] = parent
+    link = case.api["actions/runs/132"]["pull_requests"][0]
+    # Even current main (the merge itself) cannot replace its verified first parent.
+    if fault == "base":
+        link["base"]["sha"] = entry["commit"]
+    elif fault == "ref":
+        link["base"]["ref"] = "other"
+    elif fault == "head":
+        link["head"]["sha"] = parent
+
+    def verify_links():
+        if mode == "after":
+            request = dict(
+                source=dict(case.source, merges=[first]),
+                entry=entry,
+                **{k: signed[k] for k in ("base", "head", "tree")},
+            )
+            result = release_review.review(
+                case.api.__getitem__, candidate.values[-1], "data", request, "after"
+            )
+            assert result["main"] == entry["commit"]
+        else:
+            result = json.loads(fixtures.controller(candidate.values)())
+            change = result["admission"]["decisions"]["data"]["merges"][-1]["change"]
+            assert change["parent"] == parent and change["original"] == signed
+
+    if fault is None:
+        verify_links()
+    else:
+        with pytest.raises(ValueError, match="release evidence mismatch"):
+            verify_links()
+        assert not candidate.executor.calls
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_unreplayed_payload_requires_exact_link_base(case, capture):
+    entry = case.source["merges"][0]
+    if capture:
+        case.api["pulls/10"].update(state="open", merged=False)
+    assert admission.review_payload(case.api.__getitem__, case.source, entry, capture=capture)
+    case.api["actions/runs/100"]["pull_requests"][0]["base"]["sha"] = entry["commit"]
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        admission.review_payload(case.api.__getitem__, case.source, entry, capture=capture)
 
 
 def test_installed_admission_reserved_retry(candidate, installed, tmp_path):

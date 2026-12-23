@@ -140,7 +140,11 @@ a dedicated, authenticated executor isolated from signing and candidate
 writers. The client checks peer credentials before sending one JSON object
 and closing the write side. The service must authenticate its client,
 resolve pinned definitions and exact checkouts, and return one strict JSON
-object followed by EOF within the timeout. See `release_qualification.runner`.
+object followed by EOF. The client sets a 120-second socket timeout. If a
+long check outlasts the wait, the proposal stops. Confirm the runner has
+finished, then repeat the proposal with the same inputs so the runner can
+reuse current evidence. Never treat a timeout as success or start new work
+on a reserved retry. See `release_qualification.runner`.
 
 * `operation: execute` requests uncovered work or reuse of current evidence
   for identical inputs. `operation: current` only reads the latest result.
@@ -158,8 +162,11 @@ Keep the full `request.admission` private. It contains the enrollment digest,
 candidate digest and both decisions, including original evidence, integrated
 trees, push jobs, equivalences and execution receipts. The controller compares
 the canonical decision again at authorization and in the `sources` guard.
-Retries use current lookups only. A changed decision requires fresh proposal
-and owner approval. Older approvals containing only the enrollment hash fail.
+Reserved retries use current lookups only. Any changed decision requires a
+fresh proposal and owner approval. The policy digest covers the entire
+qualification object. Even adding an unrelated review requires checks bound
+to the new digest. Defer routine register edits between proposal and issuance.
+Apply revocations immediately. Older approvals containing only the enrollment hash fail.
 Preserve immutable sealed records. No seal or enrollment is created here.
 
 ## Recording and verifying a change
@@ -338,7 +345,7 @@ The API host stays pinned to github.com.
 Prepare a private JSON request with these fields.
 
 * `source` is the source object above with only the previous merges from
-  the accepted commit through the PR base. `entry` is the proposed next
+  the accepted commit through current `main`. `entry` is the proposed next
   merge, initially with `pull`, `checks` and `pushes`. Omit `commit` until after the merge. Use the complete
   preapproved check descriptions for both lanes. Include actual `run`
   and `attempt` on PR checks. Omit those two fields on future pushes.
@@ -360,12 +367,20 @@ reviewer independently checks the exact change and confirms that decoded
 authority signs those bytes while the PR remains open. Preserve the payload
 in `entry.original`, planned pushes in `entry.original_pushes` and hex
 signature in `entry.signature`. Confirm the independent authority has
-included the review and dependency scope in the current register. Run
-`release_review before software request.json --register "$REGISTER"` immediately
-before the separately authorized owner merge. If main advanced, include
-all intervening entries in `source.merges`, mirror the new test merge
-and update `test_merge` to that current commit. Retain the original
-`base`, `head`, `tree` and signed payload. A changed head needs fresh review.
+included the review and dependency scope in the current register.
+
+The `before` check always requires the current PR test merge in the trusted
+mirror, even when `main` has not moved. Set `test_merge` to that commit.
+If `main` advanced, include all intervening entries in `source.merges`.
+Retain the original `base`, `head`, `tree` and signed payload. A changed head
+needs fresh review.
+
+GitHub may show the reviewed base or current `main` on the PR and workflow
+run links. Check the test merge's ordered parents against current `main`
+and the reviewed head. GitHub can briefly serve a stale test merge. If so,
+stop and fetch again until the parents match, then refresh the mirror and
+request. Run `release_review before software request.json --register "$REGISTER"`
+immediately before the separately authorized owner merge.
 
 `before` reports `planned_pushes` from the selected trusted matrix. Keep
 `entry.original_pushes` unchanged. After merge, add `entry.commit` and
@@ -376,8 +391,13 @@ approved parallel matrix for the actual parent before proceeding. Never
 learn the matrix from observed jobs. Run
 `release_review after software request.json --register "$REGISTER"`
 while that merge is still main. This verifies the full source chain,
-owner, signed payload, actual parents and tree, and push checks. The
-read-only result counts uncovered checks as `pending_integration`. Even
+owner, signed payload, actual parents and tree, and push checks. During
+`after` and admission, any retained PR run link must still identify the
+same PR, repository, head and `main` target. Its base may be the signed
+base or the merge's verified first parent. A later tip cannot substitute
+for that parent. Initial capture still requires the exact reviewed base.
+
+The read-only result counts uncovered checks as `pending_integration`. Even
 zero pending integrations still requires final candidate checks. A later
 tip requires reconciliation of every intervening entry. Missing signatures
 cannot be supplied retroactively. The command fails closed on incomplete

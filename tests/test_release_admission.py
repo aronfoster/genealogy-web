@@ -577,12 +577,20 @@ def test_race_during_capture(handoff, change):
         "queued",
         "failed",
         "rerun",
+        "listed-references",
+        "latest-references",
+        "missing-references",
     ],
 )
 def test_only_authenticated_inactive_edits_can_follow_validation(handoff, review_inputs, fault):
     invoke, _, _, entry, api = handoff
-    payload = invoke("prepare")["payload"]
+    anchor = review_inputs["register"]["data"]
     run = api["actions/runs/20"]
+    if fault == "missing-references":
+        refs = [dict(path="example/site/.github/workflows/check.yml", sha="b" * 40)]
+        run["referenced_workflows"] = entry["checks"][0]["references"] = refs
+        anchor["profiles"].append(admission.profile(entry))
+    payload = invoke("prepare")["payload"]
     batch = next(
         v
         for k, v in api.items()
@@ -601,6 +609,8 @@ def test_only_authenticated_inactive_edits_can_follow_validation(handoff, review
     )
     batch["workflow_runs"].append(other)
     api["actions/runs/99"] = deepcopy(other)
+    # A summary may omit references. The run detail still has to confirm the pin.
+    other.pop("referenced_workflows", None)
     job = dict(
         name="validation",
         status="completed",
@@ -613,7 +623,6 @@ def test_only_authenticated_inactive_edits_can_follow_validation(handoff, review
         runner_name=None,
     )
     api["actions/runs/99/attempts/1/jobs?per_page=100"] = dict(total_count=1, jobs=[job])
-    anchor = review_inputs["register"]["data"]
     policy = anchor["qualification"]
     evidence = dict(
         review=integration.digest(payload),
@@ -656,6 +665,12 @@ def test_only_authenticated_inactive_edits_can_follow_validation(handoff, review
         job["conclusion"] = "failure"
     elif fault == "rerun":
         api["actions/runs/99"]["run_attempt"] += 1
+    elif fault == "listed-references":
+        other["referenced_workflows"] = [dict(sha="f" * 40)]
+    elif fault == "latest-references":
+        api["actions/runs/99"]["referenced_workflows"] = [dict(sha="f" * 40)]
+    elif fault == "missing-references":
+        del api["actions/runs/99"]["referenced_workflows"]
     anchor["policy_sha256"] = integration.digest(policy)
     with pytest.raises(ValueError):
         invoke("prepare")
