@@ -34,6 +34,7 @@ from genealogy.feedback.http import routes as feedback_routes
 from genealogy.feedback.ledger import Ledger
 from genealogy.feedback.youtrack import YouTrackClient
 from genealogy.portrait import MAX_BYTES, safe_png
+from genealogy.reader_content import contains_tracker
 
 from .errors import NotFound
 from .presentation import Presenter
@@ -398,7 +399,7 @@ def create_app(
                     ):
                         raise NotFound
                     url = asset_url(asset, audience)
-                    if not url:
+                    if not url or contains_tracker(url):
                         raise NotFound
                     parsed = urlsplit(url)
                     if (

@@ -23,6 +23,14 @@ restriction, withhold the affected material from that audience and respect
 withdrawals. Test both the visible wording and the absence of private details
 using invented examples.
 
+## Publishing citations
+
+Keep internal tracker references out of public and approved-family views.
+The [citation and publication guide](docs/publication.md) covers attribution,
+private provenance and download review. Every compilation checks the finished
+audience projection before returning it. Website CI exercises the gate and
+rendered responses with invented records in `tests/test_reader_content.py`.
+
 ## Browsing people and sources
 
 Home, `/people` and `/api/people` start with the established family tree, including
