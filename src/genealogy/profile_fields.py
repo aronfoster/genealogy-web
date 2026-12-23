@@ -76,14 +76,14 @@ def photo_rights(asset: Record, source: Record, metadata_only: set[str]) -> bool
     )
 
 
-def eligible_photos(
+def permitted_photos(
     records: list[Record],
     visible: dict[str, Record],
     audience: str,
     superseded: set[str],
     build_year: int,
-    verified_portraits: Mapping[tuple[str, str], tuple[int, int]],
 ) -> dict[str, Record]:
+    """Check audience and rights only. Serving also requires verified derivative bytes."""
     # A standalone photograph may publish a locator, never text or downloads
     # from the archive. Ignore private transcriptions that cannot reach this audience.
     metadata_only = {
@@ -144,7 +144,6 @@ def eligible_photos(
         aid: asset
         for aid, asset in visible.items()
         if "portrait" in asset
-        and (aid, asset["sha256"]) in verified_portraits
         and asset["portrait"]["depicted_people"]
         and all(granted(p, aid) for p in asset["portrait"]["depicted_people"])
         and photo_rights(asset, visible.get(asset["source_id"], {}), metadata_only)

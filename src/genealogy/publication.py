@@ -4,16 +4,18 @@ import hashlib
 import json
 from collections import ChainMap
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from .classification import classify_people
 from .indicators import annotate_indicators
+from .input_options import validate_corpus
 from .model import VISIBILITY_RANK, canonical_bytes
 from .name_policy import NamePolicy, fold
 from .names import select_name
 from .policy import content_refs, effective_visibility, superseded_ids
-from .profile_fields import eligible_photos, prune_profile_evidence, select_fields
-from .projection_contract import BASELINE, PROFILES, STORIES
+from .profile_fields import permitted_photos, prune_profile_evidence, select_fields
+from .projection_contract import BASELINE, PROFILES, STORIES, validate_story_metadata
 from .publication_inputs import PublicationInputs
 from .stories import eligible_story, story_references
 
@@ -55,6 +57,39 @@ def compile_publications(
     )
 
 
+def review_story_metadata(
+    corpus: Path, *, inputs: PublicationInputs
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build two non-serving documents for independent review without any asset access."""
+    if inputs.profile != "private-metadata":
+        raise ValueError("story metadata review requires private-metadata inputs")
+    _, records = validate_corpus(corpus, inputs)
+    records.sort(key=lambda r: r["id"])
+    effective = effective_visibility(records, inputs.build_year)
+
+    def review(audience: str) -> dict[str, Any]:
+        # Derive coverage before figure selection: losing even one required
+        # dependency must fail review, including for otherwise valid text.
+        expected = {
+            r["id"]
+            for r in records
+            if "story" in r
+            and not r["retired"]
+            and VISIBILITY_RANK[effective[r["id"]]] >= VISIBILITY_RANK[audience]
+        }
+        document = _compile_publication(
+            records, audience, effective, inputs, STORIES, None, metadata_only=True
+        )
+        validate_story_metadata(document, audience)
+        if {r["id"] for r in document["narratives"] if "story" in r} != expected:
+            raise ValueError("incomplete or unexpected story metadata coverage")
+        return document
+
+    public, family = review("public"), review("family")
+    inputs.name_policy.assert_all_used(public, family)
+    return public, family
+
+
 def _compile_publication(
     records: list[dict[str, Any]],
     audience: str,
@@ -62,6 +97,8 @@ def _compile_publication(
     inputs: PublicationInputs,
     profile: str,
     verified_portraits: Mapping[tuple[str, str], tuple[int, int]] | None,
+    *,
+    metadata_only: bool = False,
 ) -> dict[str, Any]:
     name_policy = inputs.name_policy
     if audience not in {"public", "family"}:
@@ -85,10 +122,10 @@ def _compile_publication(
         if stories and profile == STORIES
         else {}
     )
-    photos = eligible_photos(
-        records, visible, audience, superseded, inputs.build_year, verified_portraits or {}
-    )
-    fields = select_fields(records, visible, photos, profile, superseded, verified_portraits or {})
+    permitted = permitted_photos(records, visible, audience, superseded, inputs.build_year)
+    verified = verified_portraits or {}
+    photos = {aid: r for aid, r in permitted.items() if (aid, r["sha256"]) in verified}
+    fields = select_fields(records, visible, photos, profile, superseded, verified)
     # Fixed point: dropping an endpoint can invalidate another endpoint or narrative.
     while True:
         remove = {
@@ -104,6 +141,7 @@ def _compile_publication(
     # Add a story, its ordinary pages and its derivatives together. No speculative
     # evidence enters the output, and explicitly profile-only pages keep their scope.
     if profile == STORIES:
+        figures = permitted if metadata_only else photos
         for story in stories:
             if audience == "public" and not story["assertions"] and not story["story"]["figures"]:
                 story = {**story, "subjects": [p for p in story["subjects"] if p in visible]}
@@ -115,12 +153,12 @@ def _compile_publication(
                 if page and not page.get("profile_only") and page["source_id"] in page_records:
                     pages[cid] = page
                     pages[page["source_id"]] = page_records[page["source_id"]]
-            if eligible_story(story, ChainMap(visible, pages), photos, audience):
+            if eligible_story(story, ChainMap(visible, pages), figures, audience):
                 visible.update(pages)
                 visible[story["id"]] = story
                 for figure in story["story"]["figures"]:
                     aid = figure["asset_id"]
-                    visible[aid] = photos[aid]
+                    visible[aid] = figures[aid]
     reverse_supersession: dict[str, list[str]] = {}
     conflict_members: dict[str, list[str]] = {}
     for r in visible.values():
@@ -193,7 +231,7 @@ def _compile_publication(
             destination = "narratives"
         elif kind == "asset":
             item.update({k: r[k] for k in ("label", "media_type", "source_id")})
-            item["bytes_available"] = r["redistribution"] == "permitted"
+            item["bytes_available"] = not metadata_only and r["redistribution"] == "permitted"
             # No archive paths or hashes for unavailable bytes.
             if item["bytes_available"]:
                 item["sha256"] = r["sha256"]
@@ -219,7 +257,8 @@ def _compile_publication(
                     for location in r["locations"]
                     if location["kind"] != "hosted_copy"
                     or (
-                        location["asset_id"] in visible
+                        not metadata_only
+                        and location["asset_id"] in visible
                         and visible[location["asset_id"]].get("redistribution") == "permitted"
                         and visible[location["asset_id"]].get("source_id") == r["source_id"]
                     )
@@ -256,6 +295,8 @@ def _compile_publication(
     if profile != BASELINE:
         output["projection_profile"] = profile
         output["required_capabilities"] = list(PROFILES[profile])
+    if metadata_only:
+        output["verification"] = "metadata"
     assert_no_text_leaks(output, forbidden_ids)
     (name_policy or NamePolicy()).scan(output, forbidden_names)
     return output

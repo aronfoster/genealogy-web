@@ -193,6 +193,14 @@ are withheld for that audience. Add `--story-status` for a private stderr report
 narrative ID, including drafts, stale reviews and rights failures. Imports using this profile
 also report stale and ineligible story counts for each audience. Keep the detailed report private.
 
+For a private review without media, call `genealogy.publication.review_story_metadata(corpus,
+inputs=inputs)` with `private-metadata` inputs. It checks the complete story set for each
+audience and returns public and family documents marked `verification: metadata`. Pass both
+to the independent policy checker against the same records. Figures retain their markers,
+captions, credits and citations. All assets are unavailable, with no hashes, hosted copies
+or profile photos. These documents cannot produce a serving descriptor. Separately validate
+the protected bytes and independently check both full projections before accepting any images.
+
 The digest detects edits to the story, referenced claims, cited pages, source records and figure assets.
 It records the reviewed revision. Computing it is an editorial step after permission
 is established. Keep drafts out of both serving views. A capable producer omits stories

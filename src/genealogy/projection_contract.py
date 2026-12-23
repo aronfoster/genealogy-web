@@ -69,6 +69,26 @@ def output_validator() -> Draft202012Validator:
 
 
 def validate_output(doc: dict[str, Any], audience: str, profile: str) -> None:
+    _validate_graph(doc, audience, profile, metadata_only=False)
+
+
+def validate_story_metadata(doc: dict[str, Any], audience: str) -> None:
+    """Review documents are deliberately incompatible with the serving envelope."""
+    if doc.get("verification") != "metadata":
+        raise ValueError("expected a story metadata review")
+    graph = {k: v for k, v in doc.items() if k != "verification"}
+    _validate_graph(graph, audience, STORIES, metadata_only=True)
+    if any(asset["bytes_available"] for asset in graph["assets"]) or any(
+        loc["kind"] == "hosted_copy"
+        for citation in graph["citations"]
+        for loc in citation.get("locations", [])
+    ):
+        raise ValueError("asset delivery in story metadata review")
+
+
+def _validate_graph(
+    doc: dict[str, Any], audience: str, profile: str, *, metadata_only: bool
+) -> None:
     if (
         type(doc.get("schema_version")) is not int
         or profile not in PROFILES
@@ -109,7 +129,7 @@ def validate_output(doc: dict[str, Any], audience: str, profile: str) -> None:
                     asset = by_id.get(fig["asset_id"], {})
                     citation = by_id.get(fig["citation_id"], {})
                     if (
-                        not asset.get("bytes_available")
+                        (not metadata_only and not asset.get("bytes_available"))
                         or not asset.get("portrait_attribution")
                         or asset.get("source_id") != citation.get("source_id")
                     ):
@@ -124,7 +144,8 @@ def validate_output(doc: dict[str, Any], audience: str, profile: str) -> None:
             ):
                 raise ValueError("invalid display-name reference")
             if "portrait_attribution" in row and (
-                not row["bytes_available"] or row["media_type"] != "image/png"
+                (not metadata_only and not row["bytes_available"])
+                or row["media_type"] != "image/png"
             ):
                 raise ValueError("invalid portrait asset")
             if row.get("assertion_type") in FEATURES:
