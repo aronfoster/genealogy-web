@@ -1,4 +1,5 @@
 import { manualListingOnly } from "./check_navigation.mjs";
+import { indicatorLabel } from "./indicator_labels.mjs";
 import assert from "node:assert/strict";
 
 export async function checkListings(context, page, base, family) {
@@ -83,8 +84,10 @@ export async function checkListings(context, page, base, family) {
       if (kind === "people")
         expectedIndicators.push(
           ...data.people.map((row) => ({
-            membership: row.membership?.icon ? row.membership.label : "",
-            attributes: row.attributes.map((a) => a.label),
+            membership: row.membership?.icon
+              ? indicatorLabel(row.membership)
+              : "",
+            attributes: row.attributes.map(indicatorLabel),
           })),
         );
       if (data.next === null) break;

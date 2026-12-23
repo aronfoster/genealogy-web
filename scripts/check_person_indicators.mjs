@@ -7,6 +7,7 @@ import {
   screenshot,
   failureScreenshots,
 } from "./browser_checks.mjs";
+import { indicatorLabel } from "./indicator_labels.mjs";
 
 import { browserInputs } from "./browser_inputs.mjs";
 const inputs = browserInputs();
@@ -72,6 +73,13 @@ try {
     assert(Math.max(...headerHeights) <= 42, "Membership remains compact");
     assert.equal(await page.locator(".membership-other").count(), 0);
     assert.equal(await page.locator(".membership-possible circle").count(), 2);
+    assert.equal(
+      await page
+        .locator(".person-icon [aria-label], .person-icon title")
+        .count(),
+      0,
+      "Decorative art has no second name or browser tooltip",
+    );
     assert(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -86,7 +94,7 @@ try {
     }
     const overlap = page.locator(".person-card").nth(5);
     const accessible = await overlap.ariaSnapshot();
-    for (const text of ["Deceased", "Died as a child", "Slave"]) {
+    for (const text of ["Deceased", "Died in childhood", "Enslaved person"]) {
       assert(accessible.includes(text), text);
     }
     assert(
@@ -102,36 +110,101 @@ try {
       0,
     );
     const summaries = page.locator(".person-card summary");
+    const labels = await summaries.evaluateAll((items) =>
+      items.map((item) => item.getAttribute("aria-label")),
+    );
+    assert.deepEqual([...new Set(labels)].sort(), [
+      "Child",
+      "Deceased",
+      "Died in childhood",
+      "Died in infancy",
+      "Enslaved person",
+      "Family tree",
+      "Female",
+      "Female (inferred from name)",
+      "Living",
+      "Male",
+      "Male (inferred from name)",
+      "Possible family connection",
+      "Presumed deceased",
+    ]);
+    assert.deepEqual(
+      await summaries.locator(".indicator-tooltip").allTextContents(),
+      labels,
+      "Hover labels and accessible names have the same short copy",
+    );
     const first = summaries.first();
+    const tooltip = first.locator(".indicator-tooltip");
+    const panel = first.locator("..").locator(".indicator-panel");
     await first.hover();
-    assert(await first.locator("..").locator(".indicator-tooltip").isVisible());
+    assert(await tooltip.isVisible());
+    assert.equal(await tooltip.innerText(), "Family tree");
+    assert.equal(
+      await panel.isVisible(),
+      false,
+      "Hover shows no expanded help",
+    );
+    await tooltip.hover();
+    assert(await tooltip.isVisible(), "Pointer can move into the hover label");
     await page.keyboard.press("Escape");
     assert.equal(
-      await first.locator("..").locator(".indicator-tooltip").isVisible(),
+      await tooltip.isVisible(),
       false,
-      "Escape dismisses hover disclosure without requiring focus",
+      "Escape dismisses the hover label without requiring focus",
     );
     await page.locator("h1").hover();
-    await first.hover();
-    await first.focus();
+    await page.locator(".person-card h3 a").first().focus();
+    await page.keyboard.press("Tab");
+    assert(await first.evaluate((el) => el === document.activeElement));
+    assert(await tooltip.isVisible(), "Keyboard focus shows the short label");
+    assert.equal(await panel.isVisible(), false);
+    if (width === 1280)
+      await screenshot(page, {
+        path: "test-results/person-indicators/keyboard-hover-label.png",
+      });
     await page.keyboard.press("Enter");
     assert((await first.locator("..").getAttribute("open")) !== null);
-    assert(await first.locator("..").locator(".indicator-tooltip").isVisible());
+    assert(await panel.isVisible());
+    assert.equal(await tooltip.isVisible(), false);
     await page.keyboard.press("Escape");
     assert.equal(await first.locator("..").getAttribute("open"), null);
-    assert.equal(
-      await first.locator("..").locator(".indicator-tooltip").isVisible(),
-      false,
-    );
+    assert.equal(await tooltip.isVisible(), false);
+    assert(await first.evaluate((el) => el === document.activeElement));
     await first.click();
-    assert(await first.locator("..").locator(".indicator-tooltip").isVisible());
+    assert(await panel.isVisible());
     await page.locator("h1").click();
     assert.equal(await first.locator("..").getAttribute("open"), null);
-    assert((await first.ariaSnapshot()).includes("In the family tree"));
-    const ids = await page
-      .locator("[id]")
-      .evaluateAll((items) => items.map((i) => i.id));
-    assert.equal(new Set(ids).size, ids.length, "Unique description IDs");
+    assert((await first.ariaSnapshot()).includes("Family tree"));
+
+    const inferred = page.getByRole("button", {
+      name: "Male (inferred from name)",
+      exact: true,
+    });
+    await inferred.focus();
+    assert.doesNotMatch(
+      await inferred.ariaSnapshot(),
+      /Social Security|Supporting evidence/,
+    );
+    await page.keyboard.press("Enter");
+    const inference = inferred.locator("..");
+    assert.match(
+      await inference.innerText(),
+      /Social Security.*recorded-name share/s,
+    );
+    assert.equal(
+      (await inference.ariaSnapshot()).match(/Male \(inferred from name\)/g)
+        ?.length,
+      1,
+    );
+    await page.keyboard.press("Tab");
+    const evidence = inference.getByRole("link", {
+      name: "Record used for this inference",
+    });
+    assert(await evidence.evaluate((el) => el === document.activeElement));
+    assert.match(await evidence.getAttribute("href"), /^\/assertions\//);
+    await page.keyboard.press("Escape");
+    assert(await inferred.evaluate((el) => el === document.activeElement));
+    assert.equal(await evidence.isVisible(), false);
     const axe = await accessibility(page)
       .withTags(["wcag2a", "wcag2aa", "wcag21aa"])
       .analyze();
@@ -146,7 +219,15 @@ try {
     );
     await page.goto(base + "/indicator-profile");
     await page.evaluate(() => document.fonts.ready);
-    await checkHeadingOrder(page.locator(".person-heading"), "h1");
+    await checkHeadingOrder(page.locator(".person-heading:has(h1)"), "h1");
+    const miniCard = page.locator("aside .person-card");
+    await checkHeadingOrder(miniCard, "h3");
+    assert.equal(
+      await miniCard
+        .getByRole("button", { name: "Female", exact: true })
+        .count(),
+      1,
+    );
     assert(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -168,15 +249,28 @@ try {
   const touch = await touchContext.newPage();
   await touch.goto(base + "/indicator-review");
   const touchSummary = touch.locator(".person-card summary").first();
+  const touchPanel = touchSummary.locator("..").locator(".indicator-panel");
+  assert.equal(await touchPanel.isVisible(), false);
   await touchSummary.tap();
-  assert(
-    await touchSummary.locator("..").locator(".indicator-tooltip").isVisible(),
+  assert(await touchPanel.isVisible());
+  assert.match(
+    await touchPanel.innerText(),
+    /including spouses and adopted children/,
   );
+  await screenshot(touch, {
+    path: "test-results/person-indicators/touch-explanation.png",
+  });
   await touchSummary.tap();
+  assert.equal(await touchPanel.isVisible(), false);
   assert.equal(
-    await touchSummary.locator("..").locator(".indicator-tooltip").isVisible(),
-    false,
+    (await touch.goto(base + "/about#person-indicators")).status(),
+    200,
   );
+  const legend = await touch.locator("#person-indicators").innerText();
+  assert.match(legend, /Tap it or press Enter/);
+  assert.match(legend, /historical first-name usage/);
+  assert.match(legend, /more than 110 years/);
+  assert.doesNotMatch(legend, /Other person in records|independent of family/i);
   // Keep the context until browser shutdown: the packaged single-process
   // Chromium cannot close one context while another remains active.
   if (process.env.INDICATOR_ACTUAL) {
@@ -204,7 +298,7 @@ try {
             .evaluateAll((items) =>
               items.map((item) => item.getAttribute("aria-label")),
             ),
-          entry.attributes.map((item) => item.label),
+          entry.attributes.map(indicatorLabel),
           "Each reviewed real person keeps the expected indicators",
         );
       }

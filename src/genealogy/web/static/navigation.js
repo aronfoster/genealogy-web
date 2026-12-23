@@ -50,10 +50,10 @@
     if (event.key !== "Escape") return;
     const detail = event.target.closest?.(".indicator-explanation");
     closeOthers(null);
-    for (const item of disclosures()) item.classList.add("indicator-dismissed");
     if (detail) {
       detail.querySelector("summary").focus({ preventScroll: true });
     }
+    for (const item of disclosures()) item.classList.add("indicator-dismissed");
   });
   document.addEventListener("click", (event) => {
     const detail = event.target.closest?.(".indicator-explanation");
@@ -64,7 +64,9 @@
     }
   });
   document.addEventListener("focusin", (event) => {
-    closeOthers(event.target.closest?.(".indicator-explanation"));
+    const detail = event.target.closest?.(".indicator-explanation");
+    closeOthers(detail);
+    detail?.classList.remove("indicator-dismissed");
   });
   document.addEventListener("focusout", (event) => {
     const detail = event.target.closest?.(".indicator-explanation");
@@ -77,7 +79,6 @@
     const detail = event.target.closest?.(".indicator-explanation");
     if (detail && !detail.contains(event.relatedTarget)) {
       detail.classList.remove("indicator-dismissed");
-      closeOthers(detail);
     }
   });
 })();

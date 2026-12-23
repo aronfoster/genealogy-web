@@ -250,6 +250,61 @@ def test_fail_before_transaction(tmp_path):
         validate_output(invalid, "public", ENHANCED)
 
 
+def expected_profile_with_new_indicators(released: bytes, person: str) -> bytes:
+    """Apply only the intended reader changes to this exact released fixture."""
+    expected = released.decode()
+
+    def replace_once(before: str, after: str) -> None:
+        nonlocal expected
+        assert expected.count(before) == 1
+        expected = expected.replace(before, after, 1)
+
+    replace_once('href="/static/site.css?v=10"', 'href="/static/site.css?v=12"')
+    replace_once('src="/static/navigation.js?v=4"', 'src="/static/navigation.js?v=5"')
+
+    death_id = identifier("assertion", 1002, historical=True)
+    evidence = f'<a href="/assertions/{death_id}">Supporting evidence</a>'
+    for old, label, description, old_detail, link in (
+        (
+            "In the family tree",
+            "Family tree",
+            "An established family connection, including spouses and adopted children.",
+            "",
+            "",
+        ),
+        (
+            "Deceased",
+            "Deceased",
+            "Records document the death. The date may still be disputed.",
+            "Death is documented; individual dates may remain disputed.",
+            evidence,
+        ),
+    ):
+        svg_label = f' role="img" aria-label="{old}"><title>{old}</title>'
+        # Use the released artwork as the expectation so a geometry change fails.
+        (svg,) = re.findall(r"<svg [^>]+" + re.escape(svg_label) + r".*?</svg>", expected)
+        old_icon = f'<span class="person-icon" aria-hidden="true">{svg}</span>'
+        new_icon = old_icon.replace(svg_label, ">")
+        description_id = f"indicator-{person}-deceased"
+        described_by = f'aria-describedby="{description_id}"' if old_detail else ""
+        old_paragraph = f'<p id="{description_id}">{old_detail}</p>' if old_detail else ""
+        replace_once(
+            f'<details class="indicator-explanation"><summary role="button" aria-label="{old}" '
+            f"{described_by}>{old_icon}</summary>"
+            f'<div class="indicator-tooltip"><strong>{old}</strong>{old_paragraph}{link}'
+            "</div></details>",
+            '<details class="indicator-explanation">\n'
+            f'  <summary role="button" aria-label="{label}">{new_icon}'
+            f'<span class="indicator-tooltip" aria-hidden="true">{label}</span></summary>\n'
+            '  <div class="indicator-panel">\n'
+            f'    <strong aria-hidden="true">{label}</strong>\n'
+            f"    <p>{description}</p>"
+            + (f"\n    {link}" if link else "")
+            + "\n  </div>\n</details>",
+        )
+    return expected.encode()
+
+
 def test_http_and_sql_across_generations(tmp_path, database, request):
     inputs, person, asset = samples(tmp_path)
     admin, dsns = database
@@ -372,7 +427,7 @@ def test_http_and_sql_across_generations(tmp_path, database, request):
             check=True,
         )
         old_html = released_profile()
-        assert old_html == client.get(page).content
+        assert client.get(page).content == expected_profile_with_new_indicators(old_html, person)
     stage(BASELINE)
     baseline = client.get(page)
     assert baseline.status_code == 200 and "Favorite color" not in baseline.text
@@ -380,7 +435,8 @@ def test_http_and_sql_across_generations(tmp_path, database, request):
     assert client.get(url).status_code == 404
     old = os.getenv("BASELINE_READER_PATH")
     if old:
-        assert released_profile() == baseline.content == old_html
+        assert old_html == released_profile()
+        assert baseline.content == expected_profile_with_new_indicators(old_html, person)
     stage(ENHANCED)
     assert "teal &lt;blue&gt;" in client.get(page).text
     assert client.get(url).content == png()

@@ -16,7 +16,7 @@ from starlette.routing import Route
 from genealogy.indicators import name_rules
 from genealogy.web.app import TEMPLATES, create_app
 from genealogy.web.person_indicators import attributes, membership
-from genealogy.web.repository import Record
+from genealogy.web.repository import PostgresStore, Record
 
 
 def main() -> None:
@@ -27,7 +27,7 @@ def main() -> None:
     examples = [
         ("Established ancestor", "tree", False, "adult", "Parent of Example Relative"),
         ("Spouse", "tree", False, "adult", "Spouse of Example Relative"),
-        ("Adopted child", "tree", False, "child", "Adoptive child of Example Relative"),
+        ("Adopted infant", "tree", False, "infant", "Adoptive child of Example Relative"),
         ("Collateral relative", "tree", False, "adult", "Sibling of Example Relative"),
         ("Possible connection", "possible", False, "unknown", "Connection remains unresolved"),
         ("Documented child", "other", True, "child", "Enslavement record; no established kinship"),
@@ -144,10 +144,16 @@ def main() -> None:
             }
         )
     template = TEMPLATES.from_string("""{% extends "base.html" %}
-{% from "macros.html" import person %}{% from "person_indicators.html" import legend %}
+{% from "macros.html" import person %}
 {% block content %}<h1>{{ title }}</h1><p>{{ review_note }}</p>
-<h2>Membership and documented attributes</h2><div class="cards">{% for card in cards %}{{ person(card) }}{% endfor %}</div>{{ legend() }}{% endblock %}""")
-    app = create_app(store=object())
+<h2>Membership and personal attributes</h2><div class="cards">{% for card in cards %}{{ person(card) }}{% endfor %}</div>{% endblock %}""")
+    record_subject = {
+        "id": "record-subject-example",
+        "kind": "Record subject",
+        "name": "Name on the example record",
+        "attributes": [cards[11]["attributes"][0]],
+    }
+    app = create_app(store=PostgresStore(""))
     app.routes.insert(
         0,
         Route(
@@ -170,7 +176,12 @@ def main() -> None:
                     title=cards[5]["name"],
                     view="person",
                     pagination={},
-                    data={**cards[5], "relationships": {}, "has_family": False},
+                    data={
+                        **cards[5],
+                        "relationships": {},
+                        "has_family": False,
+                        "records": [record_subject],
+                    },
                 )
             ),
         ),
