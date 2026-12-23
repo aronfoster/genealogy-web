@@ -572,7 +572,7 @@ section {
 .indicator-explanation:not([open], .indicator-dismissed) summary:focus-visible .indicator-tooltip { display:block; }
 @media (hover:hover) {
   .indicator-explanation:not([open], .indicator-dismissed) summary:hover .indicator-tooltip { display:block; }
-  .person-indicators:has(.indicator-explanation:not(.indicator-dismissed) summary:hover) summary:not(:hover) .indicator-tooltip { display:none; }
+  .person-indicators:has(.indicator-explanation:not([open], .indicator-dismissed) summary:hover) summary:not(:hover) .indicator-tooltip { display:none; }
   /* Keep neighboring hover labels clear of an explanation the reader opened. */
   .person-indicators:has(.indicator-explanation[open]) .indicator-tooltip { top:auto; bottom:calc(100% - 1px); }
 }

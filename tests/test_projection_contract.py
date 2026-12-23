@@ -259,8 +259,8 @@ def expected_profile_with_new_indicators(released: bytes, person: str) -> bytes:
         assert expected.count(before) == 1
         expected = expected.replace(before, after, 1)
 
-    replace_once('href="/static/site.css?v=10"', 'href="/static/site.css?v=12"')
-    replace_once('src="/static/navigation.js?v=4"', 'src="/static/navigation.js?v=5"')
+    replace_once('href="/static/site.css?v=10"', 'href="/static/site.css?v=13"')
+    replace_once('src="/static/navigation.js?v=4"', 'src="/static/navigation.js?v=6"')
 
     death_id = identifier("assertion", 1002, historical=True)
     evidence = f'<a href="/assertions/{death_id}">Supporting evidence</a>'

@@ -19,7 +19,7 @@
 <span class="person-icon" aria-hidden="true">{% include 'icons/' ~ name ~ '.svg' %}</span>
 {%- endmacro %}
 {% macro explanation(item) -%}
-{# Imported projections can carry older wording. Use their status and basis, not their UI copy. #}
+{# Prefer status and basis. Where the legacy projection only carries text, adapt it here without changing the API. #}
 {%- set label = labels.get(item.icon, item.label) %}
 {%- set detail = help.get(item.icon, item.detail) %}
 {%- if item.icon in ['male', 'female'] %}
@@ -29,7 +29,7 @@
     {%- set detail = 'The cited evidence records this person’s sex.' %}
   {%- endif %}
 {%- elif item.icon == 'living' %}
-  {%- set detail = detail | replace('; revalidate by ', '. Review this report by ') %}
+  {%- set detail = detail | replace('; revalidate by ', '. This report is due for review by ') %}
 {%- elif item.icon == 'presumed-deceased' %}
   {%- set detail = detail
     | replace('Accepted historical birth bound is before ', 'Evidence places the birth before ')

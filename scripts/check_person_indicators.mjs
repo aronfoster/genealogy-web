@@ -248,7 +248,7 @@ try {
   for (const [name, copy] of [
     [
       "Living",
-      "Reported living as of 2026-03-17. Review this report by 2028-04-23.",
+      "Reported living as of 2026-03-17. This report is due for review by 2028-04-23.",
     ],
     [
       "Presumed deceased",
@@ -295,6 +295,41 @@ try {
     (await neighborTooltip.boundingBox()).y <
       (await childhoodPanel.boundingBox()).y,
   );
+
+  const paragraph = childhoodPanel.locator("p");
+  const text = await paragraph.evaluate((el) => {
+    const range = document.createRange();
+    range.setStart(el.firstChild, 0);
+    range.setEnd(el.firstChild, 1);
+    const { x, y, height } = range.getBoundingClientRect();
+    return { x, y, height };
+  });
+  const panelBox = await childhoodPanel.boundingBox();
+  const outsideX = panelBox.x + panelBox.width + 10;
+  const textY = text.y + text.height / 2;
+  await page.mouse.click(text.x, textY);
+  await page.mouse.down();
+  await page.mouse.move(outsideX, textY, { steps: 10 });
+  await page.mouse.up();
+  assert(
+    await childhoodPanel.isVisible(),
+    "Dragging text outside keeps help open",
+  );
+  assert(
+    await paragraph.evaluate(
+      (el) =>
+        el.contains(window.getSelection().anchorNode) &&
+        !window.getSelection().isCollapsed,
+    ),
+    "The drag selects explanation text",
+  );
+  await page.mouse.click(outsideX, textY);
+  assert.equal(
+    await childhoodPanel.isVisible(),
+    false,
+    "An outside click closes help",
+  );
+  await childhood.click();
 
   const evidenceLink = childhoodPanel.getByRole("link", {
     name: "Supporting evidence",
@@ -344,6 +379,30 @@ try {
   assert.match(legend, /historical first-name usage/);
   assert.match(legend, /more than 110 years/);
   assert.doesNotMatch(legend, /Other person in records|independent of family/i);
+  const noScripts = await browser.newContext({
+    javaScriptEnabled: false,
+    viewport: { width: 1280, height: 1000 },
+  });
+  const native = await noScripts.newPage();
+  await native.goto(base + "/indicator-review");
+  const nativeOpen = native.getByRole("button", {
+    name: "Died in childhood",
+    exact: true,
+  });
+  const nativeFocused = native.getByRole("button", {
+    name: "Enslaved person",
+    exact: true,
+  });
+  await nativeOpen.focus();
+  await native.keyboard.press("Enter");
+  await native.keyboard.press("Tab"); // Supporting evidence.
+  await native.keyboard.press("Tab"); // Next icon.
+  assert(await nativeFocused.evaluate((el) => el === document.activeElement));
+  await nativeOpen.hover();
+  assert(
+    await nativeFocused.locator(".indicator-tooltip").isVisible(),
+    "Hover on an open disclosure leaves the sibling's keyboard label visible without JS",
+  );
   // Keep the context until browser shutdown: the packaged single-process
   // Chromium cannot close one context while another remains active.
   if (process.env.INDICATOR_ACTUAL) {
