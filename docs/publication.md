@@ -22,15 +22,33 @@ reviewed; never strip matches from supplied text.
 
 * Compile both audiences with the intended publication inputs and build year.
   `compile` checks the selected audience; `projection-descriptor` and import
-  check both. A match stops compilation without printing the offending value.
-  Checks normalize a temporary copy and reject deeply nested encodings that
-  still change on the fourth decoding pass. Review ambiguous terms such as
-  “linear descendant” privately. Any future
-  exception needs review of the exact field and value; avoid broad exclusions.
+  check both. Recompile and import to check previously published records.
+  The first failure reports the reason, audience and zero-based projection
+  path. For example, `$.citations[2].locator` means the third citation in
+  that audience's output. Unknown fields and keys use positions. Diagnostics
+  omit record IDs, matched text and URLs.
+* The check inspects normalized copies, including invisible formatting and
+  nested HTML and URL escapes. A fourth decoding pass that still changes the
+  text stops compilation. In plain citation locators, the check recognizes
+  register folio ranges (“Parish register, fos 104-105”) and measured extents
+  (“Workshop papers, 3 linear feet, box 2”). The folio rule deliberately
+  requires lowercase `register, fos` followed by a range. “Baptism Register,
+  fos 104-105” still stops for review. The check scans the remaining text
+  and preserves the entire locator. Ambiguous wording such as “linear
+  descendant” or `gen-3` still requires private review, even in a URL.
+  Withhold the material pending resolution. Any future exception needs review
+  of the exact audience, record, field and value.
 * Run `pytest tests/test_reader_content.py` with `TEST_DATABASE_URL` pointing
   to a disposable PostgreSQL cluster for the rendered tests. Website CI sets
   this automatically. The tests cover invented pages, API responses and
-  download permissions. The reader also rejects tracker redirect targets.
+  download permissions. The reader checks short-lived download targets at
+  request time. A displayed link can return 404 if the check blocks the
+  redirect. Look for `Blocked asset redirect` and the reason in the application
+  log; the warning omits the address and asset ID.
+* The approved-family `POST /api/feedback` success response still includes
+  an internal issue key. The receipt client validates it and displays only
+  the reference. Changing this contract requires a coordinated client and
+  server update outside the projection and download checks.
 * Check deployed public and approved-family views separately. Inspect source
   links, evidence, search results, messages, metadata, tooltips, accessible
   names, JSON and downloads. Verify the intended attribution and permissions.

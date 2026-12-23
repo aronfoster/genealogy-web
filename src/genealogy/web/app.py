@@ -34,7 +34,7 @@ from genealogy.feedback.http import routes as feedback_routes
 from genealogy.feedback.ledger import Ledger
 from genealogy.feedback.youtrack import YouTrackClient
 from genealogy.portrait import MAX_BYTES, safe_png
-from genealogy.reader_content import contains_tracker
+from genealogy.reader_content import tracker_problem
 
 from .errors import NotFound
 from .presentation import Presenter
@@ -399,7 +399,10 @@ def create_app(
                     ):
                         raise NotFound
                     url = asset_url(asset, audience)
-                    if not url or contains_tracker(url):
+                    if not url:
+                        raise NotFound
+                    if problem := tracker_problem(url):
+                        LOGGER.warning("Blocked asset redirect: %s", problem)
                         raise NotFound
                     parsed = urlsplit(url)
                     if (

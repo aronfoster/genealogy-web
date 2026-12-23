@@ -3,18 +3,19 @@
 import hashlib
 import subprocess
 import sys
+from contextlib import contextmanager
 
 import pytest
 from browser_scenarios.records import identifier
 from check_synthetic_browser import materialize
 from starlette.testclient import TestClient
-from test_projection_contract import png
+from test_projection_contract import outputs, png
 from test_stories import setup_story, stage
 
 from genealogy.model import read_records, write_record
-from genealogy.projection_contract import STORIES
+from genealogy.projection_contract import BASELINE, STORIES
 from genealogy.publication import compile_publications
-from genealogy.reader_content import contains_tracker
+from genealogy.reader_content import contains_tracker, tracker_finding
 from genealogy.validation import CorpusValidator
 from genealogy.web.app import create_app
 from genealogy.web.repository import PostgresStore
@@ -30,7 +31,15 @@ TRACKER_TARGETS = (
     "Ｌｉｎｅａｒ",
     "https://example.youtrack.cloud/issue/OTHER-42",
     "GEN-42",
+    "GEN_42.pdf",
+    "GEN%E2%80%9142",
+    "attachments/12345678-1234-1234-1234-123456789abc",
+    "go?q=doc+12345678-1234-1234-1234-123456789abc",
+    "go?q=attachment+12345678-1234-1234-1234-123456789abc",
+    "go?q=FOS+104",
 )
+
+ARCHIVAL_LOCATORS = ("Parish register, fos 104-105", "Workshop papers, 3 linear feet, box 2")
 
 
 @pytest.mark.parametrize("target", TRACKER_TARGETS)
@@ -63,6 +72,20 @@ def test_unrelated_terms_and_identifiers():
         "FOS—104",
         "FOS‑104",
         "FOS_104",
+        "FOS #104",
+        "FOS/104",
+        "FOS\u00ad104",
+        "FOS&shy;104",
+        "F\u200bOS-104",
+        "GEN\u00ad42",
+        "See GEN–42",
+        "GEN—42",
+        "GEN ‑ 42",
+        "G%25E2%2580%258BEN-42",
+        "Li\u2060near",
+        "word\u200bGEN-42",
+        "GEN-42\u200bword",
+        "docs/12345678-1234-1234-1234-123456789abc",
         "doc-12345678-1234-1234-1234-123456789abc.md",
         "attachment-12345678-1234-1234-1234-123456789abc",
         '<a href="/go?to=linear%2Eapp">',
@@ -74,6 +97,40 @@ def test_tracker_forms(text):
     assert contains_tracker({"nested": [None, {"label": text}]})
     assert contains_tracker({text: 1})
     assert not contains_tracker("Fossil inventory 104, curvilinear design")
+
+
+@pytest.mark.parametrize(
+    "locator",
+    [
+        "gen-3",
+        "https://example.invalid/?id=gen-1204",
+        "linear descendant",
+        "Parish register, FOS 104-105",
+        "Baptism Register, fos 104-105",
+        "Parish register, fos-104",
+        "Parish register, fos 104",
+        "Parish register, fos 104-105.pdf",
+        "See tickets, fos 104-105",
+        "Workshop papers, 3 linear.app",
+        "Workshop papers, 3 linear feet, Linear",
+        "Parish register, fos 104-105; GEN_42",
+        "Parish register, fos 104-105; %2546OS-42",
+    ],
+)
+def test_ambiguous_or_mixed_locator_still_blocks(locator):
+    assert contains_tracker({"citations": [{"locator": locator}]})
+
+
+def test_diagnostics_omit_values_ids_and_untrusted_keys():
+    row = {"id": "unreported", "locations": [{"url": "https://example.invalid/GEN_42"}]}
+    doc = {"citations": [{}, row]}
+    assert tracker_finding(doc) == ("tracker reference", "$.citations[1].locations[0].url")
+    row["locations"] = [{"private-key": "FOS-104"}]
+    assert tracker_finding(doc) == ("tracker reference", "$.citations[1].locations[0][field 0]")
+    row["locations"] = [{"private-key-GEN-42": 1}]
+    assert tracker_finding(doc) == ("tracker reference", "$.citations[1].locations[0][key 0]")
+    row["locations"] = [{"url": "https://example.invalid/secret%2525252520folder"}]
+    assert tracker_finding(doc) == ("excessive encoding", "$.citations[1].locations[0].url")
 
 
 def test_compile_rejects_visible_locator_only(tmp_path):
@@ -111,7 +168,10 @@ def test_compile_rejects_visible_locator_only(tmp_path):
     write_record(corpus, page)
     dirty = compile_page()
     assert dirty.returncode == 2 and not output.exists()
-    assert dirty.stderr.strip() == "tracker reference in public reader output"
+    assert (
+        dirty.stderr.strip()
+        == "tracker reference in public reader output at $.citations[0].locator"
+    )
     assert page == next(r for _, r in read_records(corpus) if r["id"] == page["id"])
 
 
@@ -146,8 +206,68 @@ def test_family_only_asset_blocks_paired_compilation(tmp_path, target):
     inputs, _, _ = setup_story(tmp_path, "public")
     add_slip(tmp_path, target)
     records = CorpusValidator().validate(tmp_path / "corpus", tmp_path / "assets")
-    with pytest.raises(ValueError, match="tracker reference in family reader output"):
+    with pytest.raises(ValueError) as error:
         compile_publications(records, inputs=inputs)
+    assert str(error.value) == "tracker reference in family reader output at $.assets[0].label"
+
+
+@pytest.mark.parametrize("locator", ARCHIVAL_LOCATORS)
+def test_archive_citation_and_blocked_redirect(tmp_path, locator, caplog):
+    assert contains_tracker({"citations": [{"transcription": locator}]})
+    assert contains_tracker({"sources": [{"locator": locator}]})
+    inputs, _, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    page = next(r for _, r in read_records(corpus) if r["id"] == rid("citation"))
+    page.update(locator=locator, transcription="FOS-104", transcription_visibility="admin")
+    write_record(corpus, page)
+    slip = add_slip(tmp_path, "Workshop slip")
+    public, family = outputs(tmp_path, inputs, BASELINE)
+
+    class Store:
+        @contextmanager
+        def open(self, audience):
+            self.doc = family if audience == "family" else public
+            yield self
+
+        def get(self, key, categories):
+            return next((r for c in categories for r in self.doc[c] if r["id"] == key), None)
+
+        def source_items(self, key, category):
+            return [r for r in self.doc[category] if r["source_id"] == key]
+
+        def source_claims(self, key):
+            return []
+
+        def has_stories(self):
+            return False
+
+    for approved in (False, True):
+        client = TestClient(
+            create_app(
+                store=Store(), authorize_family=lambda _: approved, asset_url=lambda *_: target
+            ),
+            follow_redirects=False,
+        )
+        for prefix in ("", "/api"):
+            response = client.get(prefix + "/sources/" + page["source_id"])
+            assert response.status_code == 200
+            assert locator in response.text and "FOS-104" not in response.text
+            assert (slip["label"] in response.text) == approved
+        download = "/assets/" + slip["id"]
+        target = "https://example.invalid/slip.txt"
+        response = client.get(download)
+        assert response.status_code == (303 if approved else 404)
+        assert response.headers.get("location") == (target if approved else None)
+        for query, reason in (
+            ("FOS+104", "tracker reference"),
+            ("%2525252520", "excessive encoding"),
+        ):
+            target = f"https://example.invalid/download?q={query}&signature=private"
+            caplog.clear()
+            response = client.get(download)
+            assert response.status_code == 404 and "location" not in response.headers
+            assert "signature" not in response.text and reason not in response.text
+            assert caplog.messages == ([f"Blocked asset redirect: {reason}"] if approved else [])
 
 
 @pytest.mark.parametrize("visibility", ["public", "family"])

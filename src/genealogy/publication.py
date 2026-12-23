@@ -15,7 +15,7 @@ from .policy import content_refs, effective_visibility, superseded_ids
 from .profile_fields import eligible_photos, prune_profile_evidence, select_fields
 from .projection_contract import BASELINE, PROFILES, STORIES
 from .publication_inputs import PublicationInputs
-from .reader_content import contains_tracker
+from .reader_content import tracker_finding
 from .stories import eligible_story, story_references
 
 
@@ -259,8 +259,9 @@ def _compile_publication(
         output["required_capabilities"] = list(PROFILES[profile])
     assert_no_text_leaks(output, forbidden_ids)
     (name_policy or NamePolicy()).scan(output, forbidden_names)
-    if contains_tracker(output):
-        raise ValueError(f"tracker reference in {audience} reader output")
+    if finding := tracker_finding(output):
+        reason, path = finding
+        raise ValueError(f"{reason} in {audience} reader output at {path}")
     return output
 
 

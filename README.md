@@ -30,6 +30,8 @@ The [citation and publication guide](docs/publication.md) covers attribution,
 private provenance and download review. Every compilation checks the finished
 audience projection before returning it. Website CI exercises the gate and
 rendered responses with invented records in `tests/test_reader_content.py`.
+The separate approved-family feedback API still returns an internal issue key
+that its receipt client validates.
 
 ## Browsing people and sources
 
