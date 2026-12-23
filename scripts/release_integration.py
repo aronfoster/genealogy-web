@@ -58,6 +58,7 @@ def replay(
     commit: str,
     *,
     original_trees: dict[str, Doc] | None = None,
+    paths: list[str] | None = None,
 ) -> tuple[str, str]:
     """Use only objects from a trusted complete mirror. Ignore its refs, config and grafts."""
     with TemporaryDirectory() as scratch:
@@ -70,15 +71,15 @@ def replay(
         )
 
         def git(*args: str) -> str:
-            return subprocess.check_output(
+            raw = subprocess.check_output(
                 ["git", *args],
                 cwd=scratch,
                 env=env,
-                text=True,
-                errors="surrogateescape",
                 timeout=120,
                 stderr=subprocess.DEVNULL,
-            ).rstrip("\n")
+            )
+            # Universal newline conversion would alias distinct Git path names.
+            return raw.decode("utf-8", errors="surrogateescape").rstrip("\n")
 
         git("init", "--bare", "--template=", "-q")
         path = str(objects.resolve(strict=True))
@@ -92,6 +93,21 @@ def replay(
             original if parent == base else oid(git("merge-tree", "--write-tree", parent, head))
         )
         require(actual == tree)
+        if paths is not None:
+            # Compare full old/new blob IDs, modes and both rename endpoints.
+            # The reconstructed original tree may exist only in this scratch repo.
+            def delta(start: str, end: str) -> list[str]:
+                return git(
+                    "diff-tree", "--raw", "-r", "-z", "--no-renames", "--no-abbrev", start, end
+                ).split("\0")[:-1]
+
+            rows = delta(base, original)
+            require(rows == delta(parent, actual))
+            for metadata, name in zip(rows[::2], rows[1::2], strict=True):
+                old, new, *_ = metadata.removeprefix(":").split()
+                require({old, new} <= {"000000", "100644", "100755"})
+                name.encode("utf-8", errors="strict")
+                paths.append(name)
         if original_trees is not None:
             # The test commit and even its tree may have disappeared from GitHub.
             # Preserve Git's modes and names for the same workflow_blob walk.
@@ -107,7 +123,15 @@ def replay(
 
 
 def verify_change(
-    api: API, source: Doc, entry: Doc, key: Ed25519PublicKey, prefix: list[str], objects: Path
+    api: API,
+    source: Doc,
+    entry: Doc,
+    key: Ed25519PublicKey,
+    prefix: list[str],
+    objects: Path,
+    *,
+    preview: bool = False,
+    paths: list[str] | None = None,
 ) -> Doc:
     signed = entry["original"]
     key.verify(bytes.fromhex(entry["signature"]), DOMAIN + encode(signed))
@@ -118,18 +142,35 @@ def verify_change(
     require(
         number(pr["number"]) == pull == number(signed["pull"])
         and pr["base"]["ref"] == "main"
+        and pr["base"]["sha"] in (base, parent)
         and identity(pr["base"]["repo"]) == identity(pr["head"]["repo"]) == repo
         and pr["head"]["sha"] == head
-        and pr["merged"] is True
         and pr["merge_commit_sha"] == commit
-        and number(pr["merged_by"]["id"]) == number(source["owner_id"])
-        and pr["merged_by"]["login"] == source["owner"]
         and base in prefix
     )
+    if preview:
+        require(
+            pr["state"] == "open"
+            and pr["draft"] is False
+            and pr["merged"] is False
+            and pr["base"]["sha"] == parent
+        )
+    else:
+        require(
+            pr["merged"] is True
+            and number(pr["merged_by"]["id"]) == number(source["owner_id"])
+            and pr["merged_by"]["login"] == source["owner"]
+        )
     local: dict[str, Doc] = {}
     needs_tree = any(c["event"] == "pull_request" for c in entry["checks"])
     tested, tree = replay(
-        objects, base, head, parent, commit, original_trees=local if needs_tree else None
+        objects,
+        base,
+        head,
+        parent,
+        commit,
+        original_trees=local if needs_tree else None,
+        paths=paths,
     )
     require(merge(api, commit, parent, head) == tree)
     original = dict(pull=pull, repository=repo, base=base, head=head, tree=tested)
@@ -152,7 +193,7 @@ def verify_change(
             repo,
             dict(original, commit=tested),
             c,
-            capture=False,
+            capture=preview,
         )
         for c in checks
     ]
@@ -184,7 +225,7 @@ def run_checks(target: Doc, checks: list[str], execute: Callable[[Doc], Doc]) ->
     return receipts
 
 
-def integrated_history(
+def history_plan(
     api: API,
     revision: Doc,
     source: Doc,
@@ -192,10 +233,10 @@ def integrated_history(
     anchor: Doc,
     objects: Path,
     classify: Callable[[Doc], Route],
-    execute: Callable[[Doc], Doc],
-    final_checks: Callable[[Doc], list[str]],
+    *,
+    inspect_paths: bool = False,
 ) -> Doc:
-    """Recompute the decision under trusted policy. Bind returned evidence before signing."""
+    """Verify a complete source without dispatching work from the read-only reviewer."""
     repo = identity(source)
     require(repo == identity(anchor) == [number(revision["repository_id"]), revision["repository"]])
     require(number(source["owner_id"]) == number(anchor["owner_id"]))
@@ -215,7 +256,10 @@ def integrated_history(
     decisions: list[Doc] = []
     pending: list[list[str]] = []
     for entry in source["merges"]:
-        change = verify_change(api, source, entry, reviewer, prefix, objects)
+        paths: list[str] | None = [] if inspect_paths else None
+        change = verify_change(api, source, entry, reviewer, prefix, objects, paths=paths)
+        if paths is not None:
+            change["paths"] = paths
         route = classify(deepcopy(change))
         if route.within_scope is not True:
             raise ScopeReviewRequired("review affected change")
@@ -272,7 +316,7 @@ def integrated_history(
                 target=target,
                 original_profile=route.original_profile,
                 pushes=verified,
-                equivalents=sorted(route.equivalents.items()),
+                equivalents=[[i, j] for i, j in sorted(route.equivalents.items())],
             )
         )
         pending.append(missing)
@@ -280,15 +324,40 @@ def integrated_history(
     require(prefix[-1] == oid(revision["commit"]))
     if decisions:
         require(decisions[-1]["change"]["tree"] == final["tree"])
-    required_final = final_checks(deepcopy(final))
-    require(bool(required_final))
-    # No candidate work until the entire chain and selected revision have passed.
     check_tip()
-    for decision, missing in zip(decisions, pending, strict=True):
-        decision["integration"] = run_checks(decision["target"], missing, execute)
-    results = run_checks(final, required_final, execute)
+    return dict(policy=policy, accepted=prefix[0], merges=decisions, pending=pending, target=final)
+
+
+def recheck(api: API, source: Doc, final: Doc) -> None:
     for entry in source["merges"]:
         for check in entry["checks"] + entry["pushes"]:
             current(api, check)
-    check_tip()
-    return dict(policy=policy, accepted=prefix[0], merges=decisions, final=results)
+    tip = api("commits/main")
+    require(tip["sha"] == final["commit"] and tip["commit"]["tree"]["sha"] == final["tree"])
+
+
+def execute_plan(plan: Doc, execute: Callable[[Doc], Doc], required_final: list[str]) -> Doc:
+    require(bool(required_final))
+    decisions, pending = plan["merges"], plan["pending"]
+    for decision, missing in zip(decisions, pending, strict=True):
+        decision["integration"] = run_checks(decision["target"], missing, execute)
+    results = run_checks(plan["target"], required_final, execute)
+    return dict(policy=plan["policy"], accepted=plan["accepted"], merges=decisions, final=results)
+
+
+def integrated_history(
+    api: API,
+    revision: Doc,
+    source: Doc,
+    reviewer: Ed25519PublicKey,
+    anchor: Doc,
+    objects: Path,
+    classify: Callable[[Doc], Route],
+    execute: Callable[[Doc], Doc],
+    final_checks: Callable[[Doc], list[str]],
+) -> Doc:
+    """Recompute the decision under trusted policy. Bind returned evidence before signing."""
+    plan = history_plan(api, revision, source, reviewer, anchor, objects, classify)
+    decision = execute_plan(plan, execute, final_checks(deepcopy(plan["target"])))
+    recheck(api, source, plan["target"])
+    return decision

@@ -7,8 +7,17 @@ from pathlib import Path
 import resume_asset_delivery as loader
 
 COMMON = ("operation_files", "release_documents")
+VERIFIER = (
+    *COMMON,
+    "operator_settings",
+    "release_admission",
+    "release_review",
+    "release_integration",
+    "release_qualification",
+)
 ROLES = {
-    "review": (*COMMON, "operator_settings", "release_admission", "release_review"),
+    "review": VERIFIER,
+    "admit": VERIFIER,
     "approve": (*COMMON, "asset_transfer", "release_owner"),
 }
 
@@ -27,8 +36,11 @@ def main() -> None:
         loader.load_tools(args.directory, sources, args.package_sha256, modules=modules)
     except Exception:
         parser.error("Release installation check failed")
-    sys.argv = [modules[-1], *args.arguments]
-    sys.modules[modules[-1]].main()
+    entry = {"review": "release_review", "admit": "release_admission", "approve": "release_owner"}[
+        args.role
+    ]
+    sys.argv = [entry, *args.arguments]
+    sys.modules[entry].main()
 
 
 if __name__ == "__main__":

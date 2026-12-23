@@ -5,12 +5,12 @@ The serving host, candidate checkout, GitHub workflows and PR authors must have
 no access to the signing service or write access to its trust state. The adapter
 uses the installed split registration command, including its normal arguments,
 owner approval, recovery proof, validation, locking and immutable delivery.
-Install the adapter and registration modules on the trusted interpreter's
-import path. Invoke `python -I -m release_admission` for propose and issue.
-Only that entry point may have access to the signing identity. Keep the
+Use the verified `release_tools admit` role below for propose and issue.
+Only its isolated installation may have access to the signing identity. Keep the
 existing separate owner approval command. Enforce that separation outside
 Python before enabling issuance. Installing this script alone changes no
-existing service, key permissions or live policy.
+existing service, key permissions or live policy. This describes the off-host
+split adapter only. The existing site updater follows the repository README.
 
 ## Independent inputs
 
@@ -39,57 +39,77 @@ In both repositories, use **Create a merge commit**. Squash and rebase
 merges cannot supply the two parents this verifier requires. The owner
 can disable those options in repository settings if desired.
 
-**Current command limitation.** Immediately before merging, check whether
-the signed capture still covers the current head, main base, test tree
-and successful attempts. After merging, verify the actual parents and
-tree. The shipped commands require an exact base. A moved base blocks
-verification of that merge and all later changes in the same history,
-including subsequent review preparation. Preserve the original signed
-capture and hold issuance until command integration. Do not rewrite
-history, move the anchor or manufacture replacement evidence.
-
 ### Parallel verification (Packet C revision 7)
 
-Once the commands use the independent verifier, a clean owner merge
-on newer main can pass automatically. Branch movement alone requires
+A clean owner merge on newer main can pass automatically. Branch movement alone requires
 no rebase, repeat review or second merge approval. Keep the reviewed
 head and target unchanged. Conflicts, unexpected edits and material
 interactions outside the approved scope require focused review.
 No approval can waive a failed check or replace missing evidence.
 
-For each source, `release_integration.integrated_history` takes the
-existing history inputs plus the object directory of a complete trusted
-mirror and three installed functions. Use Git 2.38 or newer. Preserve the
+The reviewer and controller share `release_integration.history_plan`.
+The controller checks both plans before executing either. Use Git 2.38
+or newer and a trusted fixed PATH. Preserve the
 v1 payload as `entry.original` and keep the planned push descriptions
 as `entry.original_pushes`. Keep the original checks and signature.
 Supply the actual push attempts separately in `entry.pushes`.
 
-* `classify(change)` must verify current authorization and review scope,
-  inspect the original and actual changes using trusted objects, and
-  return the approved original profile and complete integrated matrix.
-  Reject unknown inputs and stale approvals. Pin the classifier, dependency
-  closure and explicit PR-to-push equivalences in the independent register
-  as `policy_sha256`. Both profiles must be independently accepted. Only
-  classify a push as equivalent when it covers the same required work,
-  including inputs and execution conditions. Original PR checks cover
-  the integrated result directly only with the same parent and identical
-  approved profile. The profile covers every check except run and attempt
-  numbers, which are independently verified against signed evidence.
-* `final_checks(target)` supplies the nonempty set of required final
-  check digests for that exact candidate, including dependency pins.
-* `execute(request)` must use the independent isolated runner. Resolve
-  the requested digest against trusted definitions, verify the exact
-  checkout, run uncovered work and return the exact request, current
-  run and attempt numbers and conclusion. Reuse only authenticated,
-  current evidence for identical inputs. Never run candidate code in
-  the controller, accept a candidate's receipt or give a runner signing
-  access. Never expose private inputs to public workflows.
+Each source in the **independent register** also needs `objects` (absolute
+object directory of a complete trusted mirror), `qualification` and its
+`policy_sha256` (`release_integration.digest(qualification)`). Keep the
+mirror, alternates and register independently protected and current.
+Never derive these settings from the request. The qualification object contains:
 
-Keep the returned decision private. Bind it to the owner-signed request
-and revalidate under the reservation guard before issuance. The caller
-must supply these trusted functions independently of both candidates.
-The library does not install a classifier, provision a runner, enroll an
-installation or change any signing, permission, recovery or deployment gate.
+* `classifier`: `exact-paths-v1`. Pin the implementation in the tool manifest.
+* `dependencies_sha256`: digest of the audited dependency index, including
+  workflow and action dependencies. `final_checks`: a nonempty list of distinct
+  SHA-256 check definitions for the selected candidate, even for unchanged sources.
+* `reviews`: current authorizations keyed by `digest(entry.original)`. Each
+  contains `paths` (all changed files), `dependencies` (complete input paths
+  or directories), `matrix` (approved `checks` and `pushes` without run or
+  attempt IDs) and `equivalents` (list of zero-based PR/push index pairs).
+  Optional `parallel` supplies a separate `matrix` and `equivalents` for
+  integration on a later parent. Approve both profiles independently. Declare
+  equivalence only for identical work, inputs and execution conditions.
+
+The independent authority must resolve all dependencies and material
+interactions, including semantic and cross-source dependencies, before
+listing a review. Omit ambiguous or revoked entries. Empty dependency lists
+assert independence. Git replay compares the complete old/new object IDs,
+modes and names of both changes. Only regular files qualify. Intervening
+writes to reviewed paths or dependencies in either direction stop admission.
+The classifier cannot infer undeclared dependencies. Keep a change blocked
+when this conservative policy cannot establish eligibility.
+
+### Independent execution and binding
+
+Only the controller needs `runner_socket` (protected absolute Unix socket)
+and `runner_uid` (positive Linux peer UID) per source in the register. Use
+a dedicated, authenticated executor isolated from signing and candidate
+writers. The client checks peer credentials before sending one JSON object
+and closing the write side. The service must authenticate its client,
+resolve pinned definitions and exact checkouts, and return one strict JSON
+object followed by EOF within the timeout. See `release_qualification.runner`.
+
+* `operation: execute` requests uncovered work or reuse of current evidence
+  for identical inputs. `operation: current` only reads the latest result.
+  The `request` includes repository, commit, tree, policy and check digest,
+  plus parent and profile for integration or candidate digest for final work.
+  Resolve the candidate from the trusted installation, enrollment, authority
+  and selected sources. Never transfer private inputs to public workflows.
+* Return exactly `request`, `run`, `attempt`, `conclusion`. Only the identical
+  request with positive current IDs and `success` qualifies. A queued,
+  missing or superseded result must never return an older success. The service
+  is an external prerequisite. No local command or candidate receipt fallback
+  exists.
+
+Keep the full `request.admission` private. It contains the enrollment digest,
+candidate digest and both decisions, including original evidence, integrated
+trees, push jobs, equivalences and execution receipts. The controller compares
+the canonical decision again at authorization and in the `sources` guard.
+Retries use current lookups only. A changed decision requires fresh proposal
+and owner approval. Older approvals containing only the enrollment hash fail.
+Preserve immutable sealed records. No seal or enrollment is created here.
 
 ## Recording and verifying a change
 
@@ -107,7 +127,8 @@ installation or change any signing, permission, recovery or deployment gate.
    `accepted_recovery` and both source objects. Each source carries `id`,
    `full_name`, `owner` (login), `owner_id`, `accepted` and ordered `merges`
    from the accepted commit, empty only for an unchanged revision.
-   Each merge has `pull`, `commit`, `signature`, `checks` and `pushes`.
+   Each merge has `pull`, `commit`, `signature`, `original`, `original_pushes`,
+   `checks` and `pushes`.
    The disposable example in tests/test_release_admission.py constructs
    these objects for two consecutive merges per repository.
 3. Propose, review the exact release request and obtain the owner's signature.
@@ -176,7 +197,7 @@ group or other writes. Preserve this order for the manifest.
 
 | Role | Files |
 | --- | --- |
-| review | operation_files.py release_documents.py operator_settings.py release_admission.py release_review.py |
+| review, admit | operation_files.py release_documents.py operator_settings.py release_admission.py release_review.py release_integration.py release_qualification.py |
 | approve | operation_files.py release_documents.py asset_transfer.py release_owner.py |
 
 Derive independent pins from approved reference artifacts, never from
@@ -221,8 +242,9 @@ still independently verify the request, signature, enrollment and evidence.
 
 ## Remaining installation dependencies
 
-* **Isolated controller.** Install release_documents and operation_files
-  alongside release_admission. Propose and issue still import
+* **Isolated controller.** Use the same verified launcher on a separate
+  machine with the `admit` role and the registration arguments after the
+  two digests. Propose and issue still import
   split_registration.Controller and its CLI. Staging (split_staging)
   and registration need candidate, check_split_projection, record_ci,
   publication_process, private_assets, provisioning.core, split_proof,
@@ -231,7 +253,14 @@ still independently verify the request, signature, enrollment and evidence.
   split_issuer for evidence collection and sealing, split_receipts for
   registration and verification, and split_bundle for signed delivery.
   The bundle also imports deploy. Keep all signing access confined to the
-  approved off-host admission process, including during retries.
+  approved off-host admission process, including during retries. Before
+  enabling issuance, independently verify that the installed controller
+  carries the full decision and `authority` in the signed request, calls
+  `authorize` and rechecks `sources` under its reservation guard on the
+  same instance, including reserved retries. A sealed retry must reuse the
+  immutable seal. The adapter cannot distinguish sealed state on its own;
+  calls to `authorize` require current evidence. Keep issuance disabled
+  until the actual controller, service isolation and retry behavior are proven.
 * **Host admin.** split_update receives via split_bundle and checks
   split_receipts, split_policy and split_slots. It still needs backup,
   deploy, provisioning.core and an accepted admin package with canonical
@@ -277,16 +306,22 @@ release_review prepare software request.json --register "$REGISTER" > unsigned.j
 This dry run checks history, the approved route and current PR. The
 reviewer independently checks the exact change and confirms that decoded
 `message_hex` equals `DOMAIN + encode(payload)`. Only the separate review
-authority signs those bytes while the PR remains open. Preserve the signed
-entry privately and put its hex signature in `entry.signature`. Run
+authority signs those bytes while the PR remains open. Preserve the payload
+in `entry.original`, planned pushes in `entry.original_pushes` and hex
+signature in `entry.signature`. Confirm the independent authority has
+included the review and dependency scope in the current register. Run
 `release_review before software request.json --register "$REGISTER"` immediately
-before the separately authorized owner merge. If anything changes, stop
-and refresh the evidence while the PR is still open.
+before the separately authorized owner merge. If main advanced, include
+all intervening entries in `source.merges`, mirror the new test merge
+and update `test_merge` to that current commit. Retain the original
+`base`, `head`, `tree` and signed payload. A changed head needs fresh review.
 
 Add the actual merge as `entry.commit` and fill in push run and attempt
 numbers. Run `release_review after software request.json --register "$REGISTER"`
 while that merge is still main. This verifies the full source chain,
-owner, signed payload, actual parents and tree, and push checks. A later
+owner, signed payload, actual parents and tree, and push checks. The
+read-only result counts uncovered checks as `pending_integration`. Even
+zero pending integrations still requires final candidate checks. A later
 tip requires reconciliation of every intervening entry. Missing signatures
 cannot be supplied retroactively. The command fails closed on incomplete
 run listings (over 100 per workflow, event and SHA), or newer runs other

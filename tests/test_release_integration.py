@@ -1,5 +1,7 @@
 """Synthetic versions of the six parallel merges. No historical approvals are implied."""
 
+import json
+import sys
 from copy import deepcopy
 from dataclasses import replace
 from subprocess import CalledProcessError, check_output
@@ -8,9 +10,18 @@ from types import SimpleNamespace
 import pytest
 import release_admission as admission
 import release_integration as integration
+import test_release_admission as fixtures
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from test_release_admission import repository
+from test_release_admission import (
+    disposable_runner,
+    install_policy,
+    protected,
+    repository,
+)
+
+installed = fixtures.installed
+sample = fixtures.sample
 
 # Each pair gives a change and the tip when it was reviewed. Zero is the anchor.
 WEB = [(10, 0), (13, 0), (12, 0), (11, 10), (14, 11), (17, 14), (16, 14), (15, 14), (9, 15)]
@@ -340,6 +351,34 @@ def test_unexpected_tree_and_conflict(tmp_path):
         integration.replay(objects, base, conflict, parent, forged(conflict))
 
 
+def test_installed_replay_preserves_names_and_rejects_nonregular_changes(tmp_path):
+    case = scenario(tmp_path, WEB[:1])
+    base, parent = case.commits[0], case.commits[10]
+
+    def git(*args):
+        return check_output(["git", "-C", tmp_path, *args], text=True).strip()
+
+    git("switch", "-qc", "names", base)
+    (tmp_path / "path\rname").write_text("example")
+    git("add", "path\rname")
+    git("commit", "-qm", "regular")
+
+    def inspect():
+        head = git("rev-parse", "HEAD")
+        tree = git("merge-tree", "--write-tree", parent, head)
+        merged = git("commit-tree", tree, "-p", parent, "-p", head, "-m", "merge")
+        changed = []
+        integration.replay(tmp_path / ".git/objects", base, head, parent, merged, paths=changed)
+        return changed
+
+    assert inspect() == ["path\rname"]
+    (tmp_path / "alias").symlink_to("path\rname")
+    git("add", "alias")
+    git("commit", "-qm", "link")
+    with pytest.raises(ValueError):
+        inspect()
+
+
 def test_no_dispatch_on_unverified_unchanged_tree(case):
     case.source["merges"] = []
     case.revision.update(commit=case.anchor["commit"], tree="a" * 40)
@@ -393,11 +432,11 @@ def test_stale_policy(case):
         verify(case, [])
 
 
-def test_current_commands_still_reject_parallel(case):
-    with pytest.raises(ValueError):
-        admission.history(
-            case.api.__getitem__, case.revision, case.source, case.key.public_key(), case.anchor
-        )
+def test_missing_installed_policy_rejects_parallel(case):
+    from release_qualification import Qualification
+
+    with pytest.raises(KeyError):
+        Qualification(case.anchor)
 
 
 @pytest.mark.parametrize("wrong_blob", [False, True])
@@ -477,3 +516,311 @@ def test_final_checks_required_before_dispatch(case):
     with pytest.raises(ValueError):
         verify(case, calls, final_checks=lambda _: [])
     assert not calls
+
+
+def parallel_policy(case):
+    install_policy(
+        case.anchor,
+        case.root,
+        case.source["merges"],
+        changed=lambda e: [f"item{e['pull']}", f"side{e['pull']}"],
+    )
+    policy = case.anchor["qualification"]
+    for scope in policy["reviews"].values():
+        scope["equivalents"] = [[0, 0]]
+    case.anchor["policy_sha256"] = integration.digest(policy)
+
+
+def test_installed_parallel_review(case, installed, tmp_path):
+    parallel_policy(case)
+    run, directory, _ = installed("review")
+    register = protected(
+        tmp_path / "register",
+        admission.encode(
+            dict(data=case.anchor, reviewer=case.key.public_key().public_bytes_raw().hex())
+        ),
+    )
+    entry = case.source["merges"].pop()
+    commit = entry.pop("commit")
+    signed = entry["original"]
+    parent = case.commits[10]
+    api = case.api
+    test = check_output(
+        [
+            "git",
+            "-C",
+            case.root,
+            "commit-tree",
+            case.revision["tree"],
+            "-p",
+            parent,
+            "-p",
+            signed["head"],
+            "-m",
+            "new test",
+        ],
+        text=True,
+    ).strip()
+    api["git/commits/" + test] = dict(api["git/commits/" + commit], sha=test)
+    request = dict(
+        source=case.source,
+        entry=entry,
+        test_merge=test,
+        **{k: signed[k] for k in ("base", "head", "tree")},
+    )
+    gh = tmp_path / "gh"
+    gh.write_text(f"""#!{sys.executable} -I
+import json,sys
+assert sys.argv[1:6] == ['api','--hostname','github.com','--method','GET']
+with open('api.json') as f:
+    print(json.dumps(json.load(f)[sys.argv[6].removeprefix('repos/example/template/')]))
+""")
+    gh.chmod(0o700)
+
+    def invoke(mode, **kwargs):
+        protected(tmp_path / "api.json", admission.encode(api))
+        protected(tmp_path / "request", admission.encode(request))
+        return run(mode, "data", "request", "--register", register, **kwargs)
+
+    tip = api["commits/main"]
+    api["commits/main"] = dict(sha=parent, commit=api["git/commits/" + parent])
+    pr = api["pulls/13"]
+    pr.update(state="open", merged=False, merge_commit_sha=test)
+    assert json.loads(invoke("before"))["main"] == parent
+    request["tree"] = case.revision["tree"]
+    invoke("before", success=False)
+    request["tree"] = signed["tree"]
+    api["commits/main"] = tip
+    pr.update(state="closed", merged=True, merge_commit_sha=commit)
+    entry["commit"] = commit
+    assert json.loads(invoke("after"))["pending_integration"] == 1
+    for name in ("release_integration.py", "release_qualification.py"):
+        module = directory / name
+        raw = module.read_bytes()
+        module.write_bytes(b"raise SystemExit(0)")
+        invoke("after", success=False, installation_error=True)
+        module.write_bytes(raw)
+
+
+@pytest.fixture
+def candidate(case, sample):
+    # A records-only candidate: approved software stays at its authenticated anchor.
+    values, owner, _ = sample
+    config, sources, website, _, anchors = deepcopy(values)
+    config["admission"]["software"]["merges"] = []
+    sources["software"] = sources["recovery"]
+    accepted = sources["software"]["commit"]
+    website["commits/main"] = dict(sha=accepted, commit=website["git/commits/" + accepted])
+    config["admission"]["reviewer"] = anchors["reviewer"] = (
+        case.key.public_key().public_bytes_raw().hex()
+    )
+    config["admission"]["data"] = case.source
+    sources["data"] = case.revision
+    parallel_policy(case)
+    anchors["data"] = case.anchor
+    with disposable_runner() as executor:
+        for role in ("software", "data"):
+            anchors[role].update(
+                runner_socket=executor.path, runner_uid=values[-1]["data"]["runner_uid"]
+            )
+        yield SimpleNamespace(
+            values=(config, sources, website, case.api, anchors),
+            owner=owner,
+            executor=executor,
+            authority=dict(predecessor="previous", recovery_issuer="0" * 64),
+        )
+
+
+def test_installed_admission_reserved_retry(candidate, installed, tmp_path):
+    import hashlib
+
+    run, directory, package = installed("admit")
+    sign, _, _ = installed("approve")
+    assert not (directory / "release_owner.py").exists()
+    # Only the external registration API and its fixed register location are
+    # replaced. The installed verifier, Git, owner command and socket are real.
+    (package.parent / "split_registration.py").write_text("""
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+import release_documents
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from genealogy.model import canonical_bytes
+
+config, sources, website, records, anchors = json.loads(Path('inputs').read_bytes())
+release_documents.private_read = lambda path, **kw: canonical_bytes(anchors)
+authority = json.loads(Path('authority').read_bytes())
+
+class Controller:
+    website = staticmethod(website.__getitem__)
+    records = SimpleNamespace(api=records.__getitem__)
+    def sources(self, *args):
+        return dict(sources)
+    def authorize(self, approval, key):
+        key.verify(bytes.fromhex(approval['signature']),
+                   b'genealogy/split-owner-approval/v1\\0' + canonical_bytes(approval['request']))
+        return config
+
+def main():
+    instance = Controller()
+    if sys.argv[1] == 'retry':
+        approval = json.loads(Path('approval').read_bytes())
+        key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(config['owner_key']))
+        instance.authorize(approval, key)
+    result = instance.sources(config, authority, {}, 2)
+    if sys.argv[1] == 'retry':
+        assert result['admission'] == approval['request']['admission']
+    sys.stdout.buffer.write(canonical_bytes(dict(result, authority=authority)))
+""")
+    protected(tmp_path / "inputs", admission.encode(candidate.values))
+    protected(tmp_path / "authority", admission.encode(candidate.authority))
+    proposal = run("propose")
+    decisions = json.loads(proposal)["admission"]["decisions"]
+    assert not decisions["software"]["merges"]
+    assert all(len(d["final"]) == 1 for d in decisions.values())
+    last = decisions["data"]["merges"][-1]
+    assert last["change"]["intervening"] == [last["target"]["parent"]]
+    assert last["equivalents"] == [[0, 0]]
+    (receipt,) = last["integration"]
+    assert (
+        receipt["request"]["tree"] == last["change"]["tree"] != last["change"]["original"]["tree"]
+    )
+    key = protected(tmp_path / "owner", candidate.owner.private_bytes_raw())
+    request = protected(tmp_path / "request", proposal)
+    sign(
+        "--owner-key",
+        key,
+        "--request",
+        request,
+        "--approval",
+        tmp_path / "approval",
+        "--reviewed-sha256",
+        hashlib.sha256(proposal).hexdigest(),
+    )
+    candidate.executor.calls.clear()
+    assert run("retry") == proposal
+    assert all(call["operation"] == "current" for call in candidate.executor.calls)
+    (directory / "release_qualification.py").unlink()
+    run("retry", success=False, installation_error=True)
+
+
+@pytest.mark.parametrize("stage", ["authorize", "reserve"])
+@pytest.mark.parametrize("fault", ["integration", "final", "policy", "push", "owner", "authority"])
+def test_signed_decision_cannot_drift(candidate, stage, fault):
+    config, sources, website, records, anchors = candidate.values
+    authority = candidate.authority
+
+    class Registration:
+        def __init__(self):
+            self.website = website.__getitem__
+            self.records = SimpleNamespace(api=records.__getitem__)
+
+        def sources(self, *args):
+            return deepcopy(sources)
+
+        def authorize(self, approval, key):
+            key.verify(approval["signature"], admission.encode(approval["request"]))
+            return config
+
+    cls = admission.admitted_controller(Registration, lambda: anchors)
+    request = dict(cls().sources(config, authority, {}, 2), authority=authority)
+    instance = cls()
+
+    def authorize():
+        approval = dict(request=request, signature=candidate.owner.sign(admission.encode(request)))
+        instance.authorize(approval, candidate.owner.public_key())
+
+    if stage == "reserve":
+        authorize()
+    if fault in ("integration", "final"):
+        for receipt in candidate.executor.receipts.values():
+            if ("parent" in receipt["request"]) == (fault == "integration"):
+                receipt["attempt"] += 1
+    elif fault == "policy":
+        anchors["data"]["qualification"]["reviews"].clear()
+    elif fault == "push":
+        records["actions/runs/131"]["conclusion"] = "failure"
+    elif fault == "owner":
+        records["pulls/10"]["merged_by"]["id"] += 1
+    elif fault == "authority":
+        authority["epoch"] = 2
+    candidate.executor.calls.clear()
+    with pytest.raises(ValueError):
+        if stage == "authorize":
+            authorize()
+        else:
+            instance.sources(config, authority, {}, 2)
+    assert all(call["operation"] == "current" for call in candidate.executor.calls)
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "scope", "dependency", "reverse", "empty", "untrusted"]
+)
+def test_installed_policy_blocks_before_dispatch(candidate, fault):
+    config, _, _, _, anchors = candidate.values
+    anchor = anchors["data"]
+    policy = anchor["qualification"]
+    earlier, last = policy["reviews"].values()
+    if fault == "missing":
+        policy["reviews"].clear()
+    elif fault == "scope":
+        last["paths"].pop()
+    elif fault == "dependency":
+        last["dependencies"] = ["item10"]
+    elif fault == "reverse":
+        earlier["dependencies"] = ["item13"]
+    elif fault == "empty":
+        policy["final_checks"] = []
+    else:
+        config["admission"]["data"]["qualification"] = deepcopy(policy)
+        del anchor["qualification"]
+    anchor["policy_sha256"] = integration.digest(policy)
+    with pytest.raises((ValueError, KeyError)):
+        fixtures.controller(candidate.values)()
+    assert not candidate.executor.calls
+
+
+def test_approved_parallel_route_runs_added_checks(candidate):
+    config, _, _, _, anchors = candidate.values
+    anchor = anchors["data"]
+    policy = anchor["qualification"]
+    entry = config["admission"]["data"]["merges"][-1]
+    review = policy["reviews"][integration.digest(entry["original"])]
+    matrix = deepcopy(review["matrix"])
+    matrix["checks"].append(dict(matrix["checks"][0], workflow=99))
+    review["parallel"] = dict(matrix=matrix, equivalents=[[0, 0]])
+    anchor["profiles"].append(admission.profile(matrix))
+    anchor["policy_sha256"] = integration.digest(policy)
+    data = json.loads(fixtures.controller(candidate.values)())["admission"]["decisions"]["data"]
+    row = data["merges"][-1]
+    assert row["target"]["profile"] == admission.profile(matrix) != row["original_profile"]
+    assert [r["request"]["check"] for r in row["integration"]] == [
+        integration.digest(c) for c in matrix["checks"][1:]
+    ]
+
+
+@pytest.mark.parametrize("fault", ["register", "superseded", "failed", "wrong-tree", "peer"])
+def test_runner_or_register_changes_during_qualification(candidate, monkeypatch, fault):
+    import release_qualification
+
+    _, _, website, _, anchors = candidate.values
+    original = release_qualification.runner
+
+    def run(anchor, request, *, lookup):
+        if fault == "peer":
+            anchor = dict(anchor, runner_uid=anchor["runner_uid"] + 1)
+        result = original(anchor, request, lookup=lookup)
+        if not lookup and anchor is anchors["data"]:
+            if fault == "register":
+                anchors["predecessor"] = "changed"
+            elif fault == "superseded":
+                website["commits/main"]["sha"] = "0" * 40
+            elif fault == "failed":
+                result["conclusion"] = "failure"
+            elif fault == "wrong-tree":
+                result["request"]["tree"] = "0" * 40
+        return result
+
+    monkeypatch.setattr(release_qualification, "runner", run)
+    with pytest.raises(ValueError):
+        fixtures.controller(candidate.values)()

@@ -71,13 +71,16 @@ def current(api: API, check: Doc) -> None:
 
 
 def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
+    from release_integration import recheck
+    from release_qualification import Qualification
+
     anchor = register[role]
     key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(register["reviewer"]))
     source, entry = request["source"], request["entry"]
-    require(admission.profile(entry) in anchor["profiles"])
     require(bool(entry["pushes"]) and all(c["event"] == "push" for c in entry["pushes"]))
     if mode != "after":
         require(mode in ("prepare", "before") and "commit" not in entry)
+        require(admission.profile(entry) in anchor["profiles"])
     tip = api("commits/main")
     revision = dict(
         repository_id=anchor["id"],
@@ -89,23 +92,21 @@ def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
     if mode == "after":
         require(entry["commit"] == tip["sha"])
         source = dict(source, merges=[*source["merges"], entry])
-    admission.history(api, revision, source, key, anchor)
+    classifier = Qualification(anchor)
+    plan = classifier.plan(api, revision, source, key)
     if mode == "after":
-        require(
-            admission.merge(api, tip["sha"], request["base"], request["head"]) == request["tree"]
-        )
+        payload = entry["original"]
+        result["pending_integration"] = sum(map(len, plan["pending"]))
+    elif mode == "before":
+        # Keep the reviewed tree and signature and check the open PR's current test merge.
+        payload = classifier.preview(api, source, entry, key, request["test_merge"])
     else:
         payload = admission.review_payload(api, source, entry)
         require(payload["base"] == tip["sha"])
-        require(all(payload[k] == oid(request[k]) for k in ("base", "head", "tree")))
         message = DOMAIN + encode(payload)
-        if mode == "before":
-            key.verify(bytes.fromhex(entry["signature"]), message)
-        else:
-            result.update(unsigned=True, payload=payload, message_hex=message.hex())
-    for previous in source["merges"]:
-        for check in previous["checks"] + previous["pushes"]:
-            current(api, check)
+        result.update(unsigned=True, payload=payload, message_hex=message.hex())
+    require(all(payload[k] == oid(request[k]) for k in ("base", "head", "tree")))
+    recheck(api, source, plan["target"])
     if mode != "after":
         for check in entry["checks"]:
             current(api, check)
@@ -122,10 +123,11 @@ def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
             and pr["base"]["sha"] == tip["sha"]
             and pr["merge_commit_sha"] == oid(request["test_merge"])
         )
-        require(
-            admission.merge(api, request["test_merge"], tip["sha"], payload["head"])
-            == payload["tree"]
-        )
+        if mode == "prepare":
+            require(
+                admission.merge(api, request["test_merge"], tip["sha"], payload["head"])
+                == payload["tree"]
+            )
     require(api("commits/main")["sha"] == tip["sha"])
     return result
 
