@@ -250,7 +250,7 @@ def build(root: Path, *, historical: bool) -> None:
     row(
         "consent",
         1,
-        visibility="admin",
+        visibility="unpublished",
         person_id=person["id"],
         decision="grant",
         audience="family",

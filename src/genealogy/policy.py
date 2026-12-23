@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .model import VISIBILITY_RANK
+from .model import VISIBILITY_RANK, content_visibility
 from .stories import review_digest, story_references
 
 NARRATIVE_REF = re.compile(r"\[\[(asn_[0-9a-f-]+)\]\]")
@@ -95,13 +95,13 @@ def effective_visibility(records: list[dict[str, Any]], build_year: int) -> dict
                 )
     result: dict[str, str] = {}
     for r in records:
-        visibility = r["visibility"]
+        visibility = content_visibility(r["visibility"])
         if "story" in r:
             review = r["story"].get("review")
             ceiling = (
                 review["audience"]
                 if review and review["sha256"] == review_digest(r, review["audience"], indexed)
-                else "admin"
+                else "unpublished"
             )
             visibility = min(visibility, ceiling, key=VISIBILITY_RANK.__getitem__)
         refs = set(content_refs(r))

@@ -16,7 +16,12 @@ PREFIXES = {
     "consent": "con",
     "research_question": "rq",
 }
-VISIBILITY_RANK = {"withheld": 0, "admin": 1, "family": 2, "public": 3}
+# Keep the legacy spelling in canonical records: review receipts bind exact evidence.
+VISIBILITY_RANK = {"withheld": 0, "unpublished": 1, "admin": 1, "family": 2, "public": 3}
+
+
+def content_visibility(value: str) -> str:
+    return "unpublished" if value == "admin" else value
 
 
 def canonical_bytes(value: Any) -> bytes:

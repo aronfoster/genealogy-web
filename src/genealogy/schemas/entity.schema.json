@@ -18,6 +18,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -92,6 +93,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -176,6 +178,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -232,6 +235,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -305,6 +309,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -333,6 +338,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -483,6 +489,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -559,6 +566,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -704,6 +712,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -887,6 +896,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -1001,6 +1011,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
@@ -1096,6 +1107,7 @@
           "enum": [
             "public",
             "family",
+            "unpublished",
             "admin",
             "withheld"
           ]
