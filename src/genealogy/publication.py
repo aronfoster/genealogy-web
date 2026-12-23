@@ -15,7 +15,13 @@ from .name_policy import NamePolicy, fold
 from .names import select_name
 from .policy import content_refs, effective_visibility, superseded_ids
 from .profile_fields import permitted_photos, prune_profile_evidence, select_fields
-from .projection_contract import BASELINE, PROFILES, STORIES, validate_story_metadata
+from .projection_contract import (
+    BASELINE,
+    PROFILES,
+    STORIES,
+    metadata_portrait_references,
+    validate_story_metadata,
+)
 from .publication_inputs import PublicationInputs
 from .stories import eligible_story, story_references
 
@@ -88,15 +94,11 @@ def review_story_metadata(
     # Match exact labels and array positions before removing delivery fields.
     inputs.name_policy.assert_all_used(public, family)
     for audience, document in (("public", public), ("family", family)):
-        figure_ids = {
-            figure["asset_id"]
-            for row in document["narratives"]
-            for figure in row.get("story", {}).get("figures", [])
-        }
+        referenced = metadata_portrait_references(document)
         document["assets"] = [
             asset
             for asset in document["assets"]
-            if "portrait_attribution" not in asset or asset["id"] in figure_ids
+            if "portrait_attribution" not in asset or asset["id"] in referenced
         ]
         for page in document["citations"]:
             if "locations" in page:

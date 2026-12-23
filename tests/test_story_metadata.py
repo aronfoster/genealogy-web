@@ -145,6 +145,94 @@ def test_review_rejects_unclosed_graph_and_never_restores_stale_stories(tmp_path
         assert row["id"] not in str(review) and asset["id"] not in str(review)
 
 
+@pytest.mark.parametrize(
+    ("status", "collection", "audience", "cited"),
+    [
+        ("accepted", "assertions", "family", False),
+        ("accepted", "assertions", "family", True),
+        ("candidate", "alternatives", "public", False),
+        ("rejected", "history", "family", False),
+    ],
+)
+def test_review_keeps_portrait_subject_of_visible_interpretation(
+    tmp_path, status, collection, audience, cited
+):
+    inputs, row, asset = setup_story(tmp_path, "public", keep_photo_claim=True)
+    corpus = tmp_path / "corpus"
+    (corpus / "narrative" / f"{row['id']}.json").unlink()
+    claim = identifier("assertion", 642, historical=True)
+    write_record(
+        corpus,
+        dict(
+            schema_version=1,
+            type="assertion",
+            id=claim,
+            visibility=audience,
+            retired=False,
+            assertion_type="source.interpretation",
+            subject_id=asset["id"],
+            value={"raw": "The mark may be a kiln stamp."},
+            origin="researcher_conclusion",
+            reasoning="Compare the mark with the workshop roll.",
+            dependencies=row["assertions"],
+            evidence=[],
+            status=status,
+        ),
+    )
+    if cited:
+        row["visibility"] = audience
+        row["assertions"] = [*row["assertions"], claim]
+        row["body"] += f"\n\nSee the stamp. [[{claim}]]"
+        text = add_text_story(corpus, row, asset)
+
+    full = outputs(tmp_path, inputs, STORIES)
+    descriptor(*full, STORIES, TARGET, inputs.digest)
+    (tmp_path / "assets" / asset["storage_key"]).unlink()
+    reviews = review_story_metadata(corpus, inputs=metadata_inputs(inputs))
+    for review, backed in zip(reviews, full, strict=True):
+        assert review[collection] == backed[collection]
+        assert review["narratives"] == backed["narratives"]
+        assert "profile_photo" not in str(review) and "hosted_copy" not in str(review)
+        if audience == "family" and review["audience"] == "public":
+            assert claim not in str(review) and asset["id"] not in str(review)
+            continue
+        assert any(r["id"] == claim and r["subject_id"] == asset["id"] for r in review[collection])
+        if cited:
+            assert any(r["body"] == text["body"] for r in review["narratives"])
+        photo = next(a for a in review["assets"] if a["id"] == asset["id"])
+        assert photo["portrait_attribution"] == asset["portrait"]["attribution"]
+        assert not photo["bytes_available"] and "sha256" not in photo
+        with pytest.raises(ValueError, match="invalid portrait asset"):
+            validate_output(
+                {k: v for k, v in review.items() if k != "verification"},
+                review["audience"],
+                STORIES,
+            )
+        review["assets"].remove(photo)
+        with pytest.raises(ValueError, match="unclosed projection reference"):
+            validate_story_metadata(review, review["audience"])
+
+    # An interpretation cannot keep a withdrawn portrait eligible.
+    grant = identifier("consent", 601, historical=True)
+    record = json.loads((corpus / "consent" / f"{grant}.json").read_bytes())
+    write_record(corpus, {**record, "decision": "withdraw"})
+    if cited:
+        with pytest.raises(ValueError, match="story metadata coverage"):
+            review_story_metadata(corpus, inputs=metadata_inputs(inputs))
+    else:
+        for review in review_story_metadata(corpus, inputs=metadata_inputs(inputs)):
+            assert claim not in str(review) and asset["id"] not in str(review)
+
+
+def test_review_rejects_unreferenced_portrait_metadata(tmp_path):
+    inputs, _, asset = setup_story(tmp_path, "public")
+    public, _ = review_story_metadata(tmp_path / "corpus", inputs=metadata_inputs(inputs))
+    photo = next(a for a in public["assets"] if a["id"] == asset["id"])
+    public["assets"].append({**photo, "id": identifier("asset", 642, historical=True)})
+    with pytest.raises(ValueError, match="unreferenced portrait"):
+        validate_story_metadata(public, "public")
+
+
 def test_review_scans_illustrated_text_for_restricted_references(tmp_path):
     inputs, row, _ = setup_story(tmp_path, "public")
     corpus = tmp_path / "corpus"
@@ -185,15 +273,29 @@ def test_profile_only_page_requires_independent_active_profile_evidence(tmp_path
         review_story_metadata(corpus, inputs=metadata_inputs(inputs))
 
 
-def test_hosted_label_policy_applies_at_exact_path_before_redaction(tmp_path):
-    inputs, row, _ = setup_story(tmp_path, "family")
+@pytest.mark.parametrize("target", ["hosted", "external", "profile"])
+def test_label_policy_applies_at_exact_path_before_redaction(tmp_path, target):
+    inputs, row, asset = setup_story(tmp_path, "family", keep_photo_claim=target == "profile")
     corpus = tmp_path / "corpus"
     cid = row["story"]["figures"][0]["citation_id"]
     page = json.loads((corpus / "citation" / f"{cid}.json").read_bytes())
-    page["locations"][0]["label"] = "Velmora illustration"
-    write_record(corpus, page)
-    approve(row, "family", corpus)
-    write_record(corpus, row)
+    label = "Velmora illustration"
+    if target == "profile":
+        (corpus / "narrative" / f"{row['id']}.json").unlink()
+        write_record(corpus, {**asset, "label": label})
+        collection, record_id, path = "assets", asset["id"], ["label"]
+        unused_path = ["portrait_attribution"]
+    else:
+        if target == "external":
+            page["locations"].append({"kind": "external_original", "label": label})
+        else:
+            page["locations"][0]["label"] = label
+        write_record(corpus, page)
+        approve(row, "family", corpus)
+        write_record(corpus, row)
+        index = 1 if target == "external" else 0
+        collection, record_id, path = "citations", cid, ["locations", index, "label"]
+        unused_path = ["locations", 1 - index, "label"]
     write_record(
         corpus,
         dict(
@@ -209,10 +311,10 @@ def test_hosted_label_policy_applies_at_exact_path_before_redaction(tmp_path):
     )
     occurrence = dict(
         audience="family",
-        collection="citations",
-        record_id=cid,
-        path=["locations", 0, "label"],
-        value="Velmora illustration",
+        collection=collection,
+        record_id=record_id,
+        path=path,
+        value=label,
         names=["Velmora"],
     )
 
@@ -227,8 +329,13 @@ def test_hosted_label_policy_applies_at_exact_path_before_redaction(tmp_path):
     public, family = review_story_metadata(corpus, inputs=reviewed)
     assert family["narratives"] == full[1]["narratives"]
     assert "hosted_copy" not in str(family) and cid not in str(public)
+    if target == "external":
+        citation = next(c for c in family["citations"] if c["id"] == cid)
+        assert citation["locations"] == [page["locations"][1]]
+    elif target == "profile":
+        assert asset["id"] not in str(family)
     with pytest.raises(ValueError, match="publication text leak"):
         review_story_metadata(corpus, inputs=policy())
-    unused = {**occurrence, "path": ["locations", 1, "label"]}
+    unused = {**occurrence, "path": unused_path}
     with pytest.raises(ValueError, match="unused name policy"):
         review_story_metadata(corpus, inputs=policy(occurrence, unused))

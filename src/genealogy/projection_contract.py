@@ -72,6 +72,21 @@ def validate_output(doc: dict[str, Any], audience: str, profile: str) -> None:
     _validate_graph(doc, audience, profile, metadata_only=False)
 
 
+def metadata_portrait_references(doc: dict[str, Any]) -> set[str]:
+    """Only figure and interpretation references survive profile and delivery redaction."""
+    return {
+        figure["asset_id"]
+        for row in doc["narratives"]
+        for figure in row.get("story", {}).get("figures", [])
+    } | {
+        claim["subject_id"]
+        for collection in ("assertions", "alternatives", "history")
+        for claim in doc[collection]
+        if claim["assertion_type"] == "source.interpretation"
+        and claim["subject_id"].startswith("ast_")
+    }
+
+
 def validate_story_metadata(doc: dict[str, Any], audience: str) -> None:
     """Review documents are deliberately incompatible with the serving envelope."""
     if doc.get("verification") != "metadata":
@@ -84,6 +99,12 @@ def validate_story_metadata(doc: dict[str, Any], audience: str) -> None:
         for loc in citation.get("locations", [])
     ):
         raise ValueError("asset delivery in story metadata review")
+    referenced = metadata_portrait_references(graph)
+    if any(
+        "portrait_attribution" in asset and asset["id"] not in referenced
+        for asset in graph["assets"]
+    ):
+        raise ValueError("unreferenced portrait in story metadata review")
 
 
 def _validate_graph(

@@ -195,14 +195,22 @@ also report stale and ineligible story counts for each audience. Keep the detail
 
 For a private review without media, call `genealogy.publication.review_story_metadata(corpus,
 inputs=inputs)` with `private-metadata` inputs. It checks the complete story set for each
-audience and returns public and family documents marked `verification: metadata`. Active
-profile evidence can support a shared citation. The reviewer checks exact name occurrences
-before removing hosted locations and profile photos. Independently verify both audiences
-against the same records, including those original locations and their positions when
-checking name policy. Figures retain their markers,
-captions, credits and citations. All assets are unavailable, with no hashes, hosted copies
-or profile photos. These documents cannot produce a serving descriptor. Separately validate
-the protected bytes and independently check both full projections before accepting any images.
+audience and returns public and family documents marked `verification: metadata`. If an
+expected story loses a required dependency, the entire review fails. For example, withdrawing
+photo permission can withhold a story from serving and fail review. Apply withdrawals
+immediately, independently of review success.
+
+Active profile evidence can support a shared citation. The review keeps a portrait row only
+if a story figure uses it or a visible `source.interpretation` names it as its subject,
+including alternatives and history. Figures retain their markers, captions, credits and
+citations. All assets are unavailable, with no hashes, hosted copies or profile photos.
+
+The reviewer checks exact name occurrences before redaction. Independently check both
+audiences against the same records, including eligible citation locations at their original
+positions and the labels and attributions of removed portrait rows. The returned documents
+alone cannot establish name policy compliance or produce a serving descriptor. Separately
+validate the protected bytes and independently check both full projections before accepting
+any images.
 
 The digest detects edits to the story, referenced claims, cited pages, source records and figure assets.
 It records the reviewed revision. Computing it is an editorial step after permission
