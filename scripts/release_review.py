@@ -35,8 +35,8 @@ def notice(api: API, run: Doc, check: Doc, original: Doc, anchor: Doc) -> None:
     """REST omits the edit fields and executed workflow blob. Require an authenticated capture."""
     from release_integration import digest
 
-    policy = anchor["qualification"]
-    require(digest(policy) == anchor["policy_sha256"])
+    policy = anchor.get("qualification", {})
+    require(bool(policy) and digest(policy) == anchor["policy_sha256"])
     run_id, attempt = number(run["id"]), number(run["run_attempt"])
     evidence = policy.get("notices", {}).get(str(run_id))
     require(bool(evidence))
