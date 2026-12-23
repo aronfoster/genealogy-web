@@ -242,6 +242,74 @@ try {
       fullPage: true,
     });
   }
+
+  await page.setViewportSize({ width: 1280, height: 1000 });
+  await page.goto(base + "/indicator-review");
+  for (const [name, copy] of [
+    [
+      "Living",
+      "Reported living as of 2026-03-17. Review this report by 2028-04-23.",
+    ],
+    [
+      "Presumed deceased",
+      "Evidence places the birth before 1916. No death record or date is available here.",
+    ],
+  ]) {
+    const summary = page.getByRole("button", { name, exact: true }).first();
+    await summary.click();
+    assert.equal(
+      await summary.locator("..").locator(".indicator-panel p").innerText(),
+      copy,
+    );
+  }
+
+  const childhood = page.getByRole("button", {
+    name: "Died in childhood",
+    exact: true,
+  });
+  await childhood.click();
+  const childhoodPanel = childhood.locator("..").locator(".indicator-panel");
+  await childhoodPanel.locator("p").dblclick();
+  assert(
+    await childhoodPanel.isVisible(),
+    "Mouse press on explanation text leaves it open",
+  );
+  assert(
+    await page.evaluate(() => window.getSelection().toString().length > 0),
+  );
+  const neighbor = page.getByRole("button", {
+    name: "Enslaved person",
+    exact: true,
+  });
+  await neighbor.hover();
+  const neighborTooltip = neighbor.locator(".indicator-tooltip");
+  assert(
+    await neighborTooltip.isVisible(),
+    "Another icon still has hover help",
+  );
+  assert(
+    await childhoodPanel.isVisible(),
+    "Hovering another icon leaves the open explanation in place",
+  );
+  assert(
+    (await neighborTooltip.boundingBox()).y <
+      (await childhoodPanel.boundingBox()).y,
+  );
+
+  const evidenceLink = childhoodPanel.getByRole("link", {
+    name: "Supporting evidence",
+  });
+  const evidenceUrl = new URL(await evidenceLink.getAttribute("href"), base)
+    .href;
+  await page.route(evidenceUrl, (route) =>
+    route.fulfill({ body: "Synthetic evidence destination" }),
+  );
+  await Promise.all([page.waitForURL(evidenceUrl), evidenceLink.click()]);
+  assert.match(
+    await page.locator("body").innerText(),
+    /Synthetic evidence destination/,
+  );
+
   const touchContext = await browser.newContext({
     viewport: { width: 320, height: 900 },
     hasTouch: true,
@@ -256,6 +324,11 @@ try {
   assert.match(
     await touchPanel.innerText(),
     /including spouses and adopted children/,
+  );
+  await touchPanel.locator("p").tap();
+  assert(
+    await touchPanel.isVisible(),
+    "Touching explanation text leaves it open",
   );
   await screenshot(touch, {
     path: "test-results/person-indicators/touch-explanation.png",

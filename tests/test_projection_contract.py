@@ -296,7 +296,7 @@ def expected_profile_with_new_indicators(released: bytes, person: str) -> bytes:
             '<details class="indicator-explanation">\n'
             f'  <summary role="button" aria-label="{label}">{new_icon}'
             f'<span class="indicator-tooltip" aria-hidden="true">{label}</span></summary>\n'
-            '  <div class="indicator-panel">\n'
+            '  <div class="indicator-panel" tabindex="-1">\n'
             f'    <strong aria-hidden="true">{label}</strong>\n'
             f"    <p>{description}</p>"
             + (f"\n    {link}" if link else "")
