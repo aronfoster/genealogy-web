@@ -19,6 +19,38 @@ from genealogy.validation import CorpusValidator
 from genealogy.web.app import create_app
 from genealogy.web.repository import PostgresStore
 
+TRACKER_TARGETS = (
+    "linear_export.pdf",
+    "notes_LINEAR.pdf",
+    "doc_12345678-1234-1234-1234-123456789abc.md",
+    "attachment_12345678-1234-1234-1234-123456789abc",
+    "go?to=https%253A%252F%252F%256C%2569%256E%2565%2561%2572.app",
+    "FOS%26%2345%3B104",
+    "ＦＯＳ-104",
+    "Ｌｉｎｅａｒ",
+    "https://example.youtrack.cloud/issue/OTHER-42",
+    "GEN-42",
+)
+
+
+@pytest.mark.parametrize("target", TRACKER_TARGETS)
+def test_encoded_header_pairs(target):
+    assert contains_tracker([("location", target)])
+
+
+def test_unrelated_terms_and_identifiers():
+    assert not contains_tracker(
+        (
+            "Gen. 42, Gen 42, Gen42, generation-42",
+            "progen-42",
+            "Genealogy",
+            "collinear",
+            "https://example.org/folio/12345678-1234-1234-1234-123456789abc",
+        )
+    )
+    assert not contains_tracker("https://example.org/notes%2520folder")
+    assert contains_tracker("https://example.org/notes%2525252520folder")
+
 
 @pytest.mark.parametrize(
     "text",
@@ -109,9 +141,10 @@ def add_slip(root, label, visibility="family"):
     return slip
 
 
-def test_family_only_asset_blocks_paired_compilation(tmp_path):
+@pytest.mark.parametrize("target", ("Scan FOS104", *TRACKER_TARGETS))
+def test_family_only_asset_blocks_paired_compilation(tmp_path, target):
     inputs, _, _ = setup_story(tmp_path, "public")
-    add_slip(tmp_path, "Scan FOS104")
+    add_slip(tmp_path, target)
     records = CorpusValidator().validate(tmp_path / "corpus", tmp_path / "assets")
     with pytest.raises(ValueError, match="tracker reference in family reader output"):
         compile_publications(records, inputs=inputs)
@@ -122,6 +155,9 @@ def test_reader_surfaces(tmp_path, database, visibility):
     inputs, story, image = setup_story(tmp_path, "public")
     corpus = tmp_path / "corpus"
     rows = {r["id"]: r for _, r in read_records(corpus)}
+    page = rows[rid("citation")]
+    page["transcription"] = "Workshop reading: Ｇｅｎ． 42 [uncertain]"
+    write_record(corpus, page)
     slip = add_slip(tmp_path, "Workshop slip", visibility)
     admin, dsns = database
     public, family = stage(tmp_path, inputs, admin, STORIES)
@@ -142,13 +178,15 @@ def test_reader_surfaces(tmp_path, database, visibility):
         def read(path, status=200):
             response = client.get(path)
             assert response.status_code == status, path
-            assert not contains_tracker(dict(response.headers)), path
+            assert not contains_tracker(response.headers.multi_items()), path
             body = response.json() if path.startswith("/api/") else response.text
             assert not contains_tracker(body), path
             return response
 
-        for path in ("/", "/about", "/access", "/stories"):
+        for path in ("/", "/about", "/access", "/stories", "/robots.txt"):
             read(path)
+        assert read("/me", 303).headers["location"] == "/access"
+        read("/sitemap.xml", 404)
         read("/missing", 404)
         letter = read("/stories/" + story["id"]).text
         assert "We lifted the wet ledger together." in letter
@@ -158,6 +196,7 @@ def test_reader_surfaces(tmp_path, database, visibility):
                 "/people?scope=all",
                 "/sources?q=Kilnglass",
                 "/people/" + rid("person"),
+                "/family/" + rid("person"),
                 "/assertions/" + story["assertions"][0],
                 "/records/" + rid("persona"),
             ):
@@ -169,13 +208,21 @@ def test_reader_surfaces(tmp_path, database, visibility):
             assert rows[rid("citation")]["transcription"] in source
             assert (slip["label"] in source) == visible
         scope = "family" if approved else "public"
-        photo = client.get(f"/portraits/{scope}/{image['id']}")
-        assert photo.status_code == 200 and photo.content == png()
-        assert not contains_tracker(dict(photo.headers))
+        for suffix in ("", "/thumbnail"):
+            photo = client.get(f"/portraits/{scope}/{image['id']}{suffix}")
+            assert photo.status_code == 200 and photo.content.startswith(b"\x89PNG")
+            if not suffix:
+                assert photo.content == png()
+            assert not contains_tracker(photo.headers.multi_items())
         download = "/assets/" + slip["id"]
         redirect = read(download, 303 if visible else 404)
         if visible:
             assert redirect.headers["location"] == target
             assert not contains_tracker((tmp_path / "assets" / slip["storage_key"]).read_text())
-            target = "https://linear.app/attachment/file"
-            assert "location" not in read(download, 404).headers
+            for candidate in ("https://linear.app/attachment/file", *TRACKER_TARGETS):
+                target = (
+                    candidate
+                    if candidate.startswith("https:")
+                    else "https://example.invalid/" + candidate
+                )
+                assert "location" not in read(download, 404).headers
