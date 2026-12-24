@@ -565,23 +565,26 @@ section {
 .indicator-explanation summary { min-height:0; color:inherit; display:flex; align-items:center; justify-content:center; width:36px; height:36px; padding:0; cursor:pointer; border-radius:4px; list-style:none; }
 .indicator-explanation summary::-webkit-details-marker { display:none; }
 .indicator-explanation summary:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
-.indicator-tooltip { display:none; position:absolute; z-index:20; top:100%; left:0; width:230px; max-width:calc(100vw - 48px); padding:.7rem; background:var(--surface, #fffdf8); color:var(--ink); border:1px solid currentColor; border-radius:4px; box-shadow:0 3px 8px #0002; font-size:.85rem; font-weight:400; line-height:1.45; }
-.indicator-tooltip p { margin:.35rem 0; }
-.indicator-explanation[open] > .indicator-tooltip { display:block; }
-/* Native details supplies touch/keyboard state; the description is linked even closed. */
-.indicator-explanation:focus-within > .indicator-tooltip { display:block; }
-@media (hover:hover) { .indicator-explanation:hover > .indicator-tooltip { display:block; } }
+.indicator-tooltip, .indicator-panel { display:none; position:absolute; z-index:20; top:calc(100% - 1px); left:0; width:230px; max-width:100%; padding:.7rem; background:var(--surface, #fffdf8); color:var(--ink); border:1px solid currentColor; border-radius:4px; box-shadow:0 3px 8px #0002; font-size:.85rem; font-weight:400; line-height:1.45; }
+.indicator-panel { z-index:21; }
+.indicator-panel p { margin:.35rem 0; }
+.indicator-explanation[open] > .indicator-panel { display:block; }
+.indicator-explanation:not([open], .indicator-dismissed) summary:focus-visible .indicator-tooltip { display:block; }
+@media (hover:hover) {
+  .indicator-explanation:not([open], .indicator-dismissed) summary:hover .indicator-tooltip { display:block; }
+  .person-indicators:has(.indicator-explanation:not([open], .indicator-dismissed) summary:hover) summary:not(:hover) .indicator-tooltip { display:none; }
+}
+/* Keep neighboring hover and focus labels clear of an explanation the reader opened. */
+.person-indicators:has(.indicator-explanation[open]) .indicator-tooltip { top:auto; bottom:calc(100% - 1px); }
 .indicator-legend { list-style:none; padding:0; }
 .indicator-legend li { display:flex; align-items:flex-start; gap:.7rem; margin:.8rem 0; }
 @media (forced-colors: active) {
-  .person-membership, .indicator-tooltip { border-color:CanvasText; }
-  .indicator-tooltip { background:Canvas; color:CanvasText; }
+  .person-membership, .indicator-tooltip, .indicator-panel { border-color:CanvasText; }
+  .indicator-tooltip, .indicator-panel { background:Canvas; color:CanvasText; }
 }
 @media (max-width:600px) {
   .indicator-explanation summary { width:40px; height:40px; }
 }
-.indicator-explanation::details-content { content-visibility:visible; }
-.indicator-explanation.indicator-dismissed > .indicator-tooltip { display:none; }
 
 /* Family suggestions retain the archive's typography and native controls. */
 .site-menu nav .feedback-menu-link {

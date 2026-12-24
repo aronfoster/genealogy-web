@@ -41,6 +41,7 @@
 /* Delegated handlers also cover cards appended by infinite scrolling. */
 (() => {
   const disclosures = () => document.querySelectorAll(".indicator-explanation");
+  let selectionPanel = null;
   const closeOthers = (keep) => {
     for (const detail of disclosures()) {
       if (detail !== keep) detail.open = false;
@@ -50,13 +51,28 @@
     if (event.key !== "Escape") return;
     const detail = event.target.closest?.(".indicator-explanation");
     closeOthers(null);
-    for (const item of disclosures()) item.classList.add("indicator-dismissed");
     if (detail) {
       detail.querySelector("summary").focus({ preventScroll: true });
     }
+    for (const item of disclosures()) item.classList.add("indicator-dismissed");
+  });
+  document.addEventListener("pointerdown", (event) => {
+    selectionPanel = event.target.closest?.(".indicator-panel");
   });
   document.addEventListener("click", (event) => {
     const detail = event.target.closest?.(".indicator-explanation");
+    const startedInPanel = selectionPanel;
+    selectionPanel = null;
+    // A selection released outside the panel can dispatch a click on its ancestor.
+    if (!detail && event.detail && startedInPanel) {
+      const selection = window.getSelection();
+      if (
+        selection?.isCollapsed === false &&
+        startedInPanel.contains(selection.anchorNode)
+      ) {
+        return;
+      }
+    }
     closeOthers(detail);
     if (detail) {
       const closing = detail.open && event.target.closest("summary");
@@ -64,7 +80,9 @@
     }
   });
   document.addEventListener("focusin", (event) => {
-    closeOthers(event.target.closest?.(".indicator-explanation"));
+    const detail = event.target.closest?.(".indicator-explanation");
+    closeOthers(detail);
+    detail?.classList.remove("indicator-dismissed");
   });
   document.addEventListener("focusout", (event) => {
     const detail = event.target.closest?.(".indicator-explanation");
@@ -77,7 +95,6 @@
     const detail = event.target.closest?.(".indicator-explanation");
     if (detail && !detail.contains(event.relatedTarget)) {
       detail.classList.remove("indicator-dismissed");
-      closeOthers(detail);
     }
   });
 })();

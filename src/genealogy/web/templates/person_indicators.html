@@ -1,29 +1,73 @@
 {# One artwork source for browse/profile presentation and future graph details. #}
+{% set labels = {
+  'family-tree': 'Family tree',
+  'family-possible': 'Possible family connection',
+  'deceased': 'Deceased',
+  'presumed-deceased': 'Presumed deceased',
+  'living': 'Living',
+  'slave': 'Slave',
+  'male': 'Male',
+  'female': 'Female',
+} %}
+{% set help = {
+  'family-tree': 'An established family connection, including spouses and adopted children.',
+  'family-possible': 'The evidence suggests a family connection that is still unconfirmed.',
+  'deceased': 'Records document the death. The date may still be disputed.',
+  'slave': 'Records document this person’s enslavement.',
+} %}
 {% macro icon(name) -%}
 <span class="person-icon" aria-hidden="true">{% include 'icons/' ~ name ~ '.svg' %}</span>
 {%- endmacro %}
-{% macro explanation(item, person_id, key) -%}
-<details class="indicator-explanation"><summary role="button" aria-label="{{ item.label }}" {% if item.detail %}aria-describedby="indicator-{{ person_id }}-{{ key }}"{% endif %}>{{ icon(item.icon) }}</summary><div class="indicator-tooltip"><strong>{{ item.label }}</strong>{% if item.detail %}<p id="indicator-{{ person_id }}-{{ key }}">{{ item.detail }}</p>{% endif %}{% if item.assertion_ids %}<a href="/assertions/{{ item.assertion_ids[0] }}">Supporting evidence</a>{% endif %}</div></details>
+{% macro explanation(item) -%}
+{# Prefer status and basis. Where the legacy projection only carries text, adapt it here without changing the API. #}
+{%- set label = labels.get(item.icon, item.label) %}
+{%- set detail = help.get(item.icon, item.detail) %}
+{%- if item.icon in ['male', 'female'] %}
+  {%- if item.basis == 'inferred' %}
+    {%- set label = label ~ ' (inferred from name)' %}
+  {%- else %}
+    {%- set detail = 'The cited evidence records this person’s sex.' %}
+  {%- endif %}
+{%- elif item.icon == 'living' %}
+  {%- set detail = detail | replace('; revalidate by ', '. This report is due for review by ') %}
+{%- elif item.icon == 'presumed-deceased' %}
+  {%- set detail = detail
+    | replace('Accepted historical birth bound is before ', 'Evidence places the birth before ')
+    | replace('; no direct death record. This inference supplies neither a death date nor publication permission.',
+              '. No death record or date is available here.') %}
+{%- elif item.icon == 'child' and item.label == 'Died in infancy' %}
+  {%- set detail = 'The evidence describes infancy, or the recorded dates place death before age one.' %}
+{%- elif item.icon == 'child' and item.label == 'Died as a child' %}
+  {%- set label = 'Died in childhood' %}
+  {%- set detail = 'The evidence describes childhood, or the recorded dates place death before age 18.' %}
+{%- endif -%}
+<details class="indicator-explanation">
+  <summary role="button" aria-label="{{ label }}">{{ icon(item.icon) }}<span class="indicator-tooltip" aria-hidden="true">{{ label }}</span></summary>
+  <div class="indicator-panel" tabindex="-1">
+    <strong aria-hidden="true">{{ label }}</strong>{% if detail %}
+    <p>{{ detail }}</p>{% endif %}{% if item.assertion_ids %}
+    <a href="{{ record_url('assertions', item.assertion_ids[0]) }}">{{ 'Record used for this inference' if item.basis == 'inferred' else 'Supporting evidence' }}</a>{% endif %}
+  </div>
+</details>
 {%- endmacro %}
 {% macro indicators(p) %}
 <div class="person-indicators">
-{% if p.membership and p.membership.icon %}<div class="person-membership membership-{{ p.membership.scope }}">{{ explanation(p.membership, p.id, 'membership') }}</div>{% endif %}
-{% if p.attributes %}<ul class="person-attributes" aria-label="Personal attributes">{% for attribute in p.attributes %}<li>{{ explanation(attribute, p.id, attribute.icon) }}</li>{% endfor %}</ul>{% endif %}
+{% if p.membership and p.membership.icon %}<div class="person-membership membership-{{ p.membership.scope }}">{{ explanation(p.membership) }}</div>{% endif %}
+{% if p.attributes %}<ul class="person-attributes" aria-label="Personal attributes">{% for attribute in p.attributes %}<li>{{ explanation(attribute) }}</li>{% endfor %}</ul>{% endif %}
 </div>
 {% endmacro %}
 {% macro legend() %}
 <section id="person-indicators" aria-labelledby="indicators-heading"><h2 id="indicators-heading">Reading person cards</h2>
-<p>Tap or press Enter on an icon for its explanation and evidence. Hover or keyboard focus also shows its meaning. Membership appears first. Personal attributes are separate and appear only when supported by the records available to you.</p>
+<p>Hover or focus to read an icon’s label. Tap it or press Enter to learn more and see any evidence link.</p>
 <ul class="indicator-legend">
-<li>{{ icon('family-tree') }}<span><strong>In the family tree:</strong> an established family connection, including spouses and adopted children.</span></li>
-<li>{{ icon('family-possible') }}<span><strong>Possible family connection:</strong> a connection that remains unresolved.</span></li>
-<li><span><strong>Other person in records:</strong> no established family connection. This does not mean the person is proved unrelated.</span></li>
-<li>{{ icon('deceased') }}<span><strong>Deceased:</strong> a current accepted death claim or conflicting accounts of when the death occurred.</span></li>
-<li>{{ icon('presumed-deceased') }}<span><strong>Presumed deceased:</strong> accepted historical birth evidence places the person more than 110 years before the pinned reference year; no direct death record.</span></li>
-<li>{{ icon('child') }}<span><strong>Child:</strong> documented childhood. On a deceased person's card, the label refers to childhood at death.</span></li>
-<li>{{ icon('slave') }}<span><strong>Slave:</strong> a supported enslavement record, independent of family membership.</span></li>
-<li>{{ icon('male') }}{{ icon('female') }}<span><strong>Male / Female:</strong> documented when explicitly sourced, or labeled as inferred from high-confidence historical first-name usage. Statistical name usage is not proof of sex or gender identity.</span></li>
-<li>{{ icon('living') }}<span><strong>Living:</strong> dated evidence of being living with a revalidation deadline. Neither missing death records nor publication permission establish living status.</span></li>
-</ul><p>Missing icons mean an attribute is not established here. No adult icon is used. Unknown ages and life status remain unknown.</p>
+{% for name in ['family-tree', 'family-possible', 'slave', 'deceased'] %}
+<li>{{ icon(name) }}<span><strong>{{ labels[name] }}:</strong> {{ help[name] }}</span></li>
+{% endfor %}
+<li>{{ icon('presumed-deceased') }}<span><strong>{{ labels['presumed-deceased'] }}:</strong> Birth evidence places the person more than 110 years before the archive’s reference year. The death date remains unknown.</span></li>
+<li>{{ icon('living') }}<span><strong>{{ labels['living'] }}:</strong> The person was reported living on a recorded date. The report has a review deadline.</span></li>
+<li>{{ icon('child') }}<span><strong>Child:</strong> A person reported living and known to be under 18 through the reference year. The same icon is labeled <strong>Died in childhood</strong> or <strong>Died in infancy</strong> when it describes age at death.</span></li>
+<li>{{ icon('male') }}{{ icon('female') }}<span><strong>{{ labels['male'] }} / {{ labels['female'] }}:</strong> The records state the person’s sex unless the label says <strong>inferred from name</strong>. That label reflects historical first-name usage, which cannot establish an individual’s sex or gender identity.</span></li>
+</ul>
+<p>A card without a family symbol has no established or possible family connection shown here. Other symbols depend on the evidence available to you; there is no symbol for adults or unknown status.</p>
 </section>
 {% endmacro %}

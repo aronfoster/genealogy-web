@@ -2,9 +2,9 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{ title }} · {{ site_name }}</title><meta name="description" content="Family history, its records, and the questions still being resolved.">
 {% if icon_version|default(false) %}<link rel="icon" href="/static/favicon-32.png?v={{ icon_version }}" type="image/png" sizes="32x32">
-{% endif %}{# Non-listing HTML must match the released profile byte for byte. -#}
-<link rel="stylesheet" href="/static/site.css?v={{ 11 if view in ['home','people','sources'] else 10 }}">
-{% if not static_error %}<script src="/static/navigation.js?v=4" defer></script>{% endif %}
+{% endif -%}
+<link rel="stylesheet" href="/static/site.css?v=13">
+{% if not static_error %}<script src="/static/navigation.js?v=6" defer></script>{% endif %}
 {% if family_access %}<script src="/static/family-session.js?v=4" defer></script>{% endif %}
 {% block scripts %}{% endblock %}</head>
 <body{% if family_access and public_document %} data-public-alternative{% endif %}{% if public_fallback and not static_error %} data-public-fallback{% endif %}{% if family_access and not access_current %} data-family-document{% endif %}><a class="skip" href="#main">Skip to content</a>
