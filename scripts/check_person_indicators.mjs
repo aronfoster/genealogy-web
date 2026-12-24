@@ -421,6 +421,42 @@ try {
     await nativeFocused.locator(".indicator-tooltip").isVisible(),
     "Hover on an open disclosure leaves the sibling's keyboard label visible without JS",
   );
+  const noHover = await browser.newContext({
+    javaScriptEnabled: false,
+    isMobile: true,
+    hasTouch: true,
+    viewport: { width: 390, height: 1000 },
+  });
+  const keyboard = await noHover.newPage();
+  await keyboard.goto(base + "/indicator-review");
+  assert.equal(
+    await keyboard.evaluate(() => matchMedia("(hover:hover)").matches),
+    false,
+  );
+  const keyboardOpen = keyboard.getByRole("button", {
+    name: "Died in childhood",
+    exact: true,
+  });
+  await keyboardOpen.focus();
+  await keyboard.keyboard.press("Enter");
+  await keyboard.keyboard.press("Tab"); // Supporting evidence.
+  await keyboard.keyboard.press("Tab"); // Next icon.
+  const openPanel = await keyboardOpen
+    .locator("..")
+    .locator(".indicator-panel")
+    .boundingBox();
+  const focusedLabel = await keyboard
+    .getByRole("button", { name: "Slave", exact: true })
+    .locator(".indicator-tooltip")
+    .boundingBox();
+  assert(
+    openPanel && focusedLabel,
+    "The explanation and the next icon's keyboard label are both shown",
+  );
+  assert(
+    focusedLabel.y + focusedLabel.height <= openPanel.y,
+    "Without hover or JS, the keyboard label stays clear of the open explanation",
+  );
   // Keep the context until browser shutdown: the packaged single-process
   // Chromium cannot close one context while another remains active.
   if (process.env.INDICATOR_ACTUAL) {
@@ -474,8 +510,26 @@ try {
       });
     }
   }
+  await page.setViewportSize({ width: 320, height: 1000 });
   await page.goto(base + "/indicator-review");
   await page.emulateMedia({ forcedColors: "active" });
+  await page.locator("h1").hover(); // Move the pointer off the icons.
+  assert(
+    await page.evaluate(
+      () =>
+        innerWidth === 320 &&
+        matchMedia("(forced-colors:active)").matches &&
+        document.documentElement.scrollWidth <= innerWidth,
+    ),
+    "Forced colors are checked at 320px without sideways scrolling",
+  );
+  assert.equal(
+    await page
+      .locator(".indicator-tooltip:visible, .indicator-panel:visible")
+      .count(),
+    0,
+    "No stray help covers the forced-colors page",
+  );
   assert.equal(
     await page
       .locator(".membership-possible")

@@ -573,9 +573,9 @@ section {
 @media (hover:hover) {
   .indicator-explanation:not([open], .indicator-dismissed) summary:hover .indicator-tooltip { display:block; }
   .person-indicators:has(.indicator-explanation:not([open], .indicator-dismissed) summary:hover) summary:not(:hover) .indicator-tooltip { display:none; }
-  /* Keep neighboring hover labels clear of an explanation the reader opened. */
-  .person-indicators:has(.indicator-explanation[open]) .indicator-tooltip { top:auto; bottom:calc(100% - 1px); }
 }
+/* Keep neighboring hover and focus labels clear of an explanation the reader opened. */
+.person-indicators:has(.indicator-explanation[open]) .indicator-tooltip { top:auto; bottom:calc(100% - 1px); }
 .indicator-legend { list-style:none; padding:0; }
 .indicator-legend li { display:flex; align-items:flex-start; gap:.7rem; margin:.8rem 0; }
 @media (forced-colors: active) {
