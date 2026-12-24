@@ -1,12 +1,20 @@
 """Real disposable Git histories, in-memory GitHub transport and throwaway keys."""
 
+import json
+import os
+import socketserver
 import sys
+import threading
+from contextlib import contextmanager
 from copy import deepcopy
+from pathlib import Path
 from subprocess import check_output
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 import release_admission as admission
+import release_integration as integration
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -74,6 +82,7 @@ def repository(root, repo_id, reviewer):
             sha = head if offset != 1 else commit
             api[path] = dict(
                 id=run,
+                run_number=run,
                 event=event,
                 head_branch="main",
                 path=workflow,
@@ -86,6 +95,10 @@ def repository(root, repo_id, reviewer):
                 conclusion="success",
                 pull_requests=[link],
             )
+            listing = (
+                f"actions/workflows/{7 + offset}/runs?event={event}&head_sha={sha}&per_page=100"
+            )
+            api[listing] = dict(total_count=1, workflow_runs=[api[path]])
             job = dict(
                 id=run + 100,
                 name="validation",
@@ -110,6 +123,8 @@ def repository(root, repo_id, reviewer):
                 )
             )
         payload = admission.review_payload(api.__getitem__, source, entry)
+        entry["original"] = deepcopy(payload)
+        entry["original_pushes"] = deepcopy(entry["pushes"])
         entry["signature"] = reviewer.sign(admission.DOMAIN + admission.encode(payload)).hex()
         pr.update(
             merge_commit_sha=commit,
@@ -123,6 +138,62 @@ def repository(root, repo_id, reviewer):
     api["commits/main"] = dict(sha=commit, commit=dict(tree=dict(sha=tree)))
     revision = dict(repository=repo["full_name"], repository_id=repo_id, commit=commit, tree=tree)
     return source, revision, api, dict(revision, commit=source["accepted"], tree=original)
+
+
+def install_policy(anchor, root, entries, *, changed=lambda _: ["story"]):
+    reviews = {}
+    for entry in entries:
+        matrix = {
+            lane: [{k: v for k, v in c.items() if k not in ("run", "attempt")} for c in entry[lane]]
+            for lane in ("checks", "pushes")
+        }
+        reviews[integration.digest(entry["original"])] = dict(
+            matrix=matrix, paths=changed(entry), dependencies=[], equivalents=[]
+        )
+    policy = dict(
+        classifier="exact-paths-v1",
+        dependencies_sha256="d" * 64,
+        reviews=reviews,
+        final_checks=["b" * 64],
+    )
+    anchor.update(
+        objects=str(root / ".git/objects"),
+        qualification=policy,
+        policy_sha256=integration.digest(policy),
+    )
+
+
+@contextmanager
+def disposable_runner():
+    """An independent, disposable runner and its authoritative attempt index."""
+    receipts, calls = {}, []
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            raw = self.rfile.read()
+            if not raw:
+                return
+            message = json.loads(raw)
+            calls.append(message)
+            request = message["request"]
+            key = integration.digest(request)
+            if message["operation"] == "execute":
+                receipts.setdefault(
+                    key,
+                    dict(request=request, run=len(receipts) + 1, attempt=1, conclusion="success"),
+                )
+            self.wfile.write(admission.encode(receipts.get(key, {})))
+
+    with TemporaryDirectory() as folder:
+        path = str(Path(folder) / "runner")
+        with socketserver.UnixStreamServer(path, Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                yield SimpleNamespace(path=path, calls=calls, receipts=receipts)
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 @pytest.fixture(scope="module")
@@ -160,8 +231,13 @@ def sample(tmp_path_factory):
             commit=source["accepted"],
             owner_id=42,
             profiles=[admission.profile(source["merges"][0])],
+            runner_uid=os.geteuid(),
         )
-    return (config, sources, website, records, anchors), owner, issuer
+        install_policy(anchors[role], root / source["full_name"].split("/")[1], source["merges"])
+    with disposable_runner() as executor:
+        for role in ("software", "data"):
+            anchors[role]["runner_socket"] = executor.path
+        yield (config, sources, website, records, anchors), owner, issuer
 
 
 def controller(values):
@@ -189,6 +265,9 @@ def test_review_then_reservation(sample):
     reserved = read()
     owner.public_key().verify(approval, reserved)
     issuer.public_key().verify(issuer.sign(reserved), proposal)
+    decision = json.loads(proposal)["admission"]
+    for source in decision["decisions"].values():
+        assert [r["request"]["candidate"] for r in source["final"]] == [decision["candidate"]]
 
 
 JOBS = "actions/runs/10/attempts/1/jobs?per_page=100&page=1"
@@ -297,6 +376,9 @@ def test_valid_replacement_requires_fresh_owner_signature(sample):
     approval = owner.sign(read())
     config["admission"]["data"]["merges"][0]["pushes"][0]["run"] = 99
     records["actions/runs/99"] = dict(records["actions/runs/11"], id=99)
+    for path, batch in records.items():
+        if path.startswith("actions/workflows/") and batch["workflow_runs"][0]["id"] == 11:
+            batch["workflow_runs"] = [records["actions/runs/99"]]
     old = JOBS.replace("/10/", "/11/")
     records[old.replace("/11/", "/99/")] = dict(
         total_count=1, jobs=[dict(records[old]["jobs"][0], id=199, run_id=99)]
@@ -329,6 +411,10 @@ def test_launcher_and_legacy_approval(sample, monkeypatch):
         )
         with pytest.raises(KeyError):
             instance.authorize({"request": {}}, None)
+        legacy = deepcopy(approval)
+        legacy["request"]["admission"] = integration.digest(config["admission"])
+        with pytest.raises(ValueError):
+            instance.authorize(legacy, None)
         assert instance.authorize(approval, None) == config
         records["actions/runs/12"]["run_attempt"] = 2
         with pytest.raises(ValueError):
@@ -352,9 +438,11 @@ def handoff(tmp_path, review_inputs):
 
     key = Ed25519PrivateKey.generate()
     source, _, api, _ = repository(tmp_path / "review", 2, key)
+    entries = deepcopy(source["merges"])
     entry = source["merges"].pop()
     commit = entry.pop("commit")
     del entry["signature"]
+    del entry["original"]
     tip = api["commits/main"]
     pr = api["pulls/2"]
     link = api["actions/runs/22"]["pull_requests"][0]
@@ -377,6 +465,7 @@ def handoff(tmp_path, review_inputs):
         profiles=[admission.profile(entry)],
     )
     register = dict(data=anchor, reviewer=key.public_key().public_bytes_raw().hex())
+    install_policy(anchor, tmp_path / "review", entries)
     request = dict(
         source=source,
         entry=entry,
@@ -385,15 +474,6 @@ def handoff(tmp_path, review_inputs):
         head=head,
         tree=tip["commit"]["tree"]["sha"],
     )
-    for i in (10, 11, 12, 20, 21, 22):
-        run = api[f"actions/runs/{i}"]
-        run["run_number"] = i
-        path = (
-            f"actions/workflows/{run['workflow_id']}/runs?"
-            f"event={run['event']}&head_sha={run['head_sha']}&per_page=100"
-        )
-        api[path] = dict(total_count=1, workflow_runs=[run])
-
     review_inputs.update(register=register, request=request)
 
     def invoke(mode, get=api.__getitem__):
@@ -417,6 +497,7 @@ def test_reviewer_roundtrip(handoff):
     with pytest.raises(KeyError):
         invoke("before")
     entry["signature"] = key.sign(message).hex()
+    entry["original"] = prepared["payload"]
     assert invoke("before")["mode"] == "before"
     finish()
     assert invoke("after")["main"] == entry["commit"]
@@ -426,7 +507,8 @@ def test_reviewer_roundtrip(handoff):
 
 
 def test_missing_postmerge_signature(handoff):
-    invoke, finish, *_ = handoff
+    invoke, finish, _, entry, _ = handoff
+    entry["original"] = invoke("prepare")["payload"]
     finish()
     with pytest.raises(KeyError, match="signature"):
         invoke("after")
@@ -481,28 +563,121 @@ def test_race_during_capture(handoff, change):
     assert reads == 2
 
 
-def test_only_inactive_metadata_can_follow_validation(handoff):
-    invoke, _, _, _, api = handoff
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "absent",
+        "base",
+        "action",
+        "blob",
+        "review",
+        "workflow",
+        "head",
+        "runner",
+        "steps",
+        "attempt",
+        "evidence-attempt",
+        "success",
+        "queued",
+        "failed",
+        "rerun",
+        "listed-references",
+        "latest-references",
+        "missing-references",
+    ],
+)
+def test_only_authenticated_inactive_edits_can_follow_validation(handoff, review_inputs, fault):
+    invoke, _, _, entry, api = handoff
+    anchor = review_inputs["register"]["data"]
     run = api["actions/runs/20"]
+    if fault == "missing-references":
+        refs = [dict(path="example/site/.github/workflows/check.yml", sha="b" * 40)]
+        run["referenced_workflows"] = entry["checks"][0]["references"] = refs
+        anchor["profiles"].append(admission.profile(entry))
+    payload = invoke("prepare")["payload"]
     batch = next(
         v
         for k, v in api.items()
         if k.startswith("actions/workflows/") and v["workflow_runs"] == [run]
     )
     batch.update(total_count=2)
-    batch["workflow_runs"].append(
-        dict(
-            run,
-            id=99,
-            run_number=99,
-            display_title="Metadata only (no validation)",
-            conclusion="skipped",
-        )
+    # Website #16 and #9: ordinary titles, no remaining PR association,
+    # one entirely skipped job, no steps or runner allocated.
+    other = dict(
+        run,
+        id=99,
+        run_number=99,
+        display_title="Update the example",
+        conclusion="skipped",
+        pull_requests=[],
     )
-    jobs = [dict(status="completed", conclusion="skipped") for _ in range(2)]
-    api["actions/runs/99/attempts/1/jobs?per_page=100"] = dict(total_count=2, jobs=jobs)
+    batch["workflow_runs"].append(other)
+    api["actions/runs/99"] = deepcopy(other)
+    # A summary may omit references. The run detail still has to confirm the pin.
+    other.pop("referenced_workflows", None)
+    job = dict(
+        name="validation",
+        status="completed",
+        conclusion="skipped",
+        run_id=99,
+        run_attempt=1,
+        head_sha=run["head_sha"],
+        steps=[],
+        runner_id=None,
+        runner_name=None,
+    )
+    api["actions/runs/99/attempts/1/jobs?per_page=100"] = dict(total_count=1, jobs=[job])
+    policy = anchor["qualification"]
+    evidence = dict(
+        review=integration.digest(payload),
+        attempt=1,
+        action="edited",
+        changes=["body"],
+        blob=entry["checks"][0]["blob"],
+        event="pull_request",
+        workflow=run["workflow_id"],
+    )
+    policy["notices"] = {"99": evidence}
+    anchor["policy_sha256"] = integration.digest(policy)
     assert invoke("prepare")["unsigned"]
-    jobs[1]["conclusion"] = "failure"
+    other["display_title"] = "Metadata only (no validation)"
+    if fault == "absent":
+        del policy["notices"]
+    elif fault == "base":
+        evidence["changes"].append("base")
+    elif fault == "action":
+        evidence["action"] = "synchronize"
+    elif fault == "blob":
+        evidence["blob"] = "a" * 40
+    elif fault == "review":
+        evidence["review"] = "a" * 64
+    elif fault == "workflow":
+        other["workflow_id"] += 1
+    elif fault == "head":
+        other["head_sha"] = "f" * 40
+    elif fault == "runner":
+        job["runner_id"] = 1
+    elif fault == "steps":
+        job["steps"] = [{"conclusion": "skipped"}]
+    elif fault == "attempt":
+        job["run_attempt"] += 1
+    elif fault == "evidence-attempt":
+        evidence["attempt"] += 1
+    elif fault == "success":
+        other["conclusion"] = "success"
+    elif fault == "queued":
+        other["status"] = "queued"
+    elif fault == "failed":
+        job["conclusion"] = "failure"
+    elif fault == "rerun":
+        api["actions/runs/99"]["run_attempt"] += 1
+    elif fault == "listed-references":
+        other["referenced_workflows"] = [dict(sha="f" * 40)]
+    elif fault == "latest-references":
+        api["actions/runs/99"]["referenced_workflows"] = [dict(sha="f" * 40)]
+    elif fault == "missing-references":
+        del api["actions/runs/99"]["referenced_workflows"]
+    anchor["policy_sha256"] = integration.digest(policy)
     with pytest.raises(ValueError):
         invoke("prepare")
 
@@ -655,6 +830,7 @@ def installed(tmp_path):
         shutil.copyfile(scripts / (module + ".py"), lib / (module + ".py"))
     (tmp_path / "split_registration.py").write_text("raise AssertionError")
     (tmp_path / "release_documents.py").write_text("raise AssertionError")
+    (tmp_path / "git").symlink_to(shutil.which("git"))
 
     def install(role):
         directory = root / role
@@ -683,7 +859,11 @@ def installed(tmp_path):
                     *args,
                 ],
                 cwd=tmp_path,
-                env={"PYTHONPATH": str(tmp_path), "PATH": str(tmp_path)},
+                env={
+                    "PYTHONPATH": str(tmp_path),
+                    "PATH": str(tmp_path),
+                    "TMPDIR": str(tmp_path),
+                },
                 capture_output=True,
                 timeout=60,
             )
@@ -740,6 +920,7 @@ with open('api.json') as f:
     prepared = check("prepare")
     assert prepared["unsigned"]
     entry["signature"] = key.sign(bytes.fromhex(prepared["message_hex"])).hex()
+    entry["original"] = prepared["payload"]
     assert check("before")["mode"] == "before"
     finish()
     assert check("after")["main"] == entry["commit"]

@@ -96,7 +96,15 @@ def workflow_blob(api: API, revision: str, path: str) -> str:
     return sha
 
 
-def check_run(api: API, repo: list[Any], change: Doc, check: Doc, *, capture: bool) -> Doc:
+def check_run(
+    api: API,
+    repo: list[Any],
+    change: Doc,
+    check: Doc,
+    *,
+    capture: bool,
+    replayed_parent: str | None = None,
+) -> Doc:
     event = check["event"]
     push = event == "push"
     target = event == "pull_request_target"
@@ -122,11 +130,18 @@ def check_run(api: API, repo: list[Any], change: Doc, check: Doc, *, capture: bo
     if not push and (capture or run["pull_requests"]):
         # GitHub can remove this association after the branch is deleted.
         (link,) = run["pull_requests"]
-        require(number(link["number"]) == change["pull"])
-        for side in ("head", "base"):
-            require(
-                link[side]["sha"] == change[side] and number(link[side]["repo"]["id"]) == repo[0]
-            )
+        # Run links can follow the PR's base. Only independent replay establishes
+        # an alternative first parent; target workflows still use the signed base.
+        bases = [change["base"]]
+        if replayed_parent is not None:
+            bases.append(replayed_parent)
+        require(
+            number(link["number"]) == change["pull"]
+            and link["head"]["sha"] == change["head"]
+            and link["base"]["ref"] == "main"
+            and link["base"]["sha"] in bases
+            and number(link["head"]["repo"]["id"]) == number(link["base"]["repo"]["id"]) == repo[0]
+        )
     revision = change["base"] if target else change["commit"]
     workflow = check["path"]
     require(bool(re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", workflow)))
@@ -184,44 +199,40 @@ def profile(entry: Doc) -> str:
     return hashlib.sha256(encode(checks)).hexdigest()
 
 
-def history(api: API, revision: Doc, source: Doc, reviewer: Ed25519PublicKey, anchor: Doc) -> None:
-    repo = identity(source)
-    require(repo == [number(revision["repository_id"]), revision["repository"]])
-    cursor = oid(source["accepted"])
-    require(cursor == anchor["commit"] and repo == identity(anchor))
-    require(number(source["owner_id"]) == number(anchor["owner_id"]))
-    for entry in source["merges"]:
-        require(profile(entry) in anchor["profiles"])
-        payload = review_payload(api, source, entry, capture=False)
-        reviewer.verify(bytes.fromhex(entry["signature"]), DOMAIN + encode(payload))
-        require(payload["base"] == cursor)
-        cursor = oid(entry["commit"])
-        pushes = entry["pushes"]
-        require(bool(pushes) and len({c["workflow"] for c in pushes}) == len(pushes))
-        for check in pushes:
-            require(check["event"] == "push")
-            check_run(api, repo, dict(payload, commit=cursor), check, capture=False)
-    require(cursor == oid(revision["commit"]))
-    tip = api("commits/main")
-    require(tip["sha"] == cursor and tip["commit"]["tree"]["sha"] == oid(revision["tree"]))
-
-
-def verify(config: Doc, sources: Doc, website: API, records: API, anchors: Doc) -> str:
+def verify(
+    config: Doc,
+    sources: Doc,
+    website: API,
+    records: API,
+    anchors: Doc,
+    authority: Doc,
+    *,
+    lookup: bool,
+) -> Doc:
     """Enrollment is operator-controlled and hashed into the owner-signed request."""
+    from release_integration import digest
+    from release_qualification import qualify
+
     policy = config["admission"]
+    require(anchors["predecessor"] == authority["predecessor"])
     require(policy["reviewer"] == anchors["reviewer"])
     require(policy["accepted_recovery"] == anchors["accepted_recovery"])
     require(config["installation"] == anchors["installation"])
     key = bytes.fromhex(policy["reviewer"])
+    # Compare bytes: another spelling of the same digest must not look like another key.
+    require(hashlib.sha256(key).digest() != bytes.fromhex(authority["recovery_issuer"]))
     require(key not in (bytes.fromhex(config["owner_key"]), bytes.fromhex(config["issuer_key"])))
     reviewer = Ed25519PublicKey.from_public_bytes(key)
-    for role, api in (("software", website), ("data", records)):
+    apis = dict(software=website, data=records)
+    for role in apis:
         source = policy[role]
-        require(number(source["id"]) == config["public_id" if role == "software" else "private_id"])
-        history(api, sources[role], source, reviewer, anchors[role])
+        require(
+            number(source["id"])
+            == number(config["public_id" if role == "software" else "private_id"])
+        )
     software = policy["software"]
     if software["merges"]:
-        require(software["merges"][-1]["pull"] == sources["review"]["pull"])
+        require(software["merges"][-1]["pull"] == number(sources["review"]["pull"]))
     recovery = sources["recovery"]
     require(
         [number(recovery["repository_id"]), recovery["repository"]] == identity(software)
@@ -229,27 +240,57 @@ def verify(config: Doc, sources: Doc, website: API, records: API, anchors: Doc) 
     )
     actual = website("git/commits/" + recovery["commit"])
     require(actual["sha"] == recovery["commit"] and actual["tree"]["sha"] == recovery["tree"])
-    return hashlib.sha256(encode(policy)).hexdigest()
+    enrollment = digest(policy)
+    candidate = digest(
+        dict(
+            installation=config["installation"],
+            enrollment=enrollment,
+            authority=authority,
+            sources={k: sources[k] for k in ("software", "data", "review", "recovery")},
+        )
+    )
+    decisions = qualify(policy, sources, anchors, apis, reviewer, candidate, lookup=lookup)
+    return dict(enrollment=enrollment, candidate=candidate, decisions=decisions)
 
 
 def admitted_controller(controller: type[Any], read_anchors: Callable[[], Doc]) -> type[Any]:
     """Bind the trusted registration controller at proposal and locked reservation."""
 
     class Admitted(controller):  # type: ignore[misc]
+        approved: bytes | None = None
+        admission_lookup = False
+
+        def decision(self, config: Doc, sources: Doc, authority: Doc, *, lookup: bool) -> Doc:
+            anchors = read_anchors()
+            snapshot = encode(anchors)
+            result = verify(
+                config, sources, self.website, self.records.api, anchors, authority, lookup=lookup
+            )
+            require(snapshot == encode(read_anchors()))
+            return result
+
         def authorize(self, approval: Doc, key: Any) -> Doc:
+            # From here this instance may only read runner evidence, even if the inherited
+            # method calls sources() or authorization fails. Propose on a new instance.
+            self.admission_lookup = True
+            self.approved = None  # A failed authorization must not retain an earlier approval.
             config: Doc = super().authorize(approval, key)
-            # A registration allocated by the older controller cannot be resumed here.
-            expected = hashlib.sha256(encode(config["admission"])).hexdigest()
-            require(approval["request"]["admission"] == expected)
+            request = approval["request"]
+            signed = encode(request["admission"])
+            # Reserved retries may only use the identical, still-current evidence.
+            require(
+                signed == encode(self.decision(config, request, request["authority"], lookup=True))
+            )
+            self.approved = signed
             return config
 
         def sources(self, config: Doc, authority: Doc, proof: Doc, pull: int) -> Doc:
             result: Doc = super().sources(config, authority, proof, pull)
-            anchors = read_anchors()
-            require(anchors["predecessor"] == authority["predecessor"])
-            reviewer = bytes.fromhex(anchors["reviewer"])
-            require(hashlib.sha256(reviewer).hexdigest() != authority["recovery_issuer"])
-            result["admission"] = verify(config, result, self.website, self.records.api, anchors)
+            result["admission"] = self.decision(
+                config, result, authority, lookup=self.admission_lookup
+            )
+            if self.approved is not None:
+                require(self.approved == encode(result["admission"]))
             return result
 
     return Admitted
