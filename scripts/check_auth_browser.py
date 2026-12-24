@@ -60,7 +60,8 @@ class SyntheticVerifier(FirebaseVerifier):
     """Exercise reader claim admission with invented claims, never the Admin SDK.
 
     The Web SDK drives distinct flows. Same UID and provider labels are fixture
-    inputs, not evidence of live Firebase linking or mailbox control.
+    inputs, not evidence of live Firebase linking or mailbox control. The
+    exchange also omits the production check for a recent sign-in.
     """
 
     failed = False

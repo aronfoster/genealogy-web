@@ -4,6 +4,7 @@ import json
 import os
 import sys
 
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from starlette.testclient import TestClient
 
@@ -49,10 +50,20 @@ def test_legacy_purge_preserves_request_history(database, monkeypatch, capsys):
         ("Note: waiting", False, False),
     ]
     before = history()
-    dsn = make_conninfo(os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname)
+    # Connect like production: an ordinary login with only the operator role.
+    login = db.info.dbname + "_o"
+    role = sql.Identifier(login)
+    dsn = make_conninfo(
+        os.environ["TEST_DATABASE_URL"], dbname=db.info.dbname, user=login, password="workshop"
+    )
     monkeypatch.setenv("GENEALOGY_OPERATOR_DSN", dsn)
     monkeypatch.setattr(sys, "argv", ["genealogy-access", "purge-prose"])
-    operator.main()
+    db.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'workshop'").format(role))
+    try:
+        db.execute(sql.SQL("GRANT genealogy_authz_operator TO {}").format(role))
+        operator.main()
+    finally:
+        db.execute(sql.SQL("DROP ROLE {}").format(role))
     assert json.loads(capsys.readouterr().out) == {"purged": 0}
     assert history() == before
 

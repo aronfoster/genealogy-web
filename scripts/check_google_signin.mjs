@@ -291,7 +291,8 @@ export async function checkGoogleSignin({
               email: current.email,
               emailVerified: true,
               providerId: "google.com",
-              idToken: current.token,
+              // Only the forced refresh above returns an exchangeable ID token.
+              idToken: "synthetic-initial-google-token",
               refreshToken: "synthetic-google-refresh",
               expiresIn: "3600",
               oauthAccessToken: "private-google-oauth-token",
@@ -353,6 +354,7 @@ export async function checkGoogleSignin({
       for (const privateValue of [
         current.email,
         current.token,
+        "synthetic-initial-google-token",
         "synthetic-google-refresh",
         "private-google-oauth-token",
         "private-collision@example.com",
@@ -573,15 +575,23 @@ export async function checkGoogleSignin({
     const emailLink = async (page, code) => {
       // Use the email SDK transport for lookup and refresh instead of Google's.
       await page.route("**/*", routeRequest);
-      await page.goto(
-        `${base}/access/complete?apiKey=synthetic-key&mode=signIn&oobCode=${code}`,
-      );
-      await page.locator("#email").fill("browser@example.com");
-      const exchange = page.waitForRequest(`${base}/api/access/exchange`);
-      await page.getByRole("button", { name: "Finish signing in" }).click();
-      assert.equal((await exchange).postDataJSON().idToken, "synthetic-token");
-      await signedIn(page);
-      await page.unroute("**/*", routeRequest);
+      try {
+        await page.goto(
+          `${base}/access/complete?apiKey=synthetic-key&mode=signIn&oobCode=${code}`,
+        );
+        await page.locator("#email").fill("browser@example.com");
+        // A stuck click should report itself, not the 30s request wait.
+        const [exchange] = await Promise.all([
+          page.waitForRequest(`${base}/api/access/exchange`),
+          page
+            .getByRole("button", { name: "Finish signing in" })
+            .click({ timeout: 20_000 }),
+        ]);
+        assert.equal(exchange.postDataJSON().idToken, "synthetic-token");
+        await signedIn(page);
+      } finally {
+        await page.unroute("**/*", routeRequest);
+      }
     };
     await scenario({}, async ({ page, google, observed }) => {
       await emailLink(page, "first");
@@ -601,7 +611,8 @@ export async function checkGoogleSignin({
         await state(operator, "revoke");
         for (const reader of [page, other]) {
           await status(reader, false);
-          await reader.bringToFront();
+          // One trigger only: a focus event from bringToFront could start the
+          // redirect first and destroy the document under this evaluation.
           await reader.evaluate(() => window.dispatchEvent(new Event("focus")));
           await reader.locator('[data-access-state="revoked"]').waitFor();
           assert.equal(
