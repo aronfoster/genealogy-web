@@ -8,6 +8,7 @@ import sys
 import threading
 from pathlib import Path
 
+import check_browser_suite
 import ci_resources as resources
 import pytest
 
@@ -99,6 +100,48 @@ def test_monitor_finishes_and_retains_numeric_evidence_on_success_or_failure(tmp
     assert len(rows) == 2
     assert all(isinstance(value, (int, float)) for row in rows for value in row.values())
     assert rows[-1]["elapsed_seconds"] < 5  # stopping never waits for the sample interval
+
+
+@pytest.mark.parametrize("suite_status", [0, 1])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_browser_cli_monitors_suite_and_preserves_failure(
+    tmp_path, monkeypatch, suite_status, cleanup_fails
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["check_browser_suite.py", "--workers", "2", "--variant", "public"]
+    )
+    log = Path("test-results/resources/browser.jsonl")
+    sample = resources.browser_sample(tmp_path, tmp_path)
+    finished = False
+
+    def observe():
+        if finished and cleanup_fails:
+            raise OSError(errno.ENOSPC, "synthetic cleanup failure")
+        return {**sample, "browser_processes": int(finished)}
+
+    def run(command, **kwargs):
+        nonlocal finished
+        if command[0] == "node":  # Chromium extraction
+            return subprocess.CompletedProcess(command, 0)
+        assert command == check_browser_suite.VARIANTS["public"]
+        assert json.loads(log.read_text().splitlines()[0])["browser_processes"] == 0
+        finished = True
+        return subprocess.CompletedProcess(command, suite_status)
+
+    monkeypatch.setattr(resources, "browser_sample", observe)
+    monkeypatch.setattr(subprocess, "run", run)
+    if cleanup_fails and not suite_status:
+        with pytest.raises(RuntimeError, match="Browser resource sampling failed"):
+            check_browser_suite.main()
+    else:
+        with pytest.raises(SystemExit) as exit_info:
+            check_browser_suite.main()
+        assert exit_info.value.code == suite_status
+        if cleanup_fails:
+            assert any("sampling also failed" in note for note in exit_info.value.__notes__)
+        else:
+            assert json.loads(log.read_text().splitlines()[-1])["browser_processes"] == 1
 
 
 def test_core_inventory_counts_allocated_files_without_following_links(tmp_path):
