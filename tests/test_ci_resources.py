@@ -113,7 +113,7 @@ def test_browser_cli_monitors_suite_and_preserves_failure(
     )
     log = Path("test-results/resources/browser.jsonl")
     sample = resources.browser_sample(tmp_path, tmp_path)
-    finished = False
+    extracted = finished = False
 
     def observe():
         if finished and cleanup_fails:
@@ -121,9 +121,13 @@ def test_browser_cli_monitors_suite_and_preserves_failure(
         return {**sample, "browser_processes": int(finished)}
 
     def run(command, **kwargs):
-        nonlocal finished
-        if command[0] == "node":  # Chromium extraction
+        nonlocal extracted, finished
+        if command[0] == "node":  # Chromium extraction, before any sampling
+            assert kwargs.get("check") is True
+            assert not log.exists()
+            extracted = True
             return subprocess.CompletedProcess(command, 0)
+        assert extracted
         assert command == check_browser_suite.VARIANTS["public"]
         assert json.loads(log.read_text().splitlines()[0])["browser_processes"] == 0
         finished = True
@@ -132,8 +136,9 @@ def test_browser_cli_monitors_suite_and_preserves_failure(
     monkeypatch.setattr(resources, "browser_sample", observe)
     monkeypatch.setattr(subprocess, "run", run)
     if cleanup_fails and not suite_status:
-        with pytest.raises(RuntimeError, match="Browser resource sampling failed"):
+        with pytest.raises(RuntimeError, match="Browser resource sampling failed") as caught:
             check_browser_suite.main()
+        assert isinstance(caught.value.__cause__, OSError)
     else:
         with pytest.raises(SystemExit) as exit_info:
             check_browser_suite.main()
@@ -142,6 +147,7 @@ def test_browser_cli_monitors_suite_and_preserves_failure(
             assert any("sampling also failed" in note for note in exit_info.value.__notes__)
         else:
             assert json.loads(log.read_text().splitlines()[-1])["browser_processes"] == 1
+    assert not any(thread.name == "browser-resource-samples" for thread in threading.enumerate())
 
 
 def test_core_inventory_counts_allocated_files_without_following_links(tmp_path):
