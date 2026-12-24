@@ -11,6 +11,7 @@ import { chromium } from "playwright";
 import packagedChromium from "@sparticuz/chromium";
 import {
   checkGoogleSignin,
+  waitForSignInNavigation,
   watchSignInControls,
 } from "./check_google_signin.mjs";
 import {
@@ -85,7 +86,8 @@ const routeRequest = async (route) => {
         json: {
           localId: "browser-user",
           email: "browser@example.com",
-          idToken: "synthetic-token",
+          // Only the forced refresh above returns an exchangeable ID token.
+          idToken: "synthetic-initial-email-token",
           refreshToken: "synthetic-refresh",
           expiresIn: "3600",
         },
@@ -201,7 +203,7 @@ try {
     await receiver
       .getByRole("button", { name: "Finish signing in" })
       .click({ noWaitAfter: true });
-    await navigating;
+    await waitForSignInNavigation(navigating, "Email-link", "/sources");
     assert(controls.length > 0);
     assert(controls.every((state) => state.every(Boolean)));
     await navigationRoute.continue();
@@ -332,7 +334,14 @@ try {
     "HTTPS family login/request, cross-tab logout, persisted pageshow, back navigation, and mobile accessibility passed.",
   );
   await checkAuthOutage({ browser, base, routeRequest });
-  await checkGoogleSignin({ browser, base, routeRequest, state, post });
+  await checkGoogleSignin({
+    browser,
+    base,
+    routeRequest,
+    state,
+    post,
+    profile,
+  });
 } catch (error) {
   await failureScreenshots(browser, "test-results/auth");
   throw error;

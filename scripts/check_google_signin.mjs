@@ -10,6 +10,22 @@ import {
 
 const helperOrigin = "https://synthetic.firebaseapp.com";
 
+// These intercepted routes have no Playwright timeout. Start the deadline
+// only when the test is ready to wait (most scenarios never hold a route).
+export async function waitForSignInNavigation(navigation, method, path) {
+  const deadline = Promise.withResolvers();
+  const timer = setTimeout(() => {
+    deadline.reject(
+      new Error(`${method} sign-in did not navigate to ${path} within 30s`),
+    );
+  }, 30_000);
+  try {
+    return await Promise.race([navigation, deadline.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Retain DOM observations outside the document, which navigation will destroy.
 export async function watchSignInControls(page) {
   const states = [];
@@ -86,14 +102,36 @@ export async function checkGoogleSignin({
   routeRequest,
   state,
   post,
+  profile,
 }) {
   const control = await browser.newContext({ ignoreHTTPSErrors: true });
   await control.route("**/*", routeRequest);
   const operator = await control.newPage();
   await operator.goto(`${base}/access`);
+  await state(operator, "next-rate-window");
   await state(operator, "reapprove");
   await state(operator, "link");
   await state(operator, "stage-google");
+
+  async function status(page, allowed) {
+    const response = await page.request.get(`${base}/api/access/status`);
+    assert.equal(response.status(), 200);
+    assert.deepEqual(await response.json(), { allowed });
+  }
+
+  async function sessionCookie(page) {
+    return (await page.context().cookies(base)).find(
+      (cookie) => cookie.name === "__Host-family-session",
+    )?.value;
+  }
+
+  async function signOut(page) {
+    await page.goto(`${base}/access`);
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await page.locator("#signin").waitFor();
+    assert.equal(await sessionCookie(page), undefined);
+    await status(page, false);
+  }
 
   async function scenario(options, run) {
     const context = await browser.newContext({
@@ -416,7 +454,11 @@ export async function checkGoogleSignin({
           assert(await google.isDisabled());
           await popup.evaluate(() => window.releaseSyntheticGoogle());
           if (current.holdNavigation) {
-            const route = await navigation;
+            const route = await waitForSignInNavigation(
+              navigation,
+              "Google",
+              "/me",
+            );
             // Leave the old document alive while the successful destination waits.
             assert(controls.length > 0);
             assert(controls.every((state) => state.every(Boolean)));
@@ -436,16 +478,7 @@ export async function checkGoogleSignin({
           await page
             .locator("body[data-family-document]")
             .waitFor({ state: "visible" });
-          await page.goto(`${base}/access`);
-          await page
-            .getByRole("button", { name: "Sign out", exact: true })
-            .click();
-          await page.locator("#signin").waitFor();
-          assert(
-            !(await page.context().cookies()).some(
-              (c) => c.name === "__Host-family-session",
-            ),
-          );
+          await signOut(page);
         },
       );
     }
@@ -530,7 +563,57 @@ export async function checkGoogleSignin({
         assert(!(await page.textContent("body")).includes(current.email));
       });
     }
-    await state(operator, "revoke");
+    // One approval and profile throughout. Exercise both SDK paths in one
+    // cookie jar, then keep a second Google session open across revocation.
+    const signedIn = async (page) => {
+      await page.waitForURL(profile);
+      await page.waitForFunction(() => window.familyAccess?.verified);
+      await status(page, true);
+    };
+    const emailLink = async (page, code) => {
+      // Use the email SDK transport for lookup and refresh instead of Google's.
+      await page.route("**/*", routeRequest);
+      await page.goto(
+        `${base}/access/complete?apiKey=synthetic-key&mode=signIn&oobCode=${code}`,
+      );
+      await page.locator("#email").fill("browser@example.com");
+      const exchange = page.waitForRequest(`${base}/api/access/exchange`);
+      await page.getByRole("button", { name: "Finish signing in" }).click();
+      assert.equal((await exchange).postDataJSON().idToken, "synthetic-token");
+      await signedIn(page);
+      await page.unroute("**/*", routeRequest);
+    };
+    await scenario({}, async ({ page, google, observed }) => {
+      await emailLink(page, "first");
+      await signOut(page);
+      await google.click();
+      await signedIn(page);
+      assert.equal(observed.popups, 1);
+      assert.equal(observed.refreshes, 1);
+      assert.equal(observed.exchanges, 1);
+      await signOut(page);
+      await emailLink(page, "return");
+      await scenario({}, async ({ page: other, google }) => {
+        await google.click();
+        await signedIn(other);
+        await status(page, true);
+        assert.notEqual(await sessionCookie(page), await sessionCookie(other));
+        await state(operator, "revoke");
+        for (const reader of [page, other]) {
+          await status(reader, false);
+          await reader.bringToFront();
+          await reader.evaluate(() => window.dispatchEvent(new Event("focus")));
+          await reader.locator('[data-access-state="revoked"]').waitFor();
+          assert.equal(
+            await reader.locator("[data-family-document]").count(),
+            0,
+          );
+        }
+      });
+    });
+    console.log(
+      "PASS: email link → Google → email link, logout and joint membership revocation (synthetic claims)",
+    );
     await scenario({}, async ({ page, google }) => {
       await google.click();
       await page.locator('[data-access-state="revoked"]').waitFor();
