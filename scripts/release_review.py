@@ -141,7 +141,7 @@ def review(api: API, register: Doc, role: str, request: Doc, mode: str) -> Doc:
         result["pending_integration"] = sum(map(len, plan["pending"]))
     elif mode == "before":
         # Keep the reviewed tree and signature and check the open PR's current test merge.
-        payload, result["planned_pushes"] = classifier.preview(
+        payload, result["planned_pushes"], result["absent_dependencies"] = classifier.preview(
             api, source, entry, key, request["test_merge"]
         )
     else:

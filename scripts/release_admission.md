@@ -26,6 +26,7 @@ branch tips. Restore requires an independently current register.
 * Bind `installation`, `predecessor`, `accepted_recovery` (a commit and tree
   pair), and `reviewer` (hex Ed25519 public key of the independent review
   authority). Use distinct owner, reviewer, issuer and recovery identities.
+  See [hex encodings](#hex-encodings).
 * For `software` and `data` store the numeric repository `id`, `full_name`,
   numeric `owner_id`, accepted `commit` and allowed `profiles`. Each profile
   is the digest returned by `profile(entry)` for a previously audited route.
@@ -35,6 +36,20 @@ branch tips. Restore requires an independently current register.
   and the pinned dependencies independently. Do not learn expected results
   from the run being authorized. Explicitly inactive jobs use JSON null.
   Audit all selectable routes. Remove obsolete profiles when trust changes.
+
+### Hex encodings
+
+Write lowercase hex without spaces. Commit and tree IDs (40 characters) and
+policy and check digests (64) are refused in any other form. Ed25519 public
+keys (32 bytes), signatures (64 bytes) and `recovery_issuer` (the SHA-256 of
+a public key) are decoded first, so uppercase digits and ASCII whitespace
+between bytes also work. Prefixes, other separators and incomplete bytes stop
+verification, as does a wrong length for `reviewer` or a signature. This
+adapter does not check the length of `owner_key`, `issuer_key` or
+`recovery_issuer`. Confirm those when enrolling them. Key separation compares
+decoded bytes. Elsewhere the text matters: the enrolled and registered
+`reviewer` must match exactly, and digests and signed decisions cover the
+text as supplied. Never respell a value after it has been bound.
 
 ## Before merging
 
@@ -83,6 +98,16 @@ modes and names of both changes. Only regular files qualify. Intervening
 writes to reviewed paths or dependencies in either direction stop admission.
 The classifier cannot infer undeclared dependencies. Keep a change blocked
 when this conservative policy cannot establish eligibility.
+
+Dependencies are literal, case-sensitive paths. Entries containing `*`, `?`
+or `[` stop the check. For a file with such a name, list its directory.
+`before` reports `absent_dependencies`: entries that name no file or directory
+in the base or result of the reviewed or current merge. A planned or already
+deleted path is valid, so this list does not stop the command. Before merging,
+the independent authority must confirm that every listed path is intentional,
+or correct the register and repeat `before`. An empty list does not prove
+completeness: a wrong name that exists, or an omitted dependency, is not
+detected. `after` and admission do not repeat this report.
 
 **Overlapping edits.** A clean Git merge can still change the reviewed
 file delta. For example, two topics editing separate lines of the same
@@ -140,8 +165,16 @@ a dedicated, authenticated executor isolated from signing and candidate
 writers. The client checks peer credentials before sending one JSON object
 and closing the write side. The service must authenticate its client,
 resolve pinned definitions and exact checkouts, and return one strict JSON
-object followed by EOF. The client sets a 120-second socket timeout. If a
-long check outlasts the wait, the proposal stops. Confirm the runner has
+object followed by EOF (up to 4 MiB).
+
+The 120-second client timeout is not a total deadline. It applies separately
+to connecting, to sending the request and to each wait for response data.
+A response that keeps arriving slowly can take longer, and every request
+starts new waits. The service must therefore bound its own total time per
+request, start its response within 120 seconds, then send it and close
+without delay. The adapter does not enforce a total limit.
+
+If a wait times out, the proposal stops. Confirm the runner has
 finished, then repeat the proposal with the same inputs so the runner can
 reuse current evidence. Never treat a timeout as success or start new work
 on a reserved retry. See `release_qualification.runner`.
@@ -172,8 +205,11 @@ Keep the full `request.admission` private. It contains the enrollment digest,
 candidate digest and both decisions, including original evidence, integrated
 trees, push jobs, equivalences and execution receipts. The controller compares
 the canonical decision again at authorization and in the `sources` guard.
-Reserved retries use current lookups only. Any changed decision requires a
-fresh proposal and owner approval. The policy digest covers the entire
+Reserved retries use current lookups only. Once `authorize` starts, that
+controller instance can only look up runner evidence, including in nested
+`sources` calls and after a failed authorization. Use a new instance for a
+new proposal. Any changed decision requires a fresh proposal and owner
+approval. The policy digest covers the entire
 qualification object. Even adding an unrelated review requires checks bound
 to the new digest. Defer routine register edits between proposal and issuance.
 Apply revocations immediately. Older approvals containing only the enrollment hash fail.
@@ -324,7 +360,8 @@ still independently verify the request, signature, enrollment and evidence.
   approved off-host admission process, including during retries. Before
   enabling issuance, independently verify that the installed controller
   carries the full decision and `authority` in the signed request, calls
-  `authorize` and rechecks `sources` under its reservation guard on the
+  `authorize` before any `sources` call when issuing or retrying, stops if it
+  fails, and rechecks `sources` under its reservation guard on the
   same instance, including reserved retries. For a sealed retry, the
   controller must reuse the immutable seal without repeating admission.
   The adapter cannot identify sealed state; `authorize` always requires
@@ -388,7 +425,15 @@ Retain the original `base`, `head`, `tree` and signed payload. A changed head
 needs fresh review.
 
 GitHub may show the reviewed base or current `main` on the PR and workflow
-run links. Check the test merge's ordered parents against current `main`
+run links. Any other base stops the check, even a verified commit between
+those two. This is deliberate. Refetch until GitHub shows an accepted value.
+If it does not, leave the PR unmerged, refresh it against current `main` and
+prepare a new capture and authorization. That capture also requires GitHub
+to show current `main` as the base. If such a base appears only after the
+merge, issuance stays blocked while GitHub reports it. Never edit the
+evidence or the register to match.
+
+Check the test merge's ordered parents against current `main`
 and the reviewed head. GitHub can briefly serve a stale test merge. If so,
 stop and fetch again until the parents match, then refresh the mirror and
 request. Run `release_review before software request.json --register "$REGISTER"`

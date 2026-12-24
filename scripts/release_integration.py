@@ -50,6 +50,18 @@ def digest(value: Doc) -> str:
     return hashlib.sha256(encode(value)).hexdigest()
 
 
+def check_route(route: Route) -> None:
+    """Refuse an unusable matrix before merge as well as in the full history."""
+    checks, pushes = route.integrated["checks"], route.integrated["pushes"]
+    require(bool(checks) and bool(pushes))
+    require(all(c["event"] in ("pull_request", "pull_request_target") for c in checks))
+    require(all(c["event"] == "push" for c in pushes))
+    require(len({number(c["workflow"]) for c in pushes}) == len(pushes))
+    for check, push in route.equivalents.items():
+        require(type(check) is int and 0 <= check < len(checks))
+        require(type(push) is int and 0 <= push < len(pushes))
+
+
 def replay(
     objects: Path,
     base: str,
@@ -59,6 +71,7 @@ def replay(
     *,
     original_trees: dict[str, Doc] | None = None,
     paths: list[str] | None = None,
+    names: set[str] | None = None,
 ) -> tuple[str, str]:
     """Use only objects from a trusted complete mirror. Ignore its refs, config and grafts."""
     with TemporaryDirectory() as scratch:
@@ -108,6 +121,10 @@ def replay(
                 require({old, new} <= {"000000", "100644", "100755"})
                 name.encode("utf-8", errors="strict")
                 paths.append(name)
+        if names is not None:
+            # Files and directories on either side of the reviewed and actual merges.
+            for side in (base, original, parent, actual):
+                names.update(git("ls-tree", "-r", "-t", "-z", "--name-only", side).split("\0")[:-1])
         if original_trees is not None:
             # The test commit and even its tree may have disappeared from GitHub.
             # Preserve Git's modes and names for the same workflow_blob walk.
@@ -132,6 +149,7 @@ def verify_change(
     *,
     preview: bool = False,
     paths: list[str] | None = None,
+    names: set[str] | None = None,
 ) -> Doc:
     signed = entry["original"]
     key.verify(bytes.fromhex(entry["signature"]), DOMAIN + encode(signed))
@@ -167,6 +185,7 @@ def verify_change(
         commit,
         original_trees=local if needs_tree else None,
         paths=paths,
+        names=names,
     )
     require(merge(api, commit, parent, head) == tree)
     original = dict(pull=pull, repository=repo, base=base, head=head, tree=tested)
@@ -263,6 +282,7 @@ def history_plan(
         if route.within_scope is not True:
             raise ScopeReviewRequired("review affected change")
         require(route.policy_sha256 == policy)
+        check_route(route)
         integrated = route.integrated
         require(
             route.original_profile in anchor["profiles"]
@@ -286,20 +306,16 @@ def history_plan(
         for check in entry["checks"] + pushes:
             current(api, check, entry["original"], anchor)
         required = integrated["checks"]
-        require(all(type(k) is int for k in route.equivalents))
-        require(bool(required) and route.equivalents.keys() <= set(range(len(required))))
         missing = []
         for i, check in enumerate(required):
-            require(check["event"] in ("pull_request", "pull_request_target"))
             revision_sha = (
                 change["parent"] if check["event"] == "pull_request_target" else change["commit"]
             )
             require(bool(re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", check["path"])))
             require(workflow_blob(api, revision_sha, check["path"]) == oid(check["blob"]))
-            if i in route.equivalents:
-                index = route.equivalents[i]
-                require(type(index) is int and 0 <= index < len(verified))
-            elif change["intervening"] or profile(integrated) != route.original_profile:
+            if i not in route.equivalents and (
+                change["intervening"] or profile(integrated) != route.original_profile
+            ):
                 missing.append(digest(check))
         target = dict(
             repository=repo,

@@ -134,11 +134,11 @@ def check_run(
         # an alternative first parent; target workflows still use the signed base.
         bases = [change["base"]]
         if replayed_parent is not None:
-            require(link["base"]["ref"] == "main")
             bases.append(replayed_parent)
         require(
             number(link["number"]) == change["pull"]
             and link["head"]["sha"] == change["head"]
+            and link["base"]["ref"] == "main"
             and link["base"]["sha"] in bases
             and number(link["head"]["repo"]["id"]) == number(link["base"]["repo"]["id"]) == repo[0]
         )
@@ -219,7 +219,8 @@ def verify(
     require(policy["accepted_recovery"] == anchors["accepted_recovery"])
     require(config["installation"] == anchors["installation"])
     key = bytes.fromhex(policy["reviewer"])
-    require(hashlib.sha256(key).hexdigest() != authority["recovery_issuer"])
+    # Compare bytes: another spelling of the same digest must not look like another key.
+    require(hashlib.sha256(key).digest() != bytes.fromhex(authority["recovery_issuer"]))
     require(key not in (bytes.fromhex(config["owner_key"]), bytes.fromhex(config["issuer_key"])))
     reviewer = Ed25519PublicKey.from_public_bytes(key)
     apis = dict(software=website, data=records)
@@ -257,6 +258,7 @@ def admitted_controller(controller: type[Any], read_anchors: Callable[[], Doc]) 
 
     class Admitted(controller):  # type: ignore[misc]
         approved: bytes | None = None
+        admission_lookup = False
 
         def decision(self, config: Doc, sources: Doc, authority: Doc, *, lookup: bool) -> Doc:
             anchors = read_anchors()
@@ -268,6 +270,10 @@ def admitted_controller(controller: type[Any], read_anchors: Callable[[], Doc]) 
             return result
 
         def authorize(self, approval: Doc, key: Any) -> Doc:
+            # From here this instance may only read runner evidence, even if the inherited
+            # method calls sources() or authorization fails. Propose on a new instance.
+            self.admission_lookup = True
+            self.approved = None  # A failed authorization must not retain an earlier approval.
             config: Doc = super().authorize(approval, key)
             request = approval["request"]
             signed = encode(request["admission"])
@@ -281,7 +287,7 @@ def admitted_controller(controller: type[Any], read_anchors: Callable[[], Doc]) 
         def sources(self, config: Doc, authority: Doc, proof: Doc, pull: int) -> Doc:
             result: Doc = super().sources(config, authority, proof, pull)
             result["admission"] = self.decision(
-                config, result, authority, lookup=self.approved is not None
+                config, result, authority, lookup=self.admission_lookup
             )
             if self.approved is not None:
                 require(self.approved == encode(result["admission"]))

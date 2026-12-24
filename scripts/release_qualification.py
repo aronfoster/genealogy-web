@@ -35,6 +35,13 @@ def paths(values: list[str]) -> set[str]:
     return set(values)
 
 
+def dependency_paths(values: list[str]) -> set[str]:
+    # Names are literal. A wildcard would match nothing and silently assert independence.
+    names = paths(values)
+    require(not any(set("*?[").intersection(name) for name in names))
+    return names
+
+
 def overlaps(a: set[str], b: set[str]) -> bool:
     # A dependency on a directory covers its children, and replacing a
     # directory with a file can invalidate a dependency below it.
@@ -88,7 +95,7 @@ class Qualification:
             )
             require(tested == signed["tree"] and actual == change["tree"])
             require(bool(writes) and writes == change["paths"])
-            self.scopes[cursor] = paths(writes), paths(row["dependencies"])
+            self.scopes[cursor] = paths(writes), dependency_paths(row["dependencies"])
             prior.append(parent)
             cursor = parent
         return tuple(reversed(prior))
@@ -103,7 +110,7 @@ class Qualification:
         if not scope:
             raise ScopeReviewRequired("missing current review scope")
         writes = paths(change["paths"])
-        dependencies = paths(scope["dependencies"])
+        dependencies = dependency_paths(scope["dependencies"])
         if not writes or writes != paths(scope["paths"]):
             raise ScopeReviewRequired("changed review scope")
         for commit in change["intervening"]:
@@ -142,9 +149,10 @@ class Qualification:
 
     def preview(
         self, api: API, source: Doc, entry: Doc, key: Ed25519PublicKey, test: str
-    ) -> tuple[Doc, list[Doc]]:
+    ) -> tuple[Doc, list[Doc], list[str]]:
         prefix = [*self.prior, source["accepted"], *(m["commit"] for m in source["merges"])]
         changed: list[str] = []
+        names: set[str] = set()
         change = integration.verify_change(
             api,
             source,
@@ -154,8 +162,10 @@ class Qualification:
             self.objects,
             preview=True,
             paths=changed,
+            names=names,
         )
         route = self.classify(dict(change, paths=changed))
+        integration.check_route(route)
         require(profile(entry) == route.original_profile)
         require(
             profile(dict(checks=entry["checks"], pushes=entry["original_pushes"]))
@@ -166,7 +176,9 @@ class Qualification:
             require(bool(re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", check["path"])))
             require(workflow_blob(api, revision, check["path"]) == oid(check["blob"]))
         original: Doc = change["original"]
-        return original, route.integrated["pushes"]
+        # Planned or already deleted paths are valid, so report these without refusing them.
+        _, dependencies = self.scopes[change["commit"]]
+        return original, route.integrated["pushes"], sorted(dependencies - names)
 
 
 def runner(anchor: Doc, request: Doc, *, lookup: bool) -> Doc:

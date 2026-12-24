@@ -219,6 +219,26 @@ def test_parallel_owner_merges(tmp_path, schedule, gaps):
             assert row["integration"] == []
 
 
+@pytest.mark.parametrize("record", ["pull", "run"])
+def test_intermediate_base_stops_despite_verified_history(tmp_path, record):
+    # Reviewed on 0, then main moved to 10 and 13 before the merge.
+    case = scenario(tmp_path, WEB[:3])
+    if record == "pull":
+        base = case.api["pulls/12"]["base"]
+    else:
+        run = case.api["actions/runs/120"]
+        run["pull_requests"] = deepcopy(run["pull_requests"])
+        base = run["pull_requests"][0]["base"]
+    for accepted in (0, 13):
+        base["sha"] = case.commits[accepted]
+        assert verify(case, [])
+    base["sha"] = case.commits[10]
+    calls = []
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        verify(case, calls)
+    assert not calls
+
+
 @pytest.fixture(scope="module")
 def small(tmp_path_factory):
     return scenario(tmp_path_factory.mktemp("parallel"), WEB[:2])
@@ -703,6 +723,107 @@ def test_before_rejects_unverified_parallel_merge(case, fault):
         assert reads == 2
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "check-blob",
+        "push-blob",
+        "check-event",
+        "push-event",
+        "duplicate-push",
+        "check-index",
+        "push-index",
+        "negative-index",
+        "boolean-index",
+    ],
+)
+def test_before_rejects_unusable_parallel_route(case, fault):
+    import release_review
+
+    parallel_policy(case)
+    policy = case.anchor["qualification"]
+    latest = policy["reviews"][integration.digest(case.source["merges"][-1]["original"])]
+    matrix = deepcopy(latest["matrix"])
+    pairs = [[0, 0]]
+    if fault == "check-blob":
+        matrix["checks"][0]["blob"] = "a" * 40
+    elif fault == "push-blob":
+        matrix["pushes"][0]["blob"] = "a" * 40
+    elif fault == "check-event":
+        matrix["checks"][0]["event"] = "push"
+    elif fault == "push-event":
+        matrix["pushes"][0]["event"] = "pull_request"
+    elif fault == "duplicate-push":
+        matrix["pushes"] *= 2
+    elif fault == "check-index":
+        pairs = [[len(matrix["checks"]), 0]]
+    elif fault == "push-index":
+        pairs = [[0, len(matrix["pushes"])]]
+    elif fault == "negative-index":
+        pairs = [[0, -1]]
+    elif fault == "boolean-index":
+        pairs = [[0, False]]
+    latest["parallel"] = dict(matrix=matrix, equivalents=pairs)
+    case.anchor["profiles"].append(admission.profile(matrix))
+    case.anchor["policy_sha256"] = integration.digest(policy)
+    request = open_parallel(case)
+    register = dict(data=case.anchor, reviewer=case.key.public_key().public_bytes_raw().hex())
+
+    def before():
+        return release_review.review(case.api.__getitem__, register, "data", request, "before")
+
+    if fault is None:
+        assert before()["planned_pushes"] == matrix["pushes"]
+    else:
+        with pytest.raises(ValueError, match="release evidence mismatch"):
+            before()
+
+
+def test_before_reports_absent_dependencies_without_refusing(case):
+    import release_review
+
+    parallel_policy(case)
+    policy = case.anchor["qualification"]
+    latest = policy["reviews"][integration.digest(case.source["merges"][-1]["original"])]
+    request = open_parallel(case)
+    register = dict(data=case.anchor, reviewer=case.key.public_key().public_bytes_raw().hex())
+
+    def before(*dependencies):
+        latest["dependencies"] = list(dependencies)
+        case.anchor["policy_sha256"] = integration.digest(policy)
+        return release_review.review(case.api.__getitem__, register, "data", request, "before")
+
+    # An existing file, a directory and a file added by the reviewed change are known.
+    known = (".github/workflows/test.yml", ".github", "item13")
+    assert before(*known)["absent_dependencies"] == []
+    planned = ("planned/file", ".github/workflows/tset.yml")
+    assert before(*known, *planned)["absent_dependencies"] == sorted(planned)
+    for wildcard in ("item1*", "item1?", "item[1]0"):
+        with pytest.raises(ValueError, match="release evidence mismatch"):
+            before(wildcard)
+    # Real interactions still stop, whether the dependency is a file or directory.
+    with pytest.raises(integration.ScopeReviewRequired, match="interacting changes"):
+        before("item10")
+
+
+def test_deleted_dependency_is_known(tmp_path):
+    case = scenario(tmp_path, WEB[:1])
+
+    def git(*args):
+        return check_output(["git", "-C", tmp_path, *args], text=True).strip()
+
+    parent = case.commits[10]
+    git("switch", "-qc", "delete", parent)
+    git("rm", "-q", "item10")
+    git("commit", "-qm", "delete")
+    head = git("rev-parse", "HEAD")
+    merged = git("commit-tree", head + "^{tree}", "-p", parent, "-p", head, "-m", "merge")
+    names = set()
+    integration.replay(tmp_path / ".git/objects", parent, head, parent, merged, names=names)
+    assert {"item10", "side10", ".github/workflows"} <= names
+
+
 def test_installed_parallel_review(case, installed, tmp_path):
     parallel_policy(case)
     policy = case.anchor["qualification"]
@@ -714,6 +835,17 @@ def test_installed_parallel_review(case, installed, tmp_path):
     case.anchor["profiles"].append(admission.profile(matrix))
     case.anchor["policy_sha256"] = integration.digest(policy)
     run, directory, _ = installed("review")
+    # Git replay must use the test's scratch volume, not fall back to /tmp.
+    git = tmp_path / "git"
+    real_git = git.resolve()
+    git.unlink()
+    git.write_text(f"""#!{sys.executable} -I
+import os,sys
+from pathlib import Path
+assert Path.cwd().is_relative_to({str(tmp_path.resolve())!r})
+os.execv({str(real_git)!r}, ['git', *sys.argv[1:]])
+""")
+    git.chmod(0o700)
     register = protected(
         tmp_path / "register",
         admission.encode(
@@ -840,13 +972,16 @@ def test_replayed_run_links_may_follow_actual_parent(candidate, case, mode, faul
         assert not candidate.executor.calls
 
 
+@pytest.mark.parametrize("fault", ["sha", "ref"])
 @pytest.mark.parametrize("capture", [True, False])
-def test_unreplayed_payload_requires_exact_link_base(case, capture):
+def test_unreplayed_payload_requires_exact_link_base(case, capture, fault):
     entry = case.source["merges"][0]
     if capture:
         case.api["pulls/10"].update(state="open", merged=False)
     assert admission.review_payload(case.api.__getitem__, case.source, entry, capture=capture)
-    case.api["actions/runs/100"]["pull_requests"][0]["base"]["sha"] = entry["commit"]
+    run = case.api["actions/runs/100"]
+    run["pull_requests"] = deepcopy(run["pull_requests"])  # The PR's own base stays valid.
+    run["pull_requests"][0]["base"][fault] = entry["commit"] if fault == "sha" else "other"
     with pytest.raises(ValueError, match="release evidence mismatch"):
         admission.review_payload(case.api.__getitem__, case.source, entry, capture=capture)
 
@@ -971,6 +1106,158 @@ def test_signed_decision_cannot_drift(candidate, stage, fault):
         else:
             instance.sources(config, authority, {}, 2)
     assert all(call["operation"] == "current" for call in candidate.executor.calls)
+
+
+@pytest.mark.parametrize("fault", ["signature", "evidence"])
+def test_failed_authorization_clears_earlier_approval(candidate, fault):
+    config, sources, website, records, anchors = candidate.values
+    authority = candidate.authority
+
+    class Registration:
+        def __init__(self):
+            self.website = website.__getitem__
+            self.records = SimpleNamespace(api=records.__getitem__)
+
+        def sources(self, *args):
+            return deepcopy(sources)
+
+        def authorize(self, approval, key):
+            key.verify(approval["signature"], admission.encode(approval["request"]))
+            return config
+
+    instance = admission.admitted_controller(Registration, lambda: anchors)()
+    request = dict(instance.sources(config, authority, {}, 2), authority=authority)
+    approval = dict(request=request, signature=candidate.owner.sign(admission.encode(request)))
+    key = candidate.owner.public_key()
+    instance.authorize(approval, key)
+    assert instance.approved == admission.encode(request["admission"])
+    candidate.executor.receipts.clear()
+    candidate.executor.calls.clear()
+    if fault == "signature":
+        approval["signature"] = bytes(64)
+        error = InvalidSignature
+    else:
+        records["actions/runs/131"]["conclusion"] = "failure"
+        error = ValueError
+    with pytest.raises(error):
+        instance.authorize(approval, key)
+    assert instance.approved is None
+    with pytest.raises(ValueError):
+        instance.sources(config, authority, {}, 2)
+    assert all(call["operation"] == "current" for call in candidate.executor.calls)
+
+
+@pytest.mark.parametrize("evidence", [True, False])
+def test_nested_sources_cannot_start_work_during_authorization(candidate, evidence):
+    config, sources, website, records, anchors = candidate.values
+    authority = candidate.authority
+    nested = []
+
+    class Registration:
+        def __init__(self):
+            self.website = website.__getitem__
+            self.records = SimpleNamespace(api=records.__getitem__)
+
+        def sources(self, *args):
+            return deepcopy(sources)
+
+        def authorize(self, approval, key):
+            nested.append(self.sources(config, authority, {}, 2)["admission"])
+            return config
+
+    cls = admission.admitted_controller(Registration, lambda: anchors)
+    request = dict(cls().sources(config, authority, {}, 2), authority=authority)
+    calls = candidate.executor.calls
+    assert "execute" in {call["operation"] for call in calls}
+    calls.clear()
+    if evidence:
+        cls().authorize(dict(request=request), None)
+        assert nested == [request["admission"]]
+    else:
+        candidate.executor.receipts.clear()
+        with pytest.raises(ValueError, match="release evidence mismatch"):
+            cls().authorize(dict(request=request), None)
+        assert not nested
+    assert {call["operation"] for call in calls} == {"current"}
+    # A new instance can still propose and request missing work.
+    calls.clear()
+    assert cls().sources(config, authority, {}, 2)["admission"]["candidate"]
+    assert "execute" in {call["operation"] for call in calls}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "predecessor",
+        "recovery-issuer",
+        "recovery-issuer-uppercase",
+        "recovery-issuer-spaced",
+        "unchanged-source-pin",
+    ],
+)
+def test_register_identities_block_before_dispatch(candidate, fault):
+    from hashlib import sha256
+
+    config, sources, website, records, anchors = candidate.values
+    authority = candidate.authority
+    if fault == "predecessor":
+        anchors["predecessor"] = "other"
+    elif fault and fault.startswith("recovery-issuer"):
+        issuer = sha256(bytes.fromhex(anchors["reviewer"]))
+        authority["recovery_issuer"] = {
+            "recovery-issuer": issuer.hexdigest(),
+            "recovery-issuer-uppercase": issuer.hexdigest().upper(),
+            "recovery-issuer-spaced": issuer.digest().hex(" "),
+        }[fault]
+    elif fault == "unchanged-source-pin":
+        assert not config["admission"]["software"]["merges"]
+        anchors["software"]["policy_sha256"] = "f" * 64
+
+    def decide():
+        return admission.verify(
+            config,
+            sources,
+            website.__getitem__,
+            records.__getitem__,
+            anchors,
+            authority,
+            lookup=False,
+        )
+
+    if fault is None:
+        assert decide()["decisions"]
+    else:
+        with pytest.raises(ValueError, match="release evidence mismatch"):
+            decide()
+        assert not candidate.executor.calls
+
+
+@pytest.mark.parametrize("spell", [str.upper, lambda value: bytes.fromhex(value).hex(" ")])
+def test_key_and_signature_hex_spellings(candidate, spell):
+    config, _, _, _, anchors = candidate.values
+    policy = config["admission"]
+    policy["reviewer"] = anchors["reviewer"] = spell(anchors["reviewer"])
+    for name in ("owner_key", "issuer_key"):
+        config[name] = spell(config[name])
+    entry = policy["data"]["merges"][-1]
+    signature = entry["signature"]
+    entry["signature"] = spell(signature)
+    propose = fixtures.controller(candidate.values)
+    decision = json.loads(propose())["admission"]["decisions"]["data"]
+    # The supplied text is bound unchanged, never silently normalized.
+    assert decision["merges"][-1]["change"]["signature"] == entry["signature"] != signature
+    candidate.executor.calls.clear()
+    for malformed in ("0x" + signature, signature[:-1], signature[:-2], signature + "00"):
+        entry["signature"] = malformed
+        with pytest.raises((ValueError, InvalidSignature)):
+            propose()
+    entry["signature"] = signature
+    # Decoded comparison still catches a reused key under another spelling.
+    config["owner_key"] = bytes.fromhex(anchors["reviewer"]).hex()
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        propose()
+    assert not candidate.executor.calls
 
 
 @pytest.mark.parametrize(

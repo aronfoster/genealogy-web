@@ -265,6 +265,9 @@ def test_review_then_reservation(sample):
     reserved = read()
     owner.public_key().verify(approval, reserved)
     issuer.public_key().verify(issuer.sign(reserved), proposal)
+    decision = json.loads(proposal)["admission"]
+    for source in decision["decisions"].values():
+        assert [r["request"]["candidate"] for r in source["final"]] == [decision["candidate"]]
 
 
 JOBS = "actions/runs/10/attempts/1/jobs?per_page=100&page=1"
@@ -573,6 +576,7 @@ def test_race_during_capture(handoff, change):
         "runner",
         "steps",
         "attempt",
+        "evidence-attempt",
         "success",
         "queued",
         "failed",
@@ -657,6 +661,8 @@ def test_only_authenticated_inactive_edits_can_follow_validation(handoff, review
         job["steps"] = [{"conclusion": "skipped"}]
     elif fault == "attempt":
         job["run_attempt"] += 1
+    elif fault == "evidence-attempt":
+        evidence["attempt"] += 1
     elif fault == "success":
         other["conclusion"] = "success"
     elif fault == "queued":
@@ -853,7 +859,11 @@ def installed(tmp_path):
                     *args,
                 ],
                 cwd=tmp_path,
-                env={"PYTHONPATH": str(tmp_path), "PATH": str(tmp_path)},
+                env={
+                    "PYTHONPATH": str(tmp_path),
+                    "PATH": str(tmp_path),
+                    "TMPDIR": str(tmp_path),
+                },
                 capture_output=True,
                 timeout=60,
             )
