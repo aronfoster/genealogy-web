@@ -11,6 +11,7 @@ import { indicatorLabel } from "./indicator_labels.mjs";
 
 import { browserInputs } from "./browser_inputs.mjs";
 const inputs = browserInputs();
+const slaveHelp = "Records document this person’s enslavement.";
 const base = process.env.INDICATOR_TEST_URL;
 assert(base, "Run through scripts/check_person_indicators.py");
 const browser = await chromium.launch({
@@ -94,7 +95,7 @@ try {
     }
     const overlap = page.locator(".person-card").nth(5);
     const accessible = await overlap.ariaSnapshot();
-    for (const text of ["Deceased", "Died in childhood", "Enslaved person"]) {
+    for (const text of ["Deceased", "Died in childhood", "Slave"]) {
       assert(accessible.includes(text), text);
     }
     assert(
@@ -118,7 +119,6 @@ try {
       "Deceased",
       "Died in childhood",
       "Died in infancy",
-      "Enslaved person",
       "Family tree",
       "Female",
       "Female (inferred from name)",
@@ -127,6 +127,7 @@ try {
       "Male (inferred from name)",
       "Possible family connection",
       "Presumed deceased",
+      "Slave",
     ]);
     assert.deepEqual(
       await summaries.locator(".indicator-tooltip").allTextContents(),
@@ -219,7 +220,14 @@ try {
     );
     await page.goto(base + "/indicator-profile");
     await page.evaluate(() => document.fonts.ready);
-    await checkHeadingOrder(page.locator(".person-heading:has(h1)"), "h1");
+    const profileHeading = page.locator(".person-heading:has(h1)");
+    await checkHeadingOrder(profileHeading, "h1");
+    assert.equal(
+      await profileHeading
+        .getByRole("button", { name: "Slave", exact: true })
+        .count(),
+      1,
+    );
     const miniCard = page.locator("aside .person-card");
     await checkHeadingOrder(miniCard, "h3");
     assert.equal(
@@ -278,7 +286,7 @@ try {
     await page.evaluate(() => window.getSelection().toString().length > 0),
   );
   const neighbor = page.getByRole("button", {
-    name: "Enslaved person",
+    name: "Slave",
     exact: true,
   });
   await neighbor.hover();
@@ -345,6 +353,12 @@ try {
     /Synthetic evidence destination/,
   );
 
+  await page.goto(base + "/indicator-review");
+  await neighbor.click();
+  const slavePanel = neighbor.locator("..").locator(".indicator-panel");
+  assert.equal(await slavePanel.locator("strong").innerText(), "Slave");
+  assert.equal(await slavePanel.locator("p").innerText(), slaveHelp);
+
   const touchContext = await browser.newContext({
     viewport: { width: 320, height: 900 },
     hasTouch: true,
@@ -379,6 +393,10 @@ try {
   assert.match(legend, /historical first-name usage/);
   assert.match(legend, /more than 110 years/);
   assert.doesNotMatch(legend, /Other person in records|independent of family/i);
+  const slaveLegend = touch.locator(".indicator-legend li").filter({
+    has: touch.locator("strong").filter({ hasText: /^Slave:$/ }),
+  });
+  assert.equal(await slaveLegend.innerText(), `Slave: ${slaveHelp}`);
   const noScripts = await browser.newContext({
     javaScriptEnabled: false,
     viewport: { width: 1280, height: 1000 },
@@ -390,7 +408,7 @@ try {
     exact: true,
   });
   const nativeFocused = native.getByRole("button", {
-    name: "Enslaved person",
+    name: "Slave",
     exact: true,
   });
   await nativeOpen.focus();
