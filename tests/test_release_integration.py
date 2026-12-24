@@ -352,6 +352,38 @@ def test_unexpected_tree_and_conflict(tmp_path):
         integration.replay(objects, base, conflict, parent, forged(conflict))
 
 
+def test_replay_rejects_changed_file_delta_despite_clean_merge(tmp_path):
+    def git(*args):
+        return check_output(["git", "-C", tmp_path, *args], text=True).strip()
+
+    def commit(name, text):
+        (tmp_path / name).write_text(text)
+        git("add", name)
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Example")
+    git("config", "user.email", "example@example.invalid")
+    base = commit("story", "first\nmiddle\nlast\n")
+    git("switch", "-qc", "topic")
+    head = commit("story", "reviewed\nmiddle\nlast\n")
+    git("switch", "-q", "main")
+
+    def replay(parent):
+        tree = git("merge-tree", "--write-tree", parent, head)
+        merged = git("commit-tree", tree, "-p", parent, "-p", head, "-m", "merge")
+        paths = []
+        integration.replay(tmp_path / ".git/objects", base, head, parent, merged, paths=paths)
+        return paths
+
+    assert replay(commit("other", "independent\n")) == ["story"]
+    # Git combines the two edits, but the reviewed old and new story blobs both changed.
+    parent = commit("story", "first\nmiddle\nconcurrent\n")
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        replay(parent)
+
+
 def test_installed_replay_preserves_names_and_rejects_nonregular_changes(tmp_path):
     case = scenario(tmp_path, WEB[:1])
     base, parent = case.commits[0], case.commits[10]
@@ -1072,6 +1104,29 @@ def test_outstanding_review_across_acceptance(candidate, case, fault):
         assert new["change"]["intervening"] == [parent]
         assert new["change"]["original"] == b["original"]
         assert new["integration"][0]["request"]["commit"] == b["commit"]
+
+
+def test_proposal_rechecks_software_after_data_execution(candidate, monkeypatch):
+    import release_qualification
+
+    anchors = candidate.values[-1]
+    original = release_qualification.runner
+
+    def run(anchor, request, *, lookup):
+        result = original(anchor, request, lookup=lookup)
+        if not lookup and anchor is anchors["data"]:
+            # A newer success supersedes the software result already returned over the socket.
+            for receipt in candidate.executor.receipts.values():
+                if receipt["request"]["repository"][0] == anchors["software"]["id"]:
+                    receipt["attempt"] = 2
+        return result
+
+    monkeypatch.setattr(release_qualification, "runner", run)
+    propose = fixtures.controller(candidate.values)
+    with pytest.raises(ValueError, match="release evidence mismatch"):
+        propose()
+    decisions = json.loads(propose())["admission"]["decisions"]
+    assert decisions["software"]["final"][0]["attempt"] == 2
 
 
 @pytest.mark.parametrize("fault", ["register", "superseded", "failed", "wrong-tree", "peer"])

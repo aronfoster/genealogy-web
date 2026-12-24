@@ -158,6 +158,16 @@ on a reserved retry. See `release_qualification.runner`.
   is an external prerequisite. No local command or candidate receipt fallback
   exists.
 
+**Reservation guard.** The external controller and runner must serialize
+reservations and updates to runner evidence. For initial issuance and every
+reserved retry, keep the current result stable for each integration and
+final check in both sources from the start of guarded validation until the
+controller durably records or confirms the reservation. This applies to
+every writer, including those that queue new attempts, publish results or
+invalidate evidence. Keep `current` reads available throughout and return
+the latest state. The adapter compares responses but cannot prevent a
+change after its last lookup.
+
 Keep the full `request.admission` private. It contains the enrollment digest,
 candidate digest and both decisions, including original evidence, integrated
 trees, push jobs, equivalences and execution receipts. The controller compares
@@ -315,10 +325,12 @@ still independently verify the request, signature, enrollment and evidence.
   enabling issuance, independently verify that the installed controller
   carries the full decision and `authority` in the signed request, calls
   `authorize` and rechecks `sources` under its reservation guard on the
-  same instance, including reserved retries. A sealed retry must reuse the
-  immutable seal. The adapter cannot distinguish sealed state on its own;
-  calls to `authorize` require current evidence. Keep issuance disabled
-  until the actual controller, service isolation and retry behavior are proven.
+  same instance, including reserved retries. For a sealed retry, the
+  controller must reuse the immutable seal without repeating admission.
+  The adapter cannot identify sealed state; `authorize` always requires
+  current evidence. Keep issuance disabled until the actual controller,
+  [runner coordination under the reservation guard](#independent-execution-and-binding),
+  service isolation and retry behavior are proven.
 * **Host admin.** split_update receives via split_bundle and checks
   split_receipts, split_policy and split_slots. It still needs backup,
   deploy, provisioning.core and an accepted admin package with canonical
