@@ -32,6 +32,7 @@ from starlette.routing import Route
 
 from genealogy.auth.config import AuthConfig
 from genealogy.auth.database import AuthzStore
+from genealogy.auth.firebase import FirebaseVerifier
 from genealogy.auth.http import FamilyAuth
 from genealogy.auth.identity import Identity, InvalidIdentity
 from genealogy.feedback.config import FeedbackConfig
@@ -47,34 +48,46 @@ from genealogy.web.repository import PostgresStore
 
 IDENTITY = Identity("synthetic", "browser-user", "browser@example.com", "browser@example.com")
 TOKENS = {
-    "synthetic-token": IDENTITY,
-    "synthetic-google-token": IDENTITY,
-    "synthetic-collision-token": Identity(
-        "synthetic", "changed-uid", "browser@example.com", "browser@example.com"
-    ),
-    "synthetic-new-token": Identity("synthetic", "new-user", "new@example.com", "new@example.com"),
-    "synthetic-preauth-token": Identity(
-        "synthetic", "preauth-user", "preauth@example.com", "preauth@example.com"
-    ),
+    "synthetic-token": ("password", "browser-user", "Browser@example.com"),
+    "synthetic-google-token": ("google.com", "browser-user", "browser@example.com"),
+    "synthetic-collision-token": ("google.com", "changed-uid", "browser@example.com"),
+    "synthetic-new-token": ("google.com", "new-user", "new@example.com"),
+    "synthetic-preauth-token": ("google.com", "preauth-user", "preauth@example.com"),
 }
 
 
-class SyntheticVerifier:
+class SyntheticVerifier(FirebaseVerifier):
+    """Exercise reader claim admission with invented claims, never the Admin SDK.
+
+    The Web SDK drives distinct flows. Same UID and provider labels are fixture
+    inputs, not evidence of live Firebase linking or mailbox control. The
+    exchange also omits the production check for a recent sign-in.
+    """
+
     failed = False
 
-    def session_identity(self, cookie: str) -> Identity:
-        if self.failed:
-            raise OSError("synthetic verifier outage")
-        if cookie == "synthetic-cookie":
-            return IDENTITY
-        if cookie not in TOKENS:
-            raise InvalidIdentity("synthetic invalid cookie")
-        return TOKENS[cookie]
+    def __init__(self) -> None:
+        self.project = "synthetic"
 
-    def exchange(self, token: str) -> tuple[Identity, str]:
+    def verify(self, token: str, *, session: bool) -> dict[str, object]:
+        if session and self.failed:
+            raise OSError("synthetic verifier outage")
+        if session and token == "synthetic-cookie":
+            token = "synthetic-token"
         if token not in TOKENS:
             raise InvalidIdentity("synthetic invalid token")
-        return TOKENS[token], "synthetic-cookie" if token == "synthetic-token" else token
+        provider, uid, email = TOKENS[token]
+        return {
+            "aud": self.project,
+            "sub": uid,
+            "email": email,
+            "email_verified": True,
+            "firebase": {"sign_in_provider": provider},
+        }
+
+    def exchange(self, token: str) -> tuple[Identity, str]:
+        identity = self._reader_identity(self.verify(token, session=False))
+        return identity, "synthetic-cookie" if token == "synthetic-token" else token
 
 
 class SyntheticFeedback(FeedbackDelivery):
