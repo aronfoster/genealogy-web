@@ -6,6 +6,7 @@ import argparse
 import configparser
 import grp
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -16,8 +17,8 @@ import time
 import zlib
 from pathlib import Path
 
-from asset_transfer import sync_directory
-from combined_preflight import held_lock, legacy_state
+from asset_transfer import open_verified, sync_directory
+from combined_preflight import compare_backup, held_lock, legacy_state
 from operation_files import (
     Stop,
     atomic,
@@ -490,20 +491,218 @@ class Site:
                 raise Stop("Readiness failed")
             time.sleep(1)
 
-    def start(self, target, previous, recovery):
-        link = self.root / "current.next"
+    def switch_link(self, name, target_path):
+        link = self.root / f"{name}.next"
         if link.is_symlink():
             link.unlink()
-        link.symlink_to(release(self.root, target))
-        link.replace(self.root / "current")
+        link.symlink_to(target_path)
+        link.replace(self.root / name)
+        sync_directory(self.root)
+
+    def measure_predecessor(self, active_commit):
+        import backup_archive
+
+        row = (
+            run(
+                "psql",
+                "-XwAt",
+                "-d",
+                self.service,
+                "-c",
+                "SELECT generation, corpus_commit, row_count "
+                "FROM genealogy.active_generation JOIN operations.import_run USING(generation)",
+                output=subprocess.PIPE,
+                timeout=15,
+            )
+            .decode()
+            .strip()
+        )
+        parts = row.split("|")
+        if len(parts) != 3:
+            raise Stop("Cannot measure active combined generation")
+        generation, corpus_commit, row_count = parts[0], parts[1], int(parts[2])
+        if corpus_commit != active_commit:
+            raise Stop("Active database commit differs from combined release")
+        assets = {}
+        for path in sorted(self.assets.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                entry = dict(byte_size=path.stat().st_size, sha256=backup_archive.digest(path))
+                with open_verified(path, entry):
+                    assets[str(Path("assets") / path.relative_to(self.assets))] = entry
+        if not assets:
+            raise Stop("Combined predecessor asset inventory is empty")
+        return dict(
+            previous=dict(commit=active_commit, generation=generation, rows=row_count),
+            previous_assets=assets,
+        )
+
+    def export_live_authz(self, work):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        from genealogy.auth import operator as authz_operator
+
+        out = work / "live-authz.json"
+        with psycopg.connect(self.service, row_factory=dict_row) as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            db.execute("SET LOCAL ROLE genealogy_authz_operator")
+            db.execute("SET LOCAL timezone='UTC'")
+            authz_operator.run(db, argparse.Namespace(command="export", output=out))
+        return json.loads(out.read_bytes())
+
+    def start(self, target, previous, recovery):
+        self.switch_link("current", release(self.root, target))
         state = dict(runtime_commit=target, previous_commit=previous, phase="starting")
         write_json(self.journal, dict(state, recovery=recovery))
         self.control("start")
         self.probe()
         write_json(self.journal, dict(state, phase=READY))
 
-    def update(self, action):
+    def _split_rollback(self, updates):
+        from combined_adoption import (
+            SPLIT_INSTALLATION,
+            SPLIT_PENDING,
+            SPLIT_RECEIPT,
+            read_private_json,
+        )
+
+        pending_path = updates / SPLIT_PENDING
+        install_path = updates / SPLIT_INSTALLATION
+        receipt_path = updates / SPLIT_RECEIPT
+
+        # Interrupted adoption before split-installation.json was finalized:
+        # recover the combined predecessor while preserving split-authority and legacy journals.
+        if os.path.lexists(pending_path) and not os.path.lexists(install_path):
+            pending = read_private_json(pending_path)
+            old = read_json(self.journal)
+            predecessor = pending.get("predecessor_commit")
+            if (
+                pending.get("operation") != "adopt"
+                or not isinstance(predecessor, str)
+                or predecessor != old["runtime_commit"]
+            ):
+                raise Stop("Check previous adoption operation")
+            predecessor_path = release(self.root, predecessor)
+            self.control("stop")
+            split_link = self.root / "split-current"
+            if split_link.is_symlink():
+                split_link.unlink()
+            self.switch_link("current", predecessor_path)
+            self.control("start")
+            self.probe()
+            pending_path.unlink()
+            sync_directory(updates)
+            say(f"Recovered combined predecessor. {predecessor[:12]} is serving.")
+            return
+
+        if not os.path.lexists(install_path) or not os.path.lexists(receipt_path):
+            raise Stop("Inconsistent split installation state")
+
+        receipt = read_private_json(receipt_path)
+
+        # Interrupted split rollback: recover last working split reader first.
+        if os.path.lexists(pending_path):
+            pending = read_private_json(pending_path)
+            if (
+                pending.get("operation") != "rollback"
+                or pending.get("phase") not in ("stopping", "starting")
+                or not isinstance(pending.get("recovery"), dict)
+            ):
+                raise Stop("Check previous split operation")
+            recovery = pending["recovery"]
+            target_commit = recovery["active_commit"]
+            target_path = release(self.root, target_commit)
+            self.control("stop")
+            self.switch_link("split-current", target_path)
+            self.switch_link("current", target_path)
+            self.control("start")
+            self.probe()
+            write_json(
+                receipt_path,
+                dict(
+                    receipt,
+                    active_role=recovery["active_role"],
+                    active_commit=target_commit,
+                    active_generation=recovery["active_generation"],
+                    phase=READY,
+                ),
+            )
+            pending_path.unlink()
+            sync_directory(updates)
+            say(f"Recovered the last working split reader. {target_commit[:12]} is serving.")
+            return
+
+        if receipt.get("phase") != READY:
+            raise Stop("Check previous split operation")
+        if receipt.get("active_role") != "primary":
+            raise Stop("No previous release")
+        recovery_slot = receipt["recovery"]
+        target_commit = recovery_slot["commit"]
+        target_path = release(self.root, target_commit)
+        active_commit = receipt["active_commit"]
+        active_path = release(self.root, active_commit)
+        recovery_state = dict(
+            active_role=receipt["active_role"],
+            active_commit=active_commit,
+            active_generation=receipt["active_generation"],
+        )
+        write_json(
+            pending_path,
+            dict(operation="rollback", phase="stopping", recovery=recovery_state),
+        )
+        try:
+            self.control("stop")
+            self.switch_link("split-current", target_path)
+            self.switch_link("current", target_path)
+            write_json(
+                pending_path,
+                dict(operation="rollback", phase="starting", recovery=recovery_state),
+            )
+            self.control("start")
+            self.probe()
+        except BaseException:
+            say("Split rollback failed. Restarting active split reader on current database.")
+            self.control("stop")
+            self.switch_link("split-current", active_path)
+            self.switch_link("current", active_path)
+            self.control("start")
+            self.probe()
+            pending_path.unlink(missing_ok=True)
+            sync_directory(updates)
+            say("Original split reader ready.")
+            raise
+        write_json(
+            receipt_path,
+            dict(
+                receipt,
+                active_role="recovery",
+                active_commit=target_commit,
+                active_generation=recovery_slot["generation"],
+                phase=READY,
+            ),
+        )
+        pending_path.unlink()
+        sync_directory(updates)
+        say("Split recovery baseline ready.")
+
+    def adopt(self, plan_path, trust_path, backup_path):
+        import backup_archive
+        from combined_adoption import (
+            SPLIT_AUTHORITY,
+            SPLIT_DELIVERIES,
+            SPLIT_INSTALLATION,
+            SPLIT_PENDING,
+            SPLIT_RECEIPT,
+            bootstrap_authority,
+            check_current_policy,
+            load_trust,
+            read_private_json,
+            validate_legacy_journals,
+            verify_adoption_plan,
+        )
+
         state = self.operator / "provision"
+        updates = state / "updates"
         self.journal = self.root / "operation.json"
         self.units = ["genealogy.service"]
         if self.owner_unit.exists():
@@ -511,7 +710,180 @@ class Site:
         lock = self.root / "deploy.lock"
         with locked(state / "operation.lock"), locked(lock) as fd:
             held_lock(lock, fd)
-            legacy_state(state / "updates", host=True)
+            validate_legacy_journals(updates)
+            if os.path.lexists(updates / SPLIT_INSTALLATION) or os.path.lexists(
+                updates / SPLIT_RECEIPT
+            ):
+                raise Stop("Split installation already adopted")
+            if os.path.lexists(updates / SPLIT_DELIVERIES):
+                raise Stop("Existing split state requires reconciliation")
+
+            self.config = read_json(self.operator / "config.json")
+            old = read_json(self.journal)
+            active = old["runtime_commit"]
+            if old.get("phase") != READY:
+                raise Stop("Check previous operation")
+            old_path = release(self.root, active)
+
+            trust = load_trust(trust_path)
+            plan = verify_adoption_plan(plan_path, trust)
+            if plan.predecessor_commit != active:
+                raise Stop("Adoption predecessor does not match active combined release")
+
+            primary_path = release(self.root, plan.primary.commit)
+            release(self.root, plan.recovery.commit)
+
+            pending_path = updates / SPLIT_PENDING
+            pending = None
+            if os.path.lexists(pending_path):
+                pending = read_private_json(pending_path)
+                if (
+                    pending.get("operation") != "adopt"
+                    or pending.get("phase") not in ("staged", "switching", "starting")
+                    or pending.get("adoption_sha256") != plan.adoption_sha256
+                    or pending.get("predecessor_commit") != active
+                    or pending.get("backup_sha256") != plan.backup_sha256
+                    or pending.get("primary")
+                    != dict(commit=plan.primary.commit, generation=plan.primary.generation)
+                    or pending.get("recovery")
+                    != dict(commit=plan.recovery.commit, generation=plan.recovery.generation)
+                    or pending.get("policy_epoch") != plan.policy_epoch
+                ):
+                    raise Stop("Conflicting unfinished split adoption")
+            else:
+                if (self.root / "current").resolve() != old_path or os.path.lexists(
+                    self.root / "split-current"
+                ):
+                    raise Stop("Unexpected combined release pointer")
+
+            # Verify backup archive and live combined predecessor before cutover.
+            with tempfile.TemporaryDirectory() as directory:
+                if pending is None or pending["phase"] == "staged":
+                    if (self.root / "current").resolve() != old_path:
+                        raise Stop("Combined release pointer changed before switch")
+                    self.database()
+                    measured = self.measure_predecessor(active)
+                    if measured != plan.predecessor:
+                        raise Stop("Inconsistent combined predecessor")
+                    live = self.export_live_authz(Path(directory))
+                    compare_backup(backup_path, plan.backup_sha256, measured, live)
+                else:
+                    if (self.root / "current").resolve() not in (old_path, primary_path):
+                        raise Stop("Unexpected release pointer during adoption recovery")
+                    backup_archive.verify_copy(backup_path, plan.backup_sha256)
+
+            authority = updates / SPLIT_AUTHORITY
+            bootstrap_authority(self.root, authority, trust, plan.policy_envelope)
+            check_current_policy(self.root, authority, plan)
+
+            pending_record = dict(
+                operation="adopt",
+                phase="staged",
+                adoption_sha256=plan.adoption_sha256,
+                predecessor_commit=active,
+                backup_sha256=plan.backup_sha256,
+                primary=dict(commit=plan.primary.commit, generation=plan.primary.generation),
+                recovery=dict(commit=plan.recovery.commit, generation=plan.recovery.generation),
+                policy_epoch=plan.policy_epoch,
+            )
+            if pending is None:
+                write_json(
+                    self.root / "stage-inventory.json",
+                    dict(
+                        version=1,
+                        installation=plan.installation,
+                        adopted_from=plan.predecessor,
+                        backup_sha256=plan.backup_sha256,
+                        primary=pending_record["primary"],
+                        recovery=pending_record["recovery"],
+                    ),
+                )
+                write_json(pending_path, pending_record)
+
+            # Final pre-switch guard under deploy.lock and policy.lock.
+            held_lock(lock, fd)
+            check_current_policy(self.root, authority, plan)
+            write_json(pending_path, dict(pending_record, phase="switching"))
+
+            say("Switching combined host to split primary reader")
+            try:
+                self.control("stop")
+                # Recheck policy authority before pointing traffic to primary.
+                check_current_policy(self.root, authority, plan)
+                self.switch_link("split-current", primary_path)
+                self.switch_link("current", primary_path)
+                write_json(pending_path, dict(pending_record, phase="starting"))
+                self.control("start")
+                self.probe()
+            except BaseException:
+                say("Adoption failed. Restarting combined predecessor on current database.")
+                self.control("stop")
+                split_link = self.root / "split-current"
+                if split_link.is_symlink():
+                    split_link.unlink()
+                self.switch_link("current", old_path)
+                self.control("start")
+                self.probe()
+                pending_path.unlink(missing_ok=True)
+                sync_directory(updates)
+                say("Combined predecessor ready.")
+                raise
+
+            write_json(
+                updates / SPLIT_INSTALLATION,
+                dict(
+                    version=1,
+                    installation=plan.installation,
+                    adoption_key=trust.adoption_key,
+                    policy_key=trust.policy_key,
+                    adopted_from=plan.predecessor,
+                    backup_sha256=plan.backup_sha256,
+                    primary=pending_record["primary"],
+                    recovery=pending_record["recovery"],
+                ),
+            )
+            write_json(
+                updates / SPLIT_RECEIPT,
+                dict(
+                    version=1,
+                    installation=plan.installation,
+                    phase=READY,
+                    active_role="primary",
+                    active_commit=plan.primary.commit,
+                    active_generation=plan.primary.generation,
+                    primary=pending_record["primary"],
+                    recovery=pending_record["recovery"],
+                    predecessor_commit=active,
+                    adoption_sha256=plan.adoption_sha256,
+                    backup_sha256=plan.backup_sha256,
+                    policy_epoch=plan.policy_epoch,
+                ),
+            )
+            pending_path.unlink()
+            sync_directory(updates)
+            say("Split adoption ready.")
+
+    def update(self, action):
+        state = self.operator / "provision"
+        updates = state / "updates"
+        self.journal = self.root / "operation.json"
+        self.units = ["genealogy.service"]
+        if self.owner_unit.exists():
+            self.units.append("genealogy-owner.service")
+        lock = self.root / "deploy.lock"
+        with locked(state / "operation.lock"), locked(lock) as fd:
+            held_lock(lock, fd)
+            if action == "rollback" and any(
+                os.path.lexists(updates / name)
+                for name in ("split-pending.json", "split-installation.json", "split-receipt.json")
+            ):
+                from combined_adoption import validate_legacy_journals
+
+                validate_legacy_journals(updates)
+                self.config = read_json(self.operator / "config.json")
+                self._split_rollback(updates)
+                return
+            legacy_state(updates, host=True)
             self.config = read_json(self.operator / "config.json")
             old = read_json(self.journal)
             if (
@@ -576,15 +948,27 @@ class Site:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("deploy", "rollback"))
+    parser.add_argument("action", choices=("deploy", "adopt", "rollback"))
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--trust", type=Path)
+    parser.add_argument("--backup", type=Path)
     args = parser.parse_args()
+    if args.action == "adopt":
+        if not (args.plan and args.trust and args.backup):
+            raise SystemExit("Adoption requires --plan, --trust and --backup")
+    elif args.plan or args.trust or args.backup:
+        raise SystemExit("Adoption options are only valid with adopt")
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     os.umask(0o077)
     for key in list(os.environ):
         if key.startswith(("PG", "PYTHON", "UV_")):
             del os.environ[key]
     try:
-        Site().update(args.action)
+        site = Site()
+        if args.action == "adopt":
+            site.adopt(args.plan, args.trust, args.backup)
+        else:
+            site.update(args.action)
     except Stop as error:
         raise SystemExit(str(error)) from None
     except Exception:
