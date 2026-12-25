@@ -15,6 +15,7 @@ from split_gateway import ReleaseGateway, result_id, serving_policy
 from starlette.responses import Response
 from starlette.testclient import TestClient
 from test_withdraw import GENERATIONS, ITEMS, issuer_fixture, make_issuer, run, store  # noqa: F401
+from withdrawal_restart import restored_restart
 
 from genealogy import withdraw as w
 from genealogy.model import canonical_bytes
@@ -216,7 +217,7 @@ def test_native_withdrawal(tmp_path, database, monkeypatch, audience):
     import split_routes
     from browser_scenarios.records import identifier
     from route_dependencies import dependencies
-    from test_route_dependencies import independent_story
+    from test_route_dependencies import fixture_pair, independent_story
     from test_stories import STORIES, stage
 
     from genealogy.model import read_records
@@ -277,7 +278,13 @@ sys.addaudithook(offline)
         approvals = {scope: r["binding"] for scope, r in reviews.items()}
         result = asyncio.run(
             split_routes.measure_reader(
-                apps, tokens, documents, measured, pin, accepted_reviews=approvals
+                apps,
+                tokens,
+                documents,
+                measured,
+                pin,
+                accepted_reviews=approvals,
+                accepted_pair=fixture_pair(),
             )
         )
         return dict(result, epoch=5)
@@ -432,55 +439,6 @@ sys.addaudithook(offline)
             )
             with pytest.raises(p.Superseded):
                 switch_guard()
-
-
-def restored_restart(admin, dsns, archive, root, coverage, original, headers, photo, control):
-    """Restore into a new disposable database and start both gateways from disk."""
-    import uuid
-
-    import psycopg
-    from psycopg import sql
-    from psycopg.conninfo import make_conninfo
-
-    name = "restored_" + uuid.uuid4().hex
-    with psycopg.connect(admin.info.dsn, autocommit=True) as db:
-        db.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-        try:
-            dest = make_conninfo(admin.info.dsn, dbname=name)
-            subprocess.run(["pg_restore", "--exit-on-error", "-d", dest, str(archive)], check=True)
-            config = dict(
-                dsns=[make_conninfo(d, dbname=name) for d in dsns],
-                root=str(root),
-                rows=[coverage, original],
-                headers=headers,
-                photo=photo,
-                control=control,
-            )
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    """
-import json,sys
-from pathlib import Path
-from withdraw_consumer import GENERATIONS, ReleaseGateway, TestClient
-from genealogy.web.app import create_app
-from genealogy.web.repository import PostgresStore
-c=json.load(sys.stdin)
-for i,row in enumerate(c["rows"]):
-    app=create_app(store=PostgresStore(*c["dsns"]),authorize_family=lambda req: bool(req.cookies.get("session")),portrait_root=Path.cwd()/"portraits")
-    client=TestClient(ReleaseGateway(app,Path(c["root"])/"policy.json",row,GENERATIONS[i],baseline=bool(i)),headers=c["headers"])
-    assert client.get(c["photo"]).status_code==404
-    assert client.get(c["control"]).status_code==(404 if i else 200)
-    assert client.get("/static/site.css").status_code==200
-""",
-                ],
-                input=canonical_bytes(config),
-                check=True,
-                timeout=30,
-            )
-        finally:
-            db.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
 
 
 def test_unknown_generation_item(issuer):
