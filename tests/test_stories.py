@@ -3,12 +3,14 @@
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from browser_scenarios.records import identifier
+from markupsafe import escape
 from starlette.testclient import TestClient
 from test_projection_contract import TARGET, outputs, png, samples
 
@@ -80,6 +82,20 @@ def stage(tmp_path, inputs, admin, profile, *, expected_counts=None):
     return docs
 
 
+def assert_image_denied(client, url):
+    for response in (
+        client.get(url),
+        client.head(url),
+        client.get(url, headers={"Range": "bytes=0-3"}),
+    ):
+        assert response.status_code == 404
+        assert "content-range" not in response.headers
+        assert "image/png" not in response.headers["content-type"]
+        assert "private" in response.headers["cache-control"]
+        assert "no-store" in response.headers["cache-control"]
+        assert response.headers["vary"] == "Cookie, Authorization"
+
+
 @pytest.mark.parametrize("audience", ["family", "public"])
 def test_story_database_reader(tmp_path, database, audience):
     inputs, row, asset = setup_story(tmp_path, audience)
@@ -137,6 +153,10 @@ def test_story_database_reader(tmp_path, database, audience):
         session["approved"] = signed_in
         visible = signed_in or audience == "public"
         story = client.get(path)
+        if not signed_in:
+            assert_image_denied(client, "/portraits/family/" + asset["id"])
+        if audience == "family":
+            assert_image_denied(client, "/portraits/public/" + asset["id"])
         assert story.status_code == (200 if visible else 404)
         assert (row["title"] in client.get("/stories").text) is visible
         assert ('href="/stories"' in client.get("/about").text) is visible
@@ -175,6 +195,10 @@ def test_story_database_reader(tmp_path, database, audience):
             assert image in story.text and response.content == png()
             assert "no-store" in response.headers["cache-control"]
             assert response.headers["vary"] == "Cookie, Authorization"
+            partial = client.get(image, headers={"Range": "bytes=0-3"})
+            assert partial.status_code == 206 and partial.content == png()[:4]
+            assert partial.headers["cache-control"] == response.headers["cache-control"]
+            assert partial.headers["vary"] == response.headers["vary"]
     session["approved"] = True
     assert client.get(path + "?public=1").status_code == (200 if audience == "public" else 404)
     second = copy.deepcopy(row)
@@ -193,8 +217,8 @@ def test_story_database_reader(tmp_path, database, audience):
     stage(tmp_path, inputs, admin, STORIES)
     assert client.get(path).status_code == 404 and row["title"] not in client.get("/stories").text
     assert row["title"] not in client.get("/api/people/" + row["subjects"][0]).text
-    assert client.get(image).status_code == client.head(image).status_code == 404
-    assert client.get(image, headers={"Range": "bytes=0-3"}).status_code == 404
+    assert_image_denied(client, image)
+    assert_image_denied(client, "/portraits/public/" + asset["id"])
     assert client.get(image + "/thumbnail").status_code == 404
     source = client.get("/api/sources/" + asset["source_id"])
     assert source.status_code == 200 and asset["id"] not in source.text
@@ -523,11 +547,60 @@ def test_private_review_and_status_commands(tmp_path, database):
     )
 
 
+@pytest.mark.skipif(not os.getenv("STORY_CHROME"), reason="set STORY_CHROME to a Chrome executable")
+def test_long_story_layout(tmp_path, database):
+    from playwright.sync_api import sync_playwright
+
+    inputs, row, asset = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    blob = png(size=960)
+    checksum = hashlib.sha256(blob).hexdigest()
+    (tmp_path / "assets" / checksum).write_bytes(blob)
+    asset.update(sha256=checksum, storage_key=checksum, byte_size=len(blob))
+    write_record(corpus, asset)
+    figure = row["story"]["figures"][0]
+    figure["caption"] = "Proof    one\n" + "Mill" * 45
+    row["body"] = "The water rose along the bank.\n\n" * 60 + row["body"]
+    approve(row, "public", corpus)
+    write_record(corpus, row)
+    admin, dsns = database
+    stage(tmp_path, inputs, admin, STORIES)
+    app = create_app(store=PostgresStore(*dsns), portrait_root=tmp_path / "assets")
+    with TestClient(app) as client, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["STORY_CHROME"])
+        page = browser.new_page()
+
+        def serve(route):
+            response = client.get(route.request.url)
+            route.fulfill(
+                status=response.status_code, headers=response.headers, body=response.content
+            )
+
+        page.route("**/*", serve)
+        for width in (1280, 320):
+            page.set_viewport_size({"width": width, "height": 740})
+            page.goto("http://testserver/stories/" + row["id"])
+            image = page.locator("figure img")
+            image.scroll_into_view_if_needed()
+            image.evaluate("img => img.decode()")
+            assert image.get_attribute("alt") == figure["alt"]
+            assert image.evaluate("img => img.naturalWidth === 960 && img.width === img.height")
+            assert image.bounding_box()["width"] <= width
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            caption = page.locator("figcaption")
+            assert caption.inner_text().startswith(figure["caption"])
+            caption.locator("a").click()
+            assert page.locator(".citation:target").get_attribute("id") == figure["citation_id"]
+        browser.close()
+
+
 def test_album_letter_and_catalogue_pagination(tmp_path, database):
     inputs, _, asset = setup_story(tmp_path, "family")
     corpus = tmp_path / "corpus"
     row = json.loads(EXAMPLE.with_name("album-letter.json").read_text())
     figures = row["story"]["figures"]
+    figures[2]["alt"] = 'A sign reading "Open" & a wheel'
+    figures[2]["caption"] += "\nNotice compositor"
     first_page = json.loads(
         (corpus / "citation" / (figures[0]["citation_id"] + ".json")).read_text()
     )
@@ -596,6 +669,21 @@ def test_album_letter_and_catalogue_pagination(tmp_path, database):
     html = client.get("/stories/" + row["id"]).text
     positions = [html.index("/portraits/family/" + f["asset_id"]) for f in figures]
     assert positions == sorted(positions)
+    source = "/sources/" + asset["source_id"]
+    source_html = client.get(source).text
+    credits = ["Workshop artist", "Mill printer", "Notice compositor", "Inset photographer"]
+    for fragment, figure, credit in zip(html.split("<figure>")[1:], figures, credits, strict=True):
+        markup = fragment.split("</figure>")[0]
+        assert f'alt="{escape(figure["alt"])}"' in markup
+        target = figure["citation_id"]
+        assert f'id="{target}"' in source_html
+        assert markup.count(credit) == 1
+        assert (
+            markup.index("<figcaption>")
+            <= markup.index(credit)
+            < markup.index(f'href="{source}#{target}"')
+        )
+        assert "<figcaption>" + figure["caption"] in markup
     assert html.count("Both photographs by the mill printer.") == 1
     assert positions[1] < html.index("Both photographs by the mill printer.") < positions[2]
     assert "Notice compositor" in html and "Inset photographer" in html
