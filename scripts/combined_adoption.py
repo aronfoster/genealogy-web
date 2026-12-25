@@ -419,6 +419,48 @@ def _reader_group(inst: dict[str, Any], group: int | None) -> int | None:
     return stored
 
 
+def _install_successor(
+    root: Path,
+    authority: Path,
+    raw: bytes,
+    state: dict[str, Any],
+    policy_key: str,
+    *,
+    group: int | None,
+) -> None:
+    """Persist a verified envelope, or finish its interrupted publication.
+
+    The caller holds policy.lock. This never acknowledges the policy.
+    """
+    policy_file = authority / "policy.json"
+    # Reserve the exact signed successor before closing the pin. A crash
+    # between truncation and the live rename must never let bootstrap or a
+    # replay of the predecessor reopen serving under the old permissions.
+    next_file = authority / "policy-next"
+    reserved = os.path.lexists(next_file)
+    if reserved and private_read(next_file, max_bytes=MAX_INPUT_BYTES) != raw:
+        raise PolicyPending("Interrupted policy publication; retry the same update")
+    prev_raw = private_read(policy_file, max_bytes=MAX_INPUT_BYTES)
+    if raw != prev_raw:
+        prev_state = verify_policy_envelope(prev_raw, policy_key, now=0)
+        if (
+            state["installation"] != prev_state["installation"]
+            or state["previous"] != _sha256(prev_raw)
+            or state["sequence"] != prev_state["sequence"] + 1
+            or state["epoch"] < prev_state["epoch"]
+        ):
+            raise Stop("Stale or non-sequential policy update")
+        _check_monotonic_denials(prev_state, state)
+        if not reserved:
+            atomic(next_file, raw)
+        write_serving_policy(root, state, group=group, persist=lambda: atomic(policy_file, raw))
+    else:
+        _sync_serving_if_needed(root, state, group=group)
+    if reserved or raw != prev_raw:
+        next_file.unlink()
+        sync_directory(authority)
+
+
 def bootstrap_authority(
     root: Path,
     authority: Path,
@@ -428,12 +470,19 @@ def bootstrap_authority(
     now: int | None = None,
     group: int | None = None,
 ) -> dict[str, Any]:
-    """Initialize split-authority once without ever downgrading existing live authority."""
+    """Initialize split-authority once without ever downgrading existing live authority.
+
+    An authenticated plan may also carry the direct signed successor of the live
+    policy. Installing it follows the receiver's rules, so an expired policy
+    never strands the host.
+    """
     private_dir(authority)
     check_authority_dir(authority)
     sync_directory(authority.parent)
     with locked(authority / "policy.lock"):
-        if os.path.lexists(authority / "policy-next"):
+        next_file = authority / "policy-next"
+        reserved = os.path.lexists(next_file)
+        if reserved and private_read(next_file, max_bytes=MAX_INPUT_BYTES) != initial_envelope:
             raise PolicyPending("Interrupted policy publication; retry the same update")
         inst_path = authority / "installation.json"
         key_path = authority / "verification-key.json"
@@ -450,6 +499,12 @@ def bootstrap_authority(
         ack = authority / "policy-ack"
         if os.path.lexists(policy_file):
             live_raw = private_read(policy_file, max_bytes=MAX_INPUT_BYTES)
+            state = verify_policy_envelope(initial_envelope, trust.policy_key, now=now)
+            if reserved or state["previous"] == _sha256(live_raw):
+                _install_successor(
+                    root, authority, initial_envelope, state, trust.policy_key, group=group
+                )
+                live_raw = initial_envelope
         else:
             if any(os.path.lexists(p) for p in (ack, root / "policy.json", root / "policy.lock")):
                 raise Stop("Missing live split policy")
@@ -537,31 +592,7 @@ def publish_policy(
         policy_file = authority / "policy.json"
         if not os.path.lexists(policy_file):
             raise Stop("Missing live split policy")
-        # Reserve the exact signed successor before closing the pin. A crash
-        # between truncation and the live rename must never let bootstrap or a
-        # replay of the predecessor reopen serving under the old permissions.
-        next_file = authority / "policy-next"
-        reserved = os.path.lexists(next_file)
-        if reserved and private_read(next_file, max_bytes=MAX_INPUT_BYTES) != raw:
-            raise PolicyPending("Interrupted policy publication; retry the same update")
-        prev_raw = private_read(policy_file, max_bytes=MAX_INPUT_BYTES)
-        if raw != prev_raw:
-            prev_state = verify_policy_envelope(prev_raw, policy_key, now=0)
-            if (
-                state["previous"] != _sha256(prev_raw)
-                or state["sequence"] != prev_state["sequence"] + 1
-                or state["epoch"] < prev_state["epoch"]
-            ):
-                raise Stop("Stale or non-sequential policy update")
-            _check_monotonic_denials(prev_state, state)
-            if not reserved:
-                atomic(next_file, raw)
-            write_serving_policy(root, state, group=group, persist=lambda: atomic(policy_file, raw))
-        else:
-            _sync_serving_if_needed(root, state, group=group)
-        if reserved or raw != prev_raw:
-            next_file.unlink()
-            sync_directory(authority)
+        _install_successor(root, authority, raw, state, policy_key, group=group)
 
         required_lock = authority.parent.parent / "operation.lock"
         if operation_lock is not None and operation_lock != required_lock:
@@ -588,7 +619,13 @@ def check_current_policy(
     now: int | None = None,
     on_current: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Verify under policy.lock that live authority still authorizes this adoption plan."""
+    """Verify under policy.lock that live authority still authorizes this adoption plan.
+
+    A plan signed for the exact live policy may proceed before that policy is
+    acknowledged: starting the split reader is what makes it enforceable. Only
+    pass on_current after proving that reader under the published pin. The
+    acknowledgement follows that durable decision, never the reverse.
+    """
     check_authority_dir(authority)
     with locked(authority / "policy.lock"):
         if os.path.lexists(authority / "policy-next"):
@@ -610,10 +647,11 @@ def check_current_policy(
             raise Stop("Serving policy disagrees with split authority")
 
         ack_file = authority / "policy-ack"
-        if (
-            not os.path.lexists(ack_file)
-            or private_read(ack_file, max_bytes=MAX_INPUT_BYTES) != live_raw
-        ):
+        acknowledged = (
+            os.path.lexists(ack_file)
+            and private_read(ack_file, max_bytes=MAX_INPUT_BYTES) == live_raw
+        )
+        if not acknowledged and live_raw != plan.policy_envelope:
             raise PolicyPending("Pending policy update blocks switch")
 
         if (
@@ -631,4 +669,6 @@ def check_current_policy(
             raise PolicySuperseded("Current policy supersedes adoption candidate")
         if on_current:
             on_current()
+            if not acknowledged:
+                atomic(ack_file, live_raw)
         return live_state

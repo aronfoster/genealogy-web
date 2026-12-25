@@ -7,7 +7,6 @@ controller must supply the expected archive digest and release independently.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -154,11 +153,23 @@ def authority_identity(authority: Path) -> dict[str, Any]:
     return dict(installation=inst, verification=key)
 
 
+def active_restrictions(raw: bytes) -> bool:
+    """Whether an already verified policy withholds anything at this moment."""
+    state = strict_json(raw)["state"]
+    return any(
+        row["denied"] or any(t <= time.time() for t in row["deadlines"].values())
+        for grants in [state["permissions"], *state["generations"].values()]
+        for row in grants.values()
+    )
+
+
 def combined_identity(authority: Path) -> dict[str, Any]:
-    """A combined reader can resume only from untouched bootstrap state."""
+    """A combined reader can resume only while no known policy restricts anything.
+
+    A renewal that withholds nothing leaves an existing reader as safe as before.
+    An interrupted publication counts as known: its successor is already signed.
+    """
     check_authority_dir(authority)
-    if os.path.lexists(authority / "policy-next"):
-        raise PolicyPending("Policy publication pending; combined serving blocked")
     policy = authority / "policy.json"
     if not os.path.lexists(policy):
         # Incomplete setup can be cancelled without expiring signatures.
@@ -176,17 +187,15 @@ def combined_identity(authority: Path) -> dict[str, Any]:
             for name in ("installation.json", "verification-key.json")
             if os.path.lexists(authority / name)
         }
-    initial = private_read(authority / "initial-policy", max_bytes=64)
-    raw = private_read(policy, max_bytes=MAX_INPUT_BYTES)
-    if hashlib.sha256(raw).hexdigest().encode() != initial:
-        raise PolicyPending("Split policy advanced; combined serving blocked")
-    state = strict_json(raw)["state"]
     if any(
-        row["denied"] or any(t <= time.time() for t in row["deadlines"].values())
-        for grants in [state["permissions"], *state["generations"].values()]
-        for row in grants.values()
+        active_restrictions(private_read(path, max_bytes=MAX_INPUT_BYTES))
+        for path in (policy, authority / "policy-next")
+        if os.path.lexists(path)
     ):
-        raise PolicyPending("Split restrictions require a policy-aware reader")
+        raise PolicyPending(
+            "Active restrictions block combined serving; "
+            "adopt the split reader with a plan signed for the current policy"
+        )
     return authority_identity(authority)
 
 

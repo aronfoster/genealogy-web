@@ -30,6 +30,7 @@ from combined_preflight import (
     SPLIT_PENDING,
     SPLIT_RECEIPT,
     PolicyPending,
+    active_restrictions,
     authority_identity,
     combined_identity,
     compare_backup,
@@ -241,6 +242,7 @@ class Site:
     address = "http://127.0.0.1:8000"
     service = "service=genealogy_import"
     profile = "private-bytes"
+    database_wait = 60
 
     def install(self, target, data):
         path = self.root / "releases" / target
@@ -586,6 +588,21 @@ class Site:
             raise Stop("Unexpected split release pointer")
         self.probe(split=True)
         self.measure_serving(role, slot)
+        self.await_database(role, slot)
+
+    def await_database(self, role, slot):
+        """The stylesheet proves identity; this proves the slot can read its records."""
+        deadline = time.monotonic() + self.database_wait
+        while True:
+            try:
+                self.measure_slot(
+                    self.address, self.config["domain"], self.root, role, slot, database=True
+                )
+                return
+            except (Stop, subprocess.SubprocessError):
+                if time.monotonic() >= deadline:
+                    raise Stop("Split reader cannot read its database") from None
+            time.sleep(1)
 
     def measure_predecessor(self, active_commit):
         import backup_archive
@@ -663,19 +680,31 @@ class Site:
             # The policy receiver has no service-management authority. Only
             # an authorized updater operation can stop an already running
             # legacy reader after a withdrawal arrives following an abort.
-            self._block_combined(read_private_json(self.journal)["runtime_commit"])
+            self._block_combined()
+            # An interrupted software change cannot resume. Its last working
+            # release is the predecessor that a later signed plan must match.
+            journal = read_private_json(self.journal)
+            if "recovery" in journal:
+                write_json(self.journal, dict(journal["recovery"], phase=READY))
             raise
 
-    def _block_combined(self, commit):
-        """Leave the journal intact, but no unfenced boot target."""
+    def _block_combined(self):
+        """Stop serving and leave no boot target. Only adoption can continue."""
+        say("Active restrictions: keeping the combined reader off. Adopt with a current plan.")
         self.control("stop")
-        current = self.root / "current"
-        if current.is_symlink() and current.resolve() == release(self.root, commit):
-            current.unlink()
-            sync_directory(self.root)
+        for name in ("current", "split-current"):
+            link = self.root / name
+            if link.is_symlink():
+                link.unlink()
+        sync_directory(self.root)
 
     @staticmethod
-    def measure_slot(address, domain, root, role, slot):
+    def measure_slot(address, domain, root, role, slot, *, database=False):
+        """Check slot identity, and on request a read of that slot's own database.
+
+        Withdrawal acknowledgement uses identity alone: a database outage must
+        not stop the host from confirming a restriction it already enforces.
+        """
         nonce = os.urandom(32).hex()
         no_links(root / "policy.lock")
         pin = (root / "policy.lock").read_bytes()
@@ -688,20 +717,22 @@ class Site:
             "*",
             "--silent",
             "--max-time",
-            "5",
+            "20" if database else "5",
             "--output",
             "/dev/null",
             "--write-out",
-            "%{http_code}:%header{x-genealogy-slot}",
+            "%{http_code}:%header{x-genealogy-" + ("database}" if database else "slot}"),
             "-H",
             "Host: " + domain,
             "-H",
             "X-Genealogy-Probe: " + nonce,
+            *(["-H", "X-Genealogy-Check: database"] if database else []),
             address + "/static/site.css",
             output=subprocess.PIPE,
-            timeout=10,
+            timeout=25 if database else 10,
         )
-        proof = hashlib.sha256(f"{nonce}:{role}:{slot['generation']}:".encode() + pin).hexdigest()
+        claim = f"{nonce}:{role}:{slot['generation']}:".encode() + pin
+        proof = hashlib.sha256(claim + (b":database" if database else b"")).hexdigest()
         if result != f"200:{proof}".encode() or (root / "policy.lock").read_bytes() != pin:
             raise Stop("Unexpected serving generation or role")
 
@@ -754,8 +785,17 @@ class Site:
             try:
                 identity = combined_identity(authority)
             except PolicyPending:
-                self._block_combined(predecessor)
+                # Close this attempt with the combined reader off. A plan signed
+                # for the current policy can then start the split reader.
+                self._block_combined()
+                self._record_abort(updates, authority_identity(authority))
                 raise
+            # An earlier restriction may have removed the combined reader. If it
+            # no longer applies, canceling this attempt can restore that reader.
+            restart = restart or (
+                os.path.lexists(updates / SPLIT_ABORTED)
+                and not os.path.lexists(self.root / "current")
+            )
             if "installation" not in identity and (
                 restart
                 or any(os.path.lexists(self.root / n) for n in ("policy.json", "policy.lock"))
@@ -772,12 +812,15 @@ class Site:
                 self.root / "split-current"
             ):
                 raise Stop("Unexpected combined release pointer")
-            write_json(
-                updates / SPLIT_ABORTED,
-                dict(operation="adopt", phase="aborted", identity=identity),
-            )
-            (updates / SPLIT_PENDING).unlink()
-            sync_directory(updates)
+            self._record_abort(updates, identity)
+
+    def _record_abort(self, updates, identity):
+        write_json(
+            updates / SPLIT_ABORTED,
+            dict(operation="adopt", phase="aborted", identity=identity),
+        )
+        (updates / SPLIT_PENDING).unlink()
+        sync_directory(updates)
 
     def _split_rollback(self, updates):
         pending_path = updates / SPLIT_PENDING
@@ -927,10 +970,19 @@ class Site:
                     say("Split adoption ready.")
                     return
                 if pending.get("phase") == "aborting":
-                    self._split_rollback(updates)
-                    raise Stop("Combined predecessor restored; retry adoption")
+                    try:
+                        self._split_rollback(updates)
+                    except PolicyPending:
+                        pass  # The combined reader stays off; the plan may proceed.
+                    else:
+                        raise Stop("Combined predecessor restored; retry adoption")
             elif os.path.lexists(updates / SPLIT_ABORTED):
-                self._check_combined(updates)
+                try:
+                    legacy_state(updates, host=True)
+                except PolicyPending:
+                    # Starting the split reader is the safe way forward. Leave
+                    # the service alone until a plan proves the current policy.
+                    pass
             if os.path.lexists(updates / SPLIT_INSTALLATION) or os.path.lexists(
                 updates / SPLIT_RECEIPT
             ):
@@ -1014,12 +1066,17 @@ class Site:
             pending.get("phase") not in ("staged", "switching", "starting")
             or pending != dict(record, phase=pending["phase"])
         ):
-            raise Stop("Conflicting unfinished split adoption")
+            raise Stop("Conflicting unfinished split adoption; run rollback, then retry")
         staged = pending is None or pending["phase"] == "staged"
         current = (self.root / "current").resolve()
-        if staged and (current != old_path or os.path.lexists(self.root / "split-current")):
+        blocked = os.path.lexists(updates / SPLIT_ABORTED) and not os.path.lexists(
+            self.root / "current"
+        )
+        if staged and (
+            (current != old_path and not blocked) or os.path.lexists(self.root / "split-current")
+        ):
             raise Stop("Unexpected combined release pointer")
-        if current == old_path:
+        if current == old_path or blocked:
             self.database()
             measured = self.measure_predecessor(active)
             if measured != plan.predecessor:
@@ -1070,15 +1127,20 @@ class Site:
             raise Stop("Release root is not traversable by the reader group")
         if len(json.dumps(finalizing, indent=2)) + 1 > MAX_INPUT_BYTES:
             raise Stop("Adoption journal exceeds the supported size")
+        # HOLD: nobody has approved assuming that the combined reader enforces
+        # restrictions older than its first adoption. Without that decision there
+        # is no safe fallback, so leave a running reader exactly as it is.
+        if not os.path.lexists(authority / "policy.json") and active_restrictions(
+            plan.policy_envelope
+        ):
+            raise Stop(
+                "Restrictions already apply before first adoption; "
+                "an owner decision on combined fallback is required"
+            )
         if pending is None:
             write_json(pending_path, record)
         try:
             bootstrap_authority(self.root, authority, trust, plan.policy_envelope, group=group)
-        except PolicyPending:
-            if staged:
-                self._abort_adoption(updates, record, restart=False)
-            raise
-        try:
             check_current_policy(self.root, authority, plan)
             write_json(self.root / "stage-inventory.json", inventory)
             held_lock(lock, fd)
@@ -1087,7 +1149,10 @@ class Site:
             check_current_policy(self.root, authority, plan)
         except Stop:
             if staged:
-                self._abort_adoption(updates, record, restart=False)
+                try:
+                    self._abort_adoption(updates, record, restart=False)
+                except PolicyPending:
+                    pass  # Recorded with the combined reader off. Report the refusal.
             raise
         write_json(pending_path, dict(record, phase="switching"))
 
@@ -1110,9 +1175,12 @@ class Site:
             # A rename can succeed even when its directory fsync reports an
             # error. Never undo a published decision or discard its journal.
             if read_private_json(pending_path).get("phase") != "finalizing":
-                say("Adoption failed. Restarting combined predecessor on current database.")
-                self._abort_adoption(updates, record, restart=True)
-                say("Combined predecessor ready.")
+                say("Adoption failed. Checking whether the combined predecessor may restart.")
+                try:
+                    self._abort_adoption(updates, record, restart=True)
+                    say("Combined predecessor ready.")
+                except PolicyPending:
+                    pass  # Recorded with the combined reader off. Report the cause.
             raise
         self._finish_adoption(updates, finalizing)
         say("Split adoption ready.")

@@ -127,10 +127,8 @@ def test_failed_recovery_restarts_primary_with_latest_policy(tmp_path):
 @pytest.mark.parametrize("interrupt_finalization", [False, True])
 def test_public_withdrawal_with_running_gateway(tmp_path, monkeypatch, interrupt_finalization):
     h = Harness(tmp_path)
-    address = h.listen()
-    # Exercise both real curl calls, including the independent slot proof.
-    h.site.probe = updater.Site.probe.__get__(h.site)
-    h.site.measure_serving = updater.Site.measure_serving.__get__(h.site)
+    # Exercise every real curl call, including the slot and database proofs.
+    address = h.use_real_checks()
     if interrupt_finalization:
         with monkeypatch.context() as m:
             interrupt(m, "split-receipt.json")

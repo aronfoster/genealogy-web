@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -100,7 +101,24 @@ def _package_backup(
     return archive.digest(copy_path)
 
 
-def _gateway_client(root: Path, *, baseline: bool) -> TestClient:
+def _page(path: str, *, readable: bool = True) -> Response:
+    """The synthetic reader: only record listings depend on its database."""
+    if path != "/api/people":
+        return Response(path)
+    if not readable:
+        return Response("unavailable", status_code=503)
+    return Response(
+        json.dumps(dict(audience="public", token="public:" + "7" * 64, people=["invented name"]))
+    )
+
+
+def _gateway_client(
+    root: Path,
+    *,
+    baseline: bool,
+    readable: Callable[[], bool] = lambda: True,
+    reader: Any = None,
+) -> TestClient:
     results: dict[str, Any] = {}
     for path, ids in [
         ("/", "audience"),
@@ -111,19 +129,19 @@ def _gateway_client(root: Path, *, baseline: bool) -> TestClient:
         *[(f"/{item}", [item]) for item in ITEMS],
     ]:
         scope = dict(method="GET", raw_path=path.encode(), query_string=b"", headers=[])
-        response = Response(path)
+        response = _page(path)
         key = result_id(scope, 200, w.digest(response.body), response.raw_headers)
         results[key] = ids
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
-        await Response(scope["path"])(scope, receive, send)
+        await _page(scope["path"], readable=readable())(scope, receive, send)
 
     membership = dict(
         results=results, items=[*ITEMS, "unrelated"], item_free_routes=["GET /static/site.css"]
     )
     return TestClient(
         ReleaseGateway(
-            app,
+            reader or app,
             root / "policy.json",
             dict(epoch=5, public=membership, family=membership),
             RECOVERY_GEN if baseline else PRIMARY_GEN,
@@ -136,17 +154,24 @@ def _gateway_client(root: Path, *, baseline: bool) -> TestClient:
 def serve(h):
     # The listener independently follows the service actually started by
     # control(), including an unfenced combined reader and a stopped service.
-    primary = _gateway_client(h.root, baseline=False).app
-    recovery = _gateway_client(h.root, baseline=True).app
+    gateways = {
+        commit: _gateway_client(
+            h.root,
+            baseline=baseline,
+            readable=lambda c=commit: c not in h.unreadable,
+            reader=h.readers.get(commit),
+        ).app
+        for commit, baseline in ((PRIMARY_COMMIT, False), (RECOVERY_COMMIT, True))
+    }
 
     async def app(scope, receive, send):
-        if not h.site.running:
+        active = h.serving()
+        if active is None:
             await Response(status_code=503)(scope, receive, send)
-        elif h.site.active_target == OLD_COMMIT:
-            await Response(scope["path"])(scope, receive, send)
+        elif active in gateways:
+            await gateways[active](scope, receive, send)
         else:
-            gateway = recovery if h.site.active_target == RECOVERY_COMMIT else primary
-            await gateway(scope, receive, send)
+            await _page(scope["path"])(scope, receive, send)
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -303,6 +328,8 @@ class Harness:
             proof="3" * 64,
         )
         self.plan_path = self.write_plan(self.statement, self.initial_policy_raw)
+        self.unreadable: set[str] = set()
+        self.readers: dict[str, Any] = {}
         self.settings = layout(tmp_path, self.root, self.operator, self.assets, self.data)
         self.site = self._make_site()
 
@@ -390,9 +417,23 @@ class Harness:
                 assert self.active_target == slot["commit"]
                 assert harness.statement[role] == slot
 
+            def await_database(self, role, slot):
+                assert self.active_target not in harness.unreadable
+
         site = SyntheticSite(self.settings)
         site.actions = []
         return site
+
+    def serving(self) -> str | None:
+        return self.site.active_target if self.site.running else None
+
+    def use_real_checks(self) -> str:
+        """Bind the updater's own HTTP checks to the listener for the active slot."""
+        address = self.listen()
+        for name in ("probe", "measure_serving", "await_database"):
+            setattr(self.site, name, getattr(updater.Site, name).__get__(self.site))
+        self.site.database_wait = 0
+        return address
 
     def adopt(self):
         self.site.adopt(self.plan_path, self.trust_path, self.backup_path)

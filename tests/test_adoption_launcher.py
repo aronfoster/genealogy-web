@@ -18,13 +18,12 @@ from operation_files import Stop, atomic, read_json, write_json
 from test_adoption_recovery import Interrupted, interrupt
 from test_combined_adoption import (
     PRIMARY_COMMIT,
-    PRIMARY_GEN,
-    RECOVERY_GEN,
     Harness,
     _package_backup,
     commit,
     git,
 )
+from test_combined_adoption import gateway_servers as gateway_servers
 
 from genealogy.model import canonical_bytes
 
@@ -40,23 +39,30 @@ def host(tmp_path):
     shutil.copy(h.settings, tmp_path / "genealogy-site.json")
     tools = tmp_path / "tools"
     tools.mkdir()
+    state = tmp_path / "serving"
+    active = h.serving
+    h.serving = lambda: state.read_text().strip() or None if state.exists() else active()
     for name, body in {
         "psql": "echo wrong-role",
-        "systemctl": 'echo "$1" >> "$HOME/actions"',
+        # The listener serves whatever this inert service manager last started.
+        "systemctl": """echo "$1" >> "$HOME/actions"
+case "$1" in
+  stop) : > "$HOME/serving" ;;
+  start)
+    target=$(basename "$(readlink -f "$HOME/site/current")")
+    test ! -e "$HOME/on-start" || sh "$HOME/on-start"
+    test ! -e "$HOME/broken-$target" || exit 1
+    echo "$target" > "$HOME/serving" ;;
+  is-active) test ! -e "$HOME/serving" || test -s "$HOME/serving" ;;
+esac""",
         "runuser": "exit 80",
         "uv": "exit 81",
         "pg_dump": "exit 82",
+        # Real curl and real gateway. Never contact the fixed production port.
         "curl": f"""exec /usr/bin/python3 -ISB - "$@" <<'PY'
-import hashlib, os, sys
-from pathlib import Path
-args = [a for a in sys.argv if a.startswith("X-Genealogy-Probe: ")]
-if args:
-    active = (Path(os.environ['HOME']) / 'site/current').resolve().name
-    slot = 'primary:{PRIMARY_GEN}' if active == '{PRIMARY_COMMIT}' else 'recovery:{RECOVERY_GEN}'
-    pin = (Path(os.environ['HOME']) / 'site/policy.lock').read_bytes()
-    print('200:' + hashlib.sha256((args[0].split()[-1] + ':' + slot + ':').encode() + pin).hexdigest(), end='')
-else:
-    print('200', end='')
+import os, sys
+args = [a.replace("http://127.0.0.1:8000", "{h.listen()}") for a in sys.argv[1:]]
+os.execv("/usr/bin/curl", ["curl", *args])
 PY""",
     }.items():
         atomic(tools / name, f"#!/bin/sh\n{body}\n".encode(), 0o700)
@@ -103,7 +109,9 @@ def test_real_adopt_and_split_rollback(host, monkeypatch):
     assert launch("rollback").stderr.strip() == b"No previous release"
 
 
-@pytest.mark.parametrize("before", ["installation.json", "verification-key.json", "policy.json"])
+@pytest.mark.parametrize(
+    "before", ["installation.json", "verification-key.json", "policy.json", "policy-ack"]
+)
 def test_cancel_partial_setup_after_plan_expiry(host, monkeypatch, before):
     h, launch = host
     original = adoption.atomic
@@ -130,15 +138,18 @@ def test_cancel_partial_setup_after_plan_expiry(host, monkeypatch, before):
     legacy_state(h.updates, host=True)
     assert not (h.updates / "split-pending.json").exists()
     fresh = dict(h.policy_state, proof="4" * 64, deadline=h.statement["policy_deadline"] + 3600)
-    raw = canonical_bytes(
-        dict(
-            state=fresh,
-            signature=h.policy_key.sign(adoption.POLICY_DOMAIN + canonical_bytes(fresh)).hex(),
-        )
-    )
+    if before == "policy-ack":
+        # A recorded policy accepts only its direct signed successor.
+        fresh.update(sequence=2, previous=hashlib.sha256(h.initial_policy_raw).hexdigest())
+    raw = signed_policy(h, fresh)
     h.write_plan(dict(h.statement, proof=fresh["proof"], policy_deadline=fresh["deadline"]), raw)
     h.adopt()
     assert (h.root / "current").resolve() == h.primary_rel
+
+
+def signed_policy(h, state):
+    signature = h.policy_key.sign(adoption.POLICY_DOMAIN + canonical_bytes(state)).hex()
+    return canonical_bytes(dict(state=state, signature=signature))
 
 
 def release_python(h):
@@ -162,6 +173,16 @@ def release_python(h):
     for folder in (packages, packages.parent, packages.parent.parent):
         folder.chmod(0o750)
     return packages
+
+
+def use_test_group(h):
+    web = h.tmp_path / "web"
+    dispatcher = web / "scripts/site_update.py"
+    group = grp.getgrgid(os.getgid()).gr_name
+    dispatcher.write_text(
+        dispatcher.read_text().replace('group = "genealogy"', f"group = {group!r}")
+    )
+    commit(web)
 
 
 def release_dependencies(h):
@@ -220,13 +241,7 @@ def test_group_signal_waits_for_real_adoption_fallback(host, sig):
     atomic(
         auth / "operator.py", f"REVIEWED_INVENTORIES = [{set(h.live_authz['tables'])!r}]\n".encode()
     )
-    web = h.tmp_path / "web"
-    dispatcher = web / "scripts/site_update.py"
-    group = grp.getgrgid(os.getgid()).gr_name
-    dispatcher.write_text(
-        dispatcher.read_text().replace('group = "genealogy"', f"group = {group!r}")
-    )
-    commit(web)
+    use_test_group(h)
     digest = _package_backup(
         h.tmp_path / "resume-backup", h.backup_path, h.predecessor, h.live_authz
     )
@@ -259,6 +274,7 @@ if sys.argv[1] == "start":
         time.sleep(20)
     else:
         time.sleep(0.7)
+        (home / "serving").write_text("combined")
         (home / "restored").touch()
 """.encode(),
         0o700,

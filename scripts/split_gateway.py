@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import hashlib
 import os
@@ -103,6 +104,53 @@ class ReleaseGateway:
         self.app, self.authority, self.coverage = app, authority, coverage
         self.generation, self.baseline = generation, baseline
 
+    async def database_ready(self, scope: dict[str, Any]) -> bool:
+        """Read this reader's own public projection and discard the result.
+
+        A withdrawal correctly closes every content route to callers, so ask
+        the application behind the gateway. Only the verdict leaves this call.
+        """
+        status = 0
+        body = bytearray()
+        pending = True
+
+        async def receive() -> Any:
+            nonlocal pending
+            if pending:
+                pending = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.Event().wait()
+
+        async def send(message: Any) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body":
+                body.extend(message.get("body", b""))
+
+        try:
+            await self.app(
+                {
+                    **scope,
+                    "path": "/api/people",
+                    "raw_path": b"/api/people",
+                    "query_string": b"",
+                    # Never borrow the caller's session or request variants.
+                    "headers": [(k, v) for k, v in scope["headers"] if k.lower() == b"host"],
+                    "state": dict(scope.get("state", {})),
+                },
+                receive,
+                send,
+            )
+            listing = strict_json(bytes(body))
+            return (
+                status == 200
+                and listing["audience"] == "public"
+                and listing["token"].startswith("public:")
+            )
+        except Exception:
+            return False  # Any failure to read is the answer, never a detail.
+
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -144,6 +192,11 @@ class ReleaseGateway:
             and route in ITEM_FREE_ROUTES
             and scope["raw_path"] == scope["path"].encode()
         )
+
+        requested = dict(scope["headers"])
+        nonce = requested.get(b"x-genealogy-probe", b"")
+        probing = len(nonce) == 64 and operational and route == "GET /static/site.css"
+        readable = False
 
         def permitted(snapshot: dict[str, Any], key: str) -> bool | None:
             now = int(time.time())
@@ -261,12 +314,8 @@ class ReleaseGateway:
                 ]
                 # Only attest a normally authorized, independently reviewed
                 # static response. Content routes may correctly be closed.
-                nonce = dict(scope["headers"]).get(b"x-genealogy-probe")
                 if (
-                    nonce
-                    and len(nonce) == 64
-                    and operational
-                    and route == "GET /static/site.css"
+                    probing
                     and status == 200
                     and all(
                         isinstance(declared := self.coverage[a].get("item_free_routes"), list)
@@ -277,8 +326,12 @@ class ReleaseGateway:
                 ):
                     role = "recovery" if self.baseline else "primary"
                     pin = hashlib.sha256(canonical_bytes(snapshot)).hexdigest()
-                    proof = hashlib.sha256(nonce + f":{role}:{self.generation}:{pin}".encode())
-                    filtered.append((b"x-genealogy-slot", proof.hexdigest().encode()))
+                    claim = nonce + f":{role}:{self.generation}:{pin}".encode()
+                    proof = hashlib.sha256(claim).hexdigest().encode()
+                    filtered.append((b"x-genealogy-slot", proof))
+                    if readable:
+                        proof = hashlib.sha256(claim + b":database").hexdigest().encode()
+                        filtered.append((b"x-genealogy-database", proof))
                 await send({"type": "http.response.start", "status": status, "headers": filtered})
                 body.seek(0)
                 while chunk := body.read(65536):
@@ -290,6 +343,10 @@ class ReleaseGateway:
                     for aud in audiences:
                         if policy(snapshot, aud).epoch < self.coverage["epoch"]:
                             raise ValueError("stale serving policy")
+                # Outside the shared policy lock: a slow database must never
+                # delay a withdrawal waiting for readers to drain.
+                if probing and requested.get(b"x-genealogy-check") == b"database":
+                    readable = await self.database_ready(scope)
                 await self.app(scope, receive, guarded)
                 if retry_full:
                     # An unknown partial/304 cannot inherit a full response's proof.
