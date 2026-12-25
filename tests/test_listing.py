@@ -8,6 +8,7 @@ from browser_scenarios.records import identifier
 from check_synthetic_browser import materialize
 from starlette.testclient import TestClient
 
+from genealogy.auth.http import AuthUnavailable
 from genealogy.importer import import_corpus
 from genealogy.input_options import load_publication_inputs
 from genealogy.model import read_records, write_record
@@ -112,12 +113,23 @@ def test_scopes_are_audience_local_and_never_promote_candidates(readers):
     for client, possible in zip(readers, ([88], [88, 89]), strict=True):
         default = client.get("/api/people").json()
         assert (default["scope"], default["sort"], default["total"]) == ("tree", "name_asc", 87)
+        assert {s["value"]: s["count"] for s in default["scopes"]} == {
+            "tree": 87,
+            "possible": len(possible),
+            "tree_possible": 87 + len(possible),
+            "other": 6,
+            "all": 93 + len(possible),
+        }
         assert "sort" not in parse_qs(urlsplit(default["next_url"]).query)
         sources = client.get("/api/sources").json()
         assert "sort" not in parse_qs(urlsplit(sources["next_url"]).query)
         assert client.get("/api/people?q=088").json()["total"] == 0
         combined = client.get("/api/people?scope=tree_possible&sort=name_desc").json()
         assert combined["total"] == 87 + len(possible)
+        assert combined["scopes"] == default["scopes"]
+        other = client.get("/api/people?scope=other&q=Wayfarer&sort=birth_desc").json()
+        assert [p["id"] for p in other["people"]] == [person(90)]
+        assert [s["count"] for s in other["scopes"]] == [0, 0, 0, 1, 1]
         assert client.get("/api/people?scope=tree_possible&q=Wayfarer").json()["total"] == 0
         assert client.get("/api/people?scope=all&q=Wayfarer").json()["total"] == 1
         candidates = client.get("/api/people?scope=possible&q=member").json()
@@ -135,6 +147,42 @@ def test_scopes_are_audience_local_and_never_promote_candidates(readers):
         assert "Spouse of" not in page
         empty = client.get("/people?scope=possible&q=Wayfarer").text
         assert "No matching people" in empty and "Next page" not in empty
+        assert 'value="possible" selected>Possible connections only (0)' in empty
+        assert "Other people in records (1)" in empty
+        source = client.get("/sources?q=tally&kind=website&sort=title_desc&offset=25").text
+        assert 'value="website" selected>' in source
+        assert 'href="?q=tally&amp;sort=title_desc">Show all types' in source
+        assert 'href="?kind=website&amp;sort=title_desc">Clear search' in source
+
+
+def test_facets_reauthorize_each_request(readers, database):
+    _, dsns = database
+    approved = True
+
+    def authorize(_):
+        if approved is None:
+            raise AuthUnavailable()
+        return approved
+
+    client = TestClient(create_app(store=PostgresStore(*dsns), authorize_family=authorize))
+    for path, facet in (
+        ("/people?scope=other&q=089", "scopes"),
+        ("/sources?kind=research_report&q=tally", "kinds"),
+    ):
+        approved = True
+        api = "/api" + path
+        family = client.get(api).json()
+        approved = False
+        public = client.get(api).json()
+        assert public["audience"] == "public"
+        assert family[facet] != public[facet] == readers[0].get(api).json()[facet]
+        approved = None
+        denied = client.get(api)
+        assert denied.status_code == 503 and set(denied.json()) == {"error"}
+        fallback = client.get(path).text
+        assert 'data-listing-audience="public"' in fallback
+        assert "listing.js" not in fallback
+        assert ("Possible connections only (0)" if facet == "scopes" else "(33)") in fallback
 
 
 def test_years_keep_uncertainty_and_unknowns_last(readers):
@@ -180,6 +228,8 @@ def test_stable_pages_and_literal_filters(readers):
                 assert first["kinds"] == last["kinds"]
                 assert family.get(url, params=params).json()["total"] == first["total"] + 1
             beyond = public.get(url, params=dict(params, offset=100)).json()
+            facet = "scopes" if listing == "people" else "kinds"
+            assert first[facet] == last[facet] == beyond[facet]
             assert not beyond[listing] and beyond["total"] == first["total"]
             assert beyond["previous"] == 75
             assert parse_qs(urlsplit(beyond["previous_url"]).query)["offset"] == ["75"]
@@ -212,7 +262,7 @@ def test_invalid_listing_options_rejected_before_access():
         for sort in ("", invalid, "unknown", f"{field}_desc&sort={field}_asc"):
             assert client.get(f"{path}?sort={sort}").status_code == 400
         if "sources" not in path:
-            for scope in ("", "other", "tree&scope=all"):
+            for scope in ("", "unknown", "tree&scope=all"):
                 assert client.get(f"{path}?scope={scope}").status_code == 400
 
 

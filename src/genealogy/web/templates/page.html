@@ -9,7 +9,7 @@
 {% macro result_status(rows, kind) %}
 <p role="status" aria-live="polite" data-listing-status>Showing {% if data.offset and rows %}{{ data.offset + 1 }}–{{ data.offset + (rows | length) }}{% else %}{{ rows | length }}{% endif %} of {{ data.total }} {{ kind }}.</p>
 {% endmacro %}
-{% block scripts %}{% if view in ['home','people','sources'] and not public_fallback %}<script src="/static/listing.js?v=7" defer></script>{% endif %}{% endblock %}
+{% block scripts %}{% if view in ['home','people','sources'] and not public_fallback %}<script src="/static/listing.js?v=8" defer></script>{% endif %}{% endblock %}
 {% block content %}
 {% if view in ['home','people','sources'] %}<div data-listing data-listing-token="{{ data.token }}" data-listing-audience="{{ data.audience }}" data-listing-offset="{{ data.offset }}" data-next-url="{{ pagination.next | default('') }}" data-listing-kind="{{ 'sources' if view == 'sources' else 'people' }}" data-listing-total="{{ data.total }}" data-listing-query="{{ data.query }}" data-listing-sort="{{ data.sort }}"{% if view == 'sources' %} data-source-kind="{{ data.kind }}"{% else %} data-people-scope="{{ data.scope }}"{% endif %}>{% endif %}
 {% if view in ['home','people'] %}
@@ -17,13 +17,12 @@
 <form action="/people" method="get" role="search" autocomplete="off"><div class="source-filters">
 <div><label for="q">Search names, dates or places</label><input id="q" name="q" type="search" maxlength="200" value="{{ data.query }}" placeholder="Enter a name, year or place"></div>
 <div><label for="scope">Show people</label><select id="scope" name="scope" aria-describedby="people-scope-hint">
-<option value="tree"{% if data.scope == "tree" %} selected{% endif %}>Family tree</option>
-<option value="tree_possible"{% if data.scope == "tree_possible" %} selected{% endif %}>Family tree + possible connections</option>
-<option value="possible"{% if data.scope == "possible" %} selected{% endif %}>Possible connections only</option>
-<option value="all"{% if data.scope == "all" %} selected{% endif %}>All people</option></select></div>
+{% for option in data.scopes %}<option value="{{ option.value }}"{% if data.scope == option.value %} selected{% endif %}>{{ option.label }} ({{ option.count }})</option>{% endfor %}</select></div>
 {{ sort_control() }}
 <button type="submit">Search</button><a href="/people" data-clear-filters>Reset filters</a></div>
-<p id="people-scope-hint">Family tree includes relatives, spouses and adopted children. Possible connections are unconfirmed. Choose All people to include other people mentioned in records.</p>
+{% if data.query %}<a href="{{ clear_search }}">Clear search</a>{% endif %}
+{% if data.scope != 'tree' %}<a href="{{ clear_category }}">Return to Family tree</a>{% endif %}
+<p id="people-scope-hint">Counts reflect the applied search. Family tree includes relatives, spouses and adopted children. Possible connections are unconfirmed. Other people in records are outside both groups and may still be related.</p>
 <p class="muted" id="people-sort-hint">Year sorting includes approximate years after exact ones in the same year. Missing, disputed or unstructured dates come last.</p></form></section>
 {{ result_status(data.people, 'people') }}
 <div data-listing-info>
@@ -52,6 +51,8 @@
 <div class="source-filters"><div><label for="q">Search source titles</label><input id="q" name="q" type="search" maxlength="200" value="{{ data.query }}" placeholder="Words in the source title"></div><div><label for="kind">Source type</label><select id="kind" name="kind" aria-describedby="source-type-hint"><option value="">All types ({{ data.all_total }})</option>{% for option in data.kinds %}<option value="{{ option.value }}"{% if data.kind == option.value %} selected{% endif %}>{{ option.label }} ({{ option.count }})</option>{% endfor %}</select></div>
 {{ sort_control() }}
 <button type="submit">Apply filters</button><a href="/sources" data-clear-filters>Clear filters</a></div>
+{% if data.query %}<a href="{{ clear_search }}">Clear search</a>{% endif %}
+{% if data.kind %}<a href="{{ clear_category }}">Show all types</a>{% endif %}
 <p id="source-type-hint">Research notes often quote newspapers, census and probate records; search titles to find them.</p>
 </form>
 {{ result_status(data.sources, 'sources') }}

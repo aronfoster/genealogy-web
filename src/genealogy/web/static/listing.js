@@ -217,6 +217,7 @@
       offset: resultOffset,
       total: resultTotal,
       filters: result.querySelector("[data-source-filters]"),
+      scope: result.querySelector("#scope"),
       info: result.querySelector("[data-listing-info]"),
     };
   };
@@ -259,7 +260,15 @@
           listing
             .querySelector("[data-listing-info]")
             ?.replaceWith(document.importNode(result.info, true));
-        if (sources) {
+        if (!sources) {
+          // Fixed choices: update counts without disturbing focus or draft edits.
+          for (const option of listing.querySelectorAll("#scope option")) {
+            const fresh = result.scope?.querySelector(
+              `option[value="${option.value}"]`,
+            );
+            if (fresh) option.textContent = fresh.textContent;
+          }
+        } else {
           // Counts refresh from the applied query; preserve edits not yet submitted.
           const oldForm = listing.querySelector("[data-source-filters]");
           const focused = oldForm?.contains(document.activeElement)

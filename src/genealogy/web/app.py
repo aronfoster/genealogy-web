@@ -52,6 +52,13 @@ TEMPLATES = Environment(
 
 TEMPLATES.globals.update(site_name="Family archive", admin_contact="the archive administrator")
 
+SCOPE_LABELS = {
+    "tree": "Family tree",
+    "tree_possible": "Family tree + possible connections",
+    "possible": "Possible connections only",
+    "other": "Other people in records",
+    "all": "All people",
+}
 PEOPLE_SORTS = {
     "name_asc": "Name A–Z",
     "name_desc": "Name Z–A",
@@ -271,12 +278,16 @@ def create_app(
                 presenter = Presenter(repository, hosted_copies_enabled=bool(asset_url))
                 data: Record
                 if people:
-                    rows, total = repository.people_page(q, offset, scope, sort)
+                    rows, counts = repository.people_with_counts(q, offset, scope, sort)
                     data = {
                         "people": [presenter.browsing_card(r["id"], q) for r in rows[:25]],
                         "query": q,
                         "scope": scope,
-                        "total": total,
+                        "scopes": [
+                            {"value": value, "label": label, "count": counts[value]}
+                            for value, label in SCOPE_LABELS.items()
+                        ],
+                        "total": counts[scope],
                         "next": offset + 25 if len(rows) > 25 else None,
                         "previous": max(0, offset - 25) if offset else None,
                     }
@@ -452,6 +463,9 @@ def create_app(
                     public_document=True,
                     pagination=pagination,
                     first_page="?" + urlencode(params),
+                    clear_search="?" + urlencode({k: v for k, v in params.items() if k != "q"}),
+                    clear_category="?"
+                    + urlencode({k: v for k, v in params.items() if k in {"q", "sort"}}),
                     sort_options=sorts,
                     has_stories=route == "story" or repository.has_stories(),
                     feedback_url="/feedback?" + urlencode({"from": request.url.path})
