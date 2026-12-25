@@ -158,7 +158,15 @@ def test_story_database_reader(tmp_path, database, audience):
         if audience == "family":
             assert_image_denied(client, "/portraits/public/" + asset["id"])
         assert story.status_code == (200 if visible else 404)
-        assert (row["title"] in client.get("/stories").text) is visible
+        catalogue = client.get("/stories")
+        assert (row["title"] in catalogue.text) is visible
+        for response in (story, catalogue):
+            assert "private" in response.headers["cache-control"]
+            assert "no-store" in response.headers["cache-control"]
+            assert response.headers["vary"] == "Cookie, Authorization"
+        if not visible:
+            assert row["title"] not in story.text
+            assert asset["id"] not in story.text
         assert ('href="/stories"' in client.get("/about").text) is visible
         assert ('href="/stories"' in client.get("/access").text) is (audience == "public")
         assert '<nav aria-label="Main">' not in client.get("/missing").text
@@ -171,14 +179,10 @@ def test_story_database_reader(tmp_path, database, audience):
         assert client.get("/assets/" + asset["id"]).status_code == 404
         assert client.get("/assets/" + original_id, follow_redirects=False).status_code == 404
         assert original_id not in client.get("/api/sources/" + asset["source_id"]).text
-        assert (
-            story.headers["vary"] == "Cookie, Authorization"
-            and "noindex" in story.headers["x-robots-tag"]
-        )
+        assert "noindex" in story.headers["x-robots-tag"]
         for subject in row["subjects"]:
             assert (path in client.get("/people/" + subject).text) is visible
             assert "We lifted" not in client.get("/api/people/" + subject).text
-        assert "no-store" in story.headers["cache-control"]
         if visible:
             assert "&lt;i&gt;water&lt;/i&gt;" in story.text and 'src="https://' not in story.text
             assert "<h2>From the workshop letter</h2>" in story.text
@@ -588,7 +592,7 @@ def test_long_story_layout(tmp_path, database):
             assert image.bounding_box()["width"] <= width
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             caption = page.locator("figcaption")
-            assert caption.inner_text().startswith(figure["caption"])
+            assert caption.inner_text().startswith(figure["caption"] + "\nWorkshop artist · ")
             caption.locator("a").click()
             assert page.locator(".citation:target").get_attribute("id") == figure["citation_id"]
         browser.close()
