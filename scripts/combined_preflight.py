@@ -8,20 +8,69 @@ controller must supply the expected archive digest and release independently.
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Any
 
-from operation_files import Stop, no_links, read_json
+from operation_files import Stop, no_links, private_read
+
+SPLIT_INSTALLATION = "split-installation.json"
+SPLIT_PENDING = "split-pending.json"
+SPLIT_RECEIPT = "split-receipt.json"
+SPLIT_AUTHORITY = "split-authority"
+SPLIT_DELIVERIES = "split-deliveries"
+SPLIT_ABORTED = "split-aborted.json"
+MAX_INPUT_BYTES = 4 * 1024 * 1024
 
 SPLIT_STATE_NAMES = (
-    "split-installation.json",
-    "split-authority",
-    "split-pending.json",
-    "split-receipt.json",
-    "split-deliveries",
+    SPLIT_INSTALLATION,
+    SPLIT_AUTHORITY,
+    SPLIT_PENDING,
+    SPLIT_RECEIPT,
+    SPLIT_DELIVERIES,
+    SPLIT_ABORTED,
 )
+
+
+def strict_json(raw: bytes) -> Any:
+    """Same strict input rules on system Python, including duplicate keys."""
+    if not raw or len(raw) > MAX_INPUT_BYTES:
+        raise ValueError
+
+    def unique(items):
+        result = dict(items)
+        if len(result) != len(items):
+            raise ValueError
+        return result
+
+    def finite(text):
+        number = float(text)
+        if not math.isfinite(number):
+            raise ValueError
+        return number
+
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=unique,
+            parse_float=finite,
+            parse_constant=finite,
+        )
+    except RecursionError:
+        raise ValueError from None
+
+
+def read_private_json(path: Path) -> dict[str, Any]:
+    try:
+        value = strict_json(private_read(path, max_bytes=MAX_INPUT_BYTES))
+    except ValueError:
+        raise Stop("Invalid protected JSON document") from None
+    if not isinstance(value, dict):
+        raise Stop("Invalid updater state; expected a protected JSON object")
+    return value
 
 
 def held_lock(path: Path, fd: int) -> None:
@@ -49,8 +98,7 @@ def held_lock(path: Path, fd: int) -> None:
         raise Stop("Expected inherited exclusive updater lock")
 
 
-def legacy_state(state: Path, *, host: bool) -> None:
-    """Inspect existing protected state in place. Never create or migrate it."""
+def validate_legacy_journals(state: Path, *, host: bool = True) -> None:
     no_links(state)
     info = state.lstat()
     if (
@@ -59,12 +107,64 @@ def legacy_state(state: Path, *, host: bool) -> None:
         or stat.S_IMODE(info.st_mode) != 0o700
     ):
         raise Stop("Unsafe updater state")
-    for name in SPLIT_STATE_NAMES:
-        if os.path.lexists(state / name):
-            raise Stop("Existing split state requires reconciliation")
     pending = state / "pending.json"
-    if os.path.lexists(pending) and (not host or read_json(pending).get("phase") != "completed"):
+    if os.path.lexists(pending) and (
+        not host or read_private_json(pending).get("phase") != "completed"
+    ):
         raise Stop("Unfinished legacy operation")
+    if host and os.path.lexists(state / "receipt.json"):
+        read_private_json(state / "receipt.json")
+    for name in SPLIT_STATE_NAMES:
+        if (state / name).is_symlink():
+            raise Stop("Symlink in split updater state")
+
+
+def check_authority_dir(authority: Path) -> None:
+    no_links(authority)
+    info = authority.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise Stop("Unsafe split authority directory")
+
+
+def authority_identity(authority: Path) -> dict[str, Any]:
+    """Bind a completed abort to its retained keys, independent of policy advances."""
+    check_authority_dir(authority)
+    inst = read_private_json(authority / "installation.json")
+    key = read_private_json(authority / "verification-key.json")
+    live = read_private_json(authority / "policy.json")
+    if (
+        not isinstance(inst.get("id"), str)
+        or not inst["id"]
+        or not re.fullmatch("[0-9a-f]{64}", inst.get("policy_key", ""))
+        or not re.fullmatch("[0-9a-f]{64}", key.get("public_key", ""))
+        or key["public_key"] == inst["policy_key"]
+        or live["state"]["installation"] != inst["id"]
+    ):
+        raise Stop("Invalid retained split authority")
+    return dict(installation=inst, verification=key)
+
+
+def legacy_state(state: Path, *, host: bool) -> None:
+    """Only a completed abort leaves the combined updater in charge."""
+    validate_legacy_journals(state, host=host)
+    present = {name for name in SPLIT_STATE_NAMES if os.path.lexists(state / name)}
+    if not present:
+        return
+    if host and present == {SPLIT_ABORTED, SPLIT_AUTHORITY}:
+        authority = state / SPLIT_AUTHORITY
+        if read_private_json(state / SPLIT_ABORTED) == {
+            "operation": "adopt",
+            "phase": "aborted",
+            "identity": authority_identity(authority),
+        }:
+            return
+    if host and {SPLIT_INSTALLATION, SPLIT_RECEIPT} <= present:
+        raise Stop("Existing split state: use the split release controller or local rollback")
+    raise Stop("Existing split state requires reconciliation")
 
 
 def rows(payload: dict[str, Any]) -> dict[str, list[str]]:

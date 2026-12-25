@@ -22,4 +22,4 @@ case "${1-}" in
   rollback) ;; # local recovery must work offline
   *) fail "Expected deploy, adopt or rollback" ;;
 esac
-exec /usr/bin/python3 -B scripts/site_update.py "$@"
+exec /usr/bin/python3 -B -E -s scripts/site_update.py "$@"

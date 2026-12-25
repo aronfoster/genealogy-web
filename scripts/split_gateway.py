@@ -258,6 +258,15 @@ class ReleaseGateway:
                     (b"cache-control", b"private, no-store"),
                     (b"vary", b"Cookie, Authorization"),
                 ]
+                # A fresh readiness probe measures the serving slot, even if a
+                # different reader would return identical robots.txt bytes.
+                # Never expose a generation ID or bypass normal authorization.
+                if route == "GET /robots.txt" and status == 200:
+                    nonce = dict(scope["headers"]).get(b"x-genealogy-probe")
+                    if nonce and len(nonce) == 64:
+                        role = "recovery" if self.baseline else "primary"
+                        proof = hashlib.sha256(nonce + f":{role}:{self.generation}".encode())
+                        filtered.append((b"x-genealogy-slot", proof.hexdigest().encode()))
                 await send({"type": "http.response.start", "status": status, "headers": filtered})
                 body.seek(0)
                 while chunk := body.read(65536):

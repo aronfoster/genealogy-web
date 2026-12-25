@@ -14,28 +14,24 @@ import os
 import re
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from asset_transfer import sync_directory
-from combined_preflight import SPLIT_STATE_NAMES
+from combined_preflight import MAX_INPUT_BYTES, check_authority_dir, read_private_json, strict_json
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from operation_files import Stop, atomic, locked, no_links, private_dir, private_read, write_json
 
 from genealogy.model import canonical_bytes
-from genealogy.publication_inputs import MAX_INPUT_BYTES, strict_json
 
 ADOPTION_DOMAIN = b"genealogy/combined-adoption/v1\0"
 POLICY_DOMAIN = b"genealogy/split-policy/v1\0"
 AUDIENCES = ("public", "family")
 
-SPLIT_INSTALLATION = "split-installation.json"
-SPLIT_PENDING = "split-pending.json"
-SPLIT_RECEIPT = "split-receipt.json"
-SPLIT_AUTHORITY = "split-authority"
-SPLIT_DELIVERIES = "split-deliveries"
+DRAIN_SECONDS = 10
 
 
 class PolicyPending(Stop):
@@ -99,17 +95,6 @@ def _nonempty_str(value: Any, label: str) -> str:
 def _strict_int(value: Any, label: str, *, minimum: int = 0) -> int:
     if type(value) is not int or value < minimum:
         raise Stop(f"Invalid {label}")
-    return value
-
-
-def read_private_json(path: Path) -> dict[str, Any]:
-    raw = private_read(path, max_bytes=MAX_INPUT_BYTES)
-    try:
-        value = strict_json(raw)
-    except ValueError:
-        raise Stop("Invalid protected JSON document") from None
-    if not isinstance(value, dict):
-        raise Stop("Expected a protected JSON object")
     return value
 
 
@@ -319,41 +304,13 @@ def verify_adoption_plan(
     )
 
 
-def validate_legacy_journals(updates: Path) -> None:
-    """Validate existing host update journals read-only without modifying them."""
-    no_links(updates)
-    info = updates.lstat()
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or stat.S_IMODE(info.st_mode) != 0o700
-    ):
-        raise Stop("Unsafe updater state")
-    pending = updates / "pending.json"
-    if os.path.lexists(pending):
-        if read_private_json(pending).get("phase") != "completed":
-            raise Stop("Unfinished legacy operation")
-    receipt = updates / "receipt.json"
-    if os.path.lexists(receipt):
-        read_private_json(receipt)
-    for name in SPLIT_STATE_NAMES:
-        entry = updates / name
-        if os.path.lexists(entry) and entry.is_symlink():
-            raise Stop("Symlink in split updater state")
-
-
-def _check_authority_dir(authority: Path) -> None:
-    no_links(authority)
-    info = authority.lstat()
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or stat.S_IMODE(info.st_mode) != 0o700
-    ):
-        raise Stop("Unsafe split authority directory")
-
-
-def write_serving_policy(root: Path, state: dict[str, Any], *, group: int | None = None) -> None:
+def write_serving_policy(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    group: int | None = None,
+    persist: Callable[[], None] | None = None,
+) -> None:
     """Fence new readers, drain active readers, then publish policy.json and its 64-byte pin."""
     no_links(root)
     policy_path = root / "policy.json"
@@ -375,7 +332,20 @@ def write_serving_policy(root: Path, state: dict[str, Any], *, group: int | None
         # sends while waiting for existing shared-lock holders to drain.
         os.ftruncate(fd, 0)
         os.fsync(fd)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        # Never make a withdrawal durable while the old pin is still open.
+        # Once durable, retries always use that envelope, even after a timeout.
+        sync_directory(root)
+        if persist:
+            persist()
+        deadline = time.monotonic() + DRAIN_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Stop("Reader drain timed out; policy fenced, retry publication") from None
+                time.sleep(0.05)
         try:
             atomic(policy_path, raw, mode=mode, group=group)
             os.lseek(fd, 0, os.SEEK_SET)
@@ -404,21 +374,38 @@ def _check_monotonic_denials(prev: dict[str, Any], current: dict[str, Any]) -> N
                     raise Stop("Policy update dropped generation denial")
 
 
-def _sync_serving_if_needed(root: Path, state: dict[str, Any], *, group: int | None = None) -> None:
+def _serving_matches(root: Path, state: dict[str, Any], group: int | None) -> bool:
+    def matches(path: Path, expected: bytes) -> bool:
+        if not path.is_file() or path.is_symlink():
+            return False
+        info = path.stat()
+        return (
+            info.st_uid == os.geteuid()
+            and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == (0o640 if group is not None else 0o600)
+            and (group is None or info.st_gid == group)
+            and path.read_bytes() == expected
+        )
+
     expected_raw = canonical_bytes(state)
     expected_pin = _sha256(expected_raw).encode("ascii")
-    policy_path = root / "policy.json"
-    lock_path = root / "policy.lock"
-    if (
-        policy_path.is_file()
-        and not policy_path.is_symlink()
-        and lock_path.is_file()
-        and not lock_path.is_symlink()
-        and policy_path.read_bytes() == expected_raw
-        and lock_path.read_bytes() == expected_pin
-    ):
-        return
-    write_serving_policy(root, state, group=group)
+    return matches(root / "policy.json", expected_raw) and matches(
+        root / "policy.lock", expected_pin
+    )
+
+
+def _sync_serving_if_needed(root: Path, state: dict[str, Any], *, group: int | None = None) -> None:
+    if not _serving_matches(root, state, group):
+        write_serving_policy(root, state, group=group)
+
+
+def _reader_group(inst: dict[str, Any], group: int | None) -> int | None:
+    if "reader_gid" not in inst:
+        return group
+    stored = _strict_int(inst["reader_gid"], "reader group")
+    if group is not None and group != stored:
+        raise Stop("Unexpected reader group")
+    return stored
 
 
 def bootstrap_authority(
@@ -432,42 +419,45 @@ def bootstrap_authority(
 ) -> dict[str, Any]:
     """Initialize split-authority once without ever downgrading existing live authority."""
     private_dir(authority)
-    _check_authority_dir(authority)
+    check_authority_dir(authority)
+    sync_directory(authority.parent)
     with locked(authority / "policy.lock"):
+        if os.path.lexists(authority / "policy-next"):
+            raise PolicyPending("Interrupted policy publication; retry the same update")
         inst_path = authority / "installation.json"
         key_path = authority / "verification-key.json"
         expected_inst = {"id": trust.installation, "policy_key": trust.policy_key}
         expected_key = {"public_key": trust.adoption_key}
-        if os.path.lexists(inst_path) or os.path.lexists(key_path):
-            if (
-                not os.path.lexists(inst_path)
-                or not os.path.lexists(key_path)
-                or read_private_json(inst_path) != expected_inst
-                or read_private_json(key_path) != expected_key
-            ):
+        inst = read_private_json(inst_path) if os.path.lexists(inst_path) else None
+        if inst is not None:
+            group = _reader_group(inst, group)
+            if {k: v for k, v in inst.items() if k != "reader_gid"} != expected_inst:
                 raise Stop("Existing split authority does not match trust anchor")
-        else:
-            write_json(inst_path, expected_inst)
-            write_json(key_path, expected_key)
-            sync_directory(authority)
-
+        if os.path.lexists(key_path) and read_private_json(key_path) != expected_key:
+            raise Stop("Existing split authority does not match trust anchor")
         policy_file = authority / "policy.json"
+        ack = authority / "policy-ack"
         if os.path.lexists(policy_file):
             live_raw = private_read(policy_file, max_bytes=MAX_INPUT_BYTES)
-            live_state = verify_policy_envelope(live_raw, trust.policy_key, now=now)
-            if live_state["installation"] != trust.installation:
-                raise Stop("Live policy installation mismatch")
-            _sync_serving_if_needed(root, live_state, group=group)
-            return live_state
-
-        initial_state = verify_policy_envelope(initial_envelope, trust.policy_key, now=now)
-        if initial_state["installation"] != trust.installation:
-            raise Stop("Initial policy installation mismatch")
-        atomic(policy_file, initial_envelope)
-        atomic(authority / "policy-ack", initial_envelope)
-        sync_directory(authority)
-        write_serving_policy(root, initial_state, group=group)
-        return initial_state
+        else:
+            if any(os.path.lexists(p) for p in (ack, root / "policy.json", root / "policy.lock")):
+                raise Stop("Missing live split policy")
+            live_raw = initial_envelope
+        live_state = verify_policy_envelope(live_raw, trust.policy_key, now=now)
+        if live_state["installation"] != trust.installation:
+            raise Stop("Live policy installation mismatch")
+        if group is not None:
+            expected_inst["reader_gid"] = group
+        if inst != expected_inst:
+            write_json(inst_path, expected_inst)
+        if not os.path.lexists(key_path):
+            write_json(key_path, expected_key)
+        if not os.path.lexists(policy_file):
+            atomic(policy_file, live_raw)
+        _sync_serving_if_needed(root, live_state, group=group)
+        if live_raw == initial_envelope and not os.path.lexists(ack):
+            atomic(ack, live_raw)
+        return live_state
 
 
 def publish_policy(
@@ -480,9 +470,10 @@ def publish_policy(
     group: int | None = None,
 ) -> str:
     """Host receiver for signed v1 policy updates (including genealogy.withdraw)."""
-    _check_authority_dir(authority)
+    check_authority_dir(authority)
     with locked(authority / "policy.lock"):
         inst = read_private_json(authority / "installation.json")
+        group = _reader_group(inst, group)
         installation = _nonempty_str(inst.get("id"), "installation")
         policy_key = _hex(inst.get("policy_key"), 64, "policy_key")
         state = verify_policy_envelope(raw, policy_key, now=now)
@@ -490,26 +481,33 @@ def publish_policy(
             raise Stop("Policy update targets another installation")
 
         policy_file = authority / "policy.json"
-        if os.path.lexists(policy_file):
-            prev_raw = private_read(policy_file, max_bytes=MAX_INPUT_BYTES)
-            if raw != prev_raw:
-                prev_state = verify_policy_envelope(prev_raw, policy_key, now=0)
-                if (
-                    state["previous"] != _sha256(prev_raw)
-                    or state["sequence"] != prev_state["sequence"] + 1
-                    or state["epoch"] < prev_state["epoch"]
-                ):
-                    raise Stop("Stale or non-sequential policy update")
-                _check_monotonic_denials(prev_state, state)
-                atomic(policy_file, raw)
-                sync_directory(authority)
-                write_serving_policy(root, state, group=group)
-            else:
-                _sync_serving_if_needed(root, state, group=group)
+        if not os.path.lexists(policy_file):
+            raise Stop("Missing live split policy")
+        # Reserve the exact signed successor before closing the pin. A crash
+        # between truncation and the live rename must never let bootstrap or a
+        # replay of the predecessor reopen serving under the old permissions.
+        next_file = authority / "policy-next"
+        reserved = os.path.lexists(next_file)
+        if reserved and private_read(next_file, max_bytes=MAX_INPUT_BYTES) != raw:
+            raise PolicyPending("Interrupted policy publication; retry the same update")
+        prev_raw = private_read(policy_file, max_bytes=MAX_INPUT_BYTES)
+        if raw != prev_raw:
+            prev_state = verify_policy_envelope(prev_raw, policy_key, now=0)
+            if (
+                state["previous"] != _sha256(prev_raw)
+                or state["sequence"] != prev_state["sequence"] + 1
+                or state["epoch"] < prev_state["epoch"]
+            ):
+                raise Stop("Stale or non-sequential policy update")
+            _check_monotonic_denials(prev_state, state)
+            if not reserved:
+                atomic(next_file, raw)
+            write_serving_policy(root, state, group=group, persist=lambda: atomic(policy_file, raw))
         else:
-            atomic(policy_file, raw)
+            _sync_serving_if_needed(root, state, group=group)
+        if reserved or raw != prev_raw:
+            next_file.unlink()
             sync_directory(authority)
-            write_serving_policy(root, state, group=group)
 
         if operation_lock is not None:
             try:
@@ -525,7 +523,7 @@ def publish_policy(
 
 
 def acknowledged_policy(authority: Path) -> dict[str, Any]:
-    _check_authority_dir(authority)
+    check_authority_dir(authority)
     inst = read_private_json(authority / "installation.json")
     policy_key = _hex(inst.get("policy_key"), 64, "policy_key")
     ack_raw = private_read(authority / "policy-ack", max_bytes=MAX_INPUT_BYTES)
@@ -538,10 +536,13 @@ def check_current_policy(
     plan: AdoptionPlan,
     *,
     now: int | None = None,
+    on_current: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Verify under policy.lock that live authority still authorizes this adoption plan."""
-    _check_authority_dir(authority)
+    check_authority_dir(authority)
     with locked(authority / "policy.lock"):
+        if os.path.lexists(authority / "policy-next"):
+            raise PolicyPending("Interrupted policy publication; retry the same update")
         inst = read_private_json(authority / "installation.json")
         installation = _nonempty_str(inst.get("id"), "installation")
         policy_key = _hex(inst.get("policy_key"), 64, "policy_key")
@@ -555,17 +556,7 @@ def check_current_policy(
         live_state = verify_policy_envelope(live_raw, policy_key, now=now)
 
         # Confirm the serving gateway files match live authority.
-        serving_path = root / "policy.json"
-        serving_lock = root / "policy.lock"
-        expected_serving = canonical_bytes(live_state)
-        if (
-            not serving_path.is_file()
-            or serving_path.is_symlink()
-            or not serving_lock.is_file()
-            or serving_lock.is_symlink()
-            or serving_path.read_bytes() != expected_serving
-            or serving_lock.read_bytes() != _sha256(expected_serving).encode("ascii")
-        ):
+        if not _serving_matches(root, live_state, _reader_group(inst, None)):
             raise Stop("Serving policy disagrees with split authority")
 
         ack_file = authority / "policy-ack"
@@ -576,7 +567,8 @@ def check_current_policy(
             raise PolicyPending("Pending policy update blocks switch")
 
         if (
-            live_state["installation"] != plan.installation
+            live_raw != plan.policy_envelope
+            or live_state["installation"] != plan.installation
             or live_state["processed_head"] is not True
             or live_state["epoch"] != plan.policy_epoch
             or live_state["policy"] != plan.policy
@@ -587,4 +579,6 @@ def check_current_policy(
             != {"primary": plan.primary.generation, "recovery": plan.recovery.generation}
         ):
             raise PolicySuperseded("Current policy supersedes adoption candidate")
+        if on_current:
+            on_current()
         return live_state

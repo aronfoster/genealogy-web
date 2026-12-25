@@ -8,8 +8,10 @@ refusal with baseline denial. No production host, keys or private data.
 
 from __future__ import annotations
 
+import grp
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -23,6 +25,7 @@ import pytest
 import site_update as updater
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from operation_files import Stop, atomic, read_json, write_json
+from psycopg.conninfo import make_conninfo
 from split_gateway import ReleaseGateway, result_id
 from starlette.responses import Response
 from starlette.testclient import TestClient
@@ -54,7 +57,13 @@ def _make_release(root: Path, release_commit: str) -> Path:
     uvicorn.parent.mkdir(parents=True, exist_ok=True)
     uvicorn.write_text("#!/bin/sh\nexit 0\n")
     uvicorn.chmod(0o755)
-    (rel / "installed").touch()
+    for directory in (uvicorn.parent, *uvicorn.parents[1:5]):
+        directory.chmod(0o750)
+    if release_commit == OLD_COMMIT:
+        (rel / "installed").touch(mode=0o600)
+    else:
+        generation = PRIMARY_GEN if release_commit == PRIMARY_COMMIT else RECOVERY_GEN
+        write_json(rel / "installed", dict(commit=release_commit, generation=generation))
     return rel
 
 
@@ -89,6 +98,7 @@ def _package_backup(
 def _gateway_client(root: Path, *, baseline: bool) -> TestClient:
     results: dict[str, list[str]] = {}
     for path, ids in [
+        ("/robots.txt", []),
         ("/other", ["unrelated"]),
         ("/search", ITEMS),
         *[(f"/{item}", [item]) for item in ITEMS],
@@ -120,6 +130,7 @@ class Harness:
         self.tmp_path = tmp_path
         self.root = tmp_path / "site"
         self.root.mkdir(mode=0o700)
+        self.root.chmod(0o750)
         self.operator = tmp_path / "op"
         self.updates = self.operator / "provision" / "updates"
         self.updates.mkdir(parents=True, mode=0o700)
@@ -267,6 +278,8 @@ class Harness:
         harness = self
 
         class SyntheticSite(updater.Site):
+            group = grp.getgrgid(os.getgid()).gr_name
+            _run_adoption = updater.Site._adopt_locked
             active_target: str | None = OLD_COMMIT
             running: bool = True
             actions: list[tuple[str, str | None]] = []
@@ -311,9 +324,16 @@ class Harness:
                 assert self.running
                 self.actions.append(("probe", self.active_target))
 
+            def measure_serving(self, role, slot):
+                assert self.active_target == slot["commit"]
+                assert harness.statement[role] == slot
+
         site = SyntheticSite(self.settings)
         site.actions = []
         return site
+
+    def adopt(self):
+        self.site.adopt(self.plan_path, self.trust_path, self.backup_path)
 
     def make_withdraw_issuer(self, *, operation_lock: bool = True) -> Path:
         issuer = self.tmp_path / "withdraw-issuer"
@@ -487,6 +507,32 @@ def test_pre_switch_backup_verification_refuses_before_stopping(tmp_path: Path, 
     assert not (h.root / "split-current").exists()
     assert not (h.updates / "split-installation.json").exists()
     h.assert_legacy_preserved()
+
+
+def test_measured_predecessor_and_read_only_authorization_export(tmp_path, database):
+    db, _ = database
+    h = Harness(tmp_path)
+    db.execute(
+        "INSERT INTO operations.import_run (generation,corpus_commit,schema_version,row_count) "
+        "VALUES ('combined-gen-1', %s, 1, 480)",
+        (OLD_COMMIT,),
+    )
+    db.execute("INSERT INTO genealogy.active_generation (generation) VALUES ('combined-gen-1')")
+    atomic(h.assets / "slip.txt", b"slip")
+    h.predecessor["previous_assets"]["assets/slip.txt"]["byte_size"] = 4
+    # Use only the disposable fixture's connection and existing roles.
+    h.site.service = make_conninfo(db.info.dsn, password=db.info.password)
+    h.site.measure_predecessor = updater.Site.measure_predecessor.__get__(h.site)
+    h.site.export_live_authz = updater.Site.export_live_authz.__get__(h.site)
+    assert h.site.measure_predecessor(OLD_COMMIT) == h.predecessor
+    exported = h.site.export_live_authz(tmp_path)
+    assert set(exported["tables"]) == set(FEEDBACK_TABLES)
+    h.statement["backup_sha256"] = _package_backup(
+        tmp_path / "fresh-stage", h.backup_path, h.predecessor, exported
+    )
+    h.write_plan(h.statement, h.initial_policy_raw)
+    h.adopt()
+    assert (h.root / "current").resolve() == h.primary_rel
 
 
 def test_pre_switch_interruption_retry_and_drift_refusal(tmp_path: Path) -> None:
