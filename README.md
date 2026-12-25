@@ -233,7 +233,7 @@ Use `sh scripts/site.sh rollback` from the same clone to switch to the previous
 reader offline or recover an interrupted switch. Both automatic startup recovery
 and manual rollback keep the live database, including newer permission decisions.
 After a completed rollback, another rollback stops with `No previous release`.
-Use deploy to advance again. After an interrupted rollback, the first retry
+Use deploy to advance again while the site is still combined. After an interrupted rollback, the first retry
 restores the last working reader, which may be the newer one. The command
 reports which reader is serving. Run rollback again to reach the older reader
 if it is still available.
@@ -246,6 +246,51 @@ It supersedes the release admission and enrollment instructions for this install
 Use the private runbook for Cloud Shell access. The disposable test in
 `tests/test_site_update.py` uses PostgreSQL 16, real reader processes, invented
 data and local substitutes for service management and identity verification.
+
+### Adopting separate primary and recovery readers
+
+**On hold.** Do not adopt on a live site until the owner has decided both of
+these. The code grants no new authority in either case.
+
+- After a failed adoption the combined reader may still be running. A new
+  withdrawal is then unconfirmed, and the item can stay visible until an
+  updater command stops that reader. Some commands exit earlier, for example
+  on a held lock or invalid input, and stop nothing.
+- `adopt` refuses a first adoption if its policy already restricts anything.
+  Nobody has approved the combined reader as the fallback in that case.
+
+`sh scripts/site.sh adopt --plan PLAN --trust TRUST --backup BACKUP` needs:
+
+- A plan and policy signed by separate keys. Obtain the trust file independently
+  of the plan. It must never come from the candidate release.
+- Both releases installed, each with an updater-owned `installed` record of its
+  commit and generation, supplied independently.
+- The running software commit and the active corpus commit. They come from
+  different repositories and are checked separately.
+- A restore-tested backup matching the live authorization data. This is checked
+  again after the web services stop. Do not run account or feedback commands
+  during the switch; the updater cannot detect a later write.
+
+After a failure, run `rollback`, then retry with a current plan:
+
+| State | `rollback` | `adopt` |
+| --- | --- | --- |
+| Interrupted before completion | Restores combined if nothing is restricted. Otherwise leaves it off | Same plan resumes; a different plan needs `rollback` first |
+| Failed, nothing restricted | Reaches the previous combined reader, if any | Accepts a plan signed for the current policy |
+| Failed, something restricted | Keeps combined off | Starts the split primary with a plan signed for the current policy |
+| Adoption committed, records unfinished | Finishes the records, then selects recovery | Finishes the records |
+| Adopted | Selects recovery once | Refused |
+| Interrupted rollback | Keeps a selected reader that proves itself; otherwise tries primary, then recovery | Refused |
+
+After adoption `deploy` stops. Later releases, including retiring either
+installed generation, belong to the split release controller.
+
+If a policy publication is interrupted, retry the same signed policy. After it
+expires, deliver its direct signed successor. Serving stays closed until then.
+A withdrawal overtaken by a newer policy keeps failing as stale. Its issuer
+should redeliver the current policy, check that it still carries the denial and
+keep that receipt. Never create the old acknowledgement by hand. The initial
+`policy-ack` on the host only marks setup and confirms no withdrawal.
 
 ### Photograph delivery on an existing site
 

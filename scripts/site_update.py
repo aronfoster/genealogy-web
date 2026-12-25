@@ -23,6 +23,7 @@ from pathlib import Path
 from asset_transfer import open_verified, sync_directory
 from combined_preflight import (
     MAX_INPUT_BYTES,
+    PUBLICATION_PENDING,
     SPLIT_ABORTED,
     SPLIT_AUTHORITY,
     SPLIT_DELIVERIES,
@@ -32,6 +33,7 @@ from combined_preflight import (
     PolicyPending,
     active_restrictions,
     authority_identity,
+    check_grants,
     combined_identity,
     compare_backup,
     held_lock,
@@ -583,12 +585,39 @@ class Site:
         self.measure_slot(self.address, self.config["domain"], self.root, role, slot)
 
     def confirm_split(self, role, slot):
-        target = split_release(self.root, slot)
-        if any((self.root / name).resolve() != target for name in ("current", "split-current")):
+        if not self._selected(slot):
             raise Stop("Unexpected split release pointer")
+        self._check_grants(slot)
         self.probe(split=True)
         self.measure_serving(role, slot)
         self.await_database(role, slot)
+
+    def _check_grants(self, slot):
+        check_grants(self.operator / "provision/updates" / SPLIT_AUTHORITY, slot["generation"])
+
+    def _selected(self, slot):
+        target = split_release(self.root, slot)
+        return all((self.root / n).resolve() == target for n in ("current", "split-current"))
+
+    def _proven(self, role, slot):
+        """Whether the selected slot already serves correctly, without touching it."""
+        if not self._selected(slot):
+            return False
+        try:
+            self.control("is-active")
+            self.confirm_split(role, slot)
+        except (Stop, subprocess.SubprocessError):
+            return False
+        return True
+
+    def _start_split(self, role, slot):
+        target = split_release(self.root, slot)
+        self._check_grants(slot)  # Never start a reader that forgot a restriction.
+        self.control("stop")
+        self.switch_link("split-current", target)
+        self.switch_link("current", target)
+        self.control("start")
+        self.confirm_split(role, slot)
 
     def await_database(self, role, slot):
         """The stylesheet proves identity; this proves the slot can read its records."""
@@ -870,9 +899,11 @@ class Site:
         ):
             raise Stop("Check previous split operation")
         if os.path.lexists(authority / "policy-next"):
-            raise Stop("Interrupted policy publication; retry the same update")
+            raise Stop(PUBLICATION_PENDING)
 
-        # Interrupted split rollback: recover last working split reader first.
+        # Interrupted split rollback: keep a reader that already proves itself.
+        # Otherwise prefer the last working one, but never strand a working
+        # recovery behind the broken primary that made rollback necessary.
         if pending is not None:
             if (
                 pending.get("operation") != "rollback"
@@ -885,32 +916,33 @@ class Site:
                 )
             ):
                 raise Stop("Check previous split operation")
-            if role == "primary":
-                target_path = split_release(self.root, receipt[role])
-                self.control("stop")
-                self.switch_link("split-current", target_path)
-                self.switch_link("current", target_path)
-                self.control("start")
-            self.confirm_split(role, receipt[role])
-            pending_path.unlink()
-            sync_directory(updates)
+            # A recorded recovery never rolls forward.
+            roles = ("primary", "recovery") if role == "primary" else ("recovery",)
+            role = next((r for r in roles if self._proven(r, receipt[r])), None)
+            if role is None:
+                role = roles[0]
+                try:
+                    self._start_split(role, receipt[role])
+                except Exception:
+                    if role == "recovery":
+                        raise
+                    say("Primary reader is not ready. Trying the recovery reader.")
+                    role = "recovery"
+                    self._start_split(role, receipt[role])
+            self._record_split(updates, receipt, role)
             say(f"Confirmed split {role} reader.")
             return
 
         if role != "primary":
             raise Stop("No previous release")
         recovery_slot = receipt["recovery"]
-        target_commit = recovery_slot["commit"]
         target_path = split_release(self.root, recovery_slot)
-        active_commit = receipt["active_commit"]
-        active_path = split_release(self.root, receipt["primary"])
-        if any(
-            (self.root / name).resolve() != active_path for name in ("current", "split-current")
-        ):
+        if not self._selected(receipt["primary"]):
             raise Stop("Unexpected split release pointer")
+        self._check_grants(recovery_slot)
         recovery_state = dict(
             active_role=receipt["active_role"],
-            active_commit=active_commit,
+            active_commit=receipt["active_commit"],
             active_generation=receipt["active_generation"],
         )
         write_json(
@@ -929,28 +961,29 @@ class Site:
             self.confirm_split("recovery", recovery_slot)
         except BaseException:
             say("Split rollback failed. Restarting active split reader on current database.")
-            self.control("stop")
-            self.switch_link("split-current", active_path)
-            self.switch_link("current", active_path)
-            self.control("start")
-            self.confirm_split("primary", receipt["primary"])
+            self._start_split("primary", receipt["primary"])
             pending_path.unlink(missing_ok=True)
             sync_directory(updates)
             say("Original split reader ready.")
             raise
-        write_json(
-            receipt_path,
-            dict(
-                receipt,
-                active_role="recovery",
-                active_commit=target_commit,
-                active_generation=recovery_slot["generation"],
-                phase=READY,
-            ),
-        )
-        pending_path.unlink()
-        sync_directory(updates)
+        self._record_split(updates, receipt, "recovery")
         say("Split recovery baseline ready.")
+
+    def _record_split(self, updates, receipt, role):
+        """Commit the proven slot before closing the journal that protects it."""
+        if receipt["active_role"] != role:
+            slot = receipt[role]
+            write_json(
+                updates / SPLIT_RECEIPT,
+                dict(
+                    receipt,
+                    active_role=role,
+                    active_commit=slot["commit"],
+                    active_generation=slot["generation"],
+                ),
+            )
+        (updates / SPLIT_PENDING).unlink()
+        sync_directory(updates)
 
     def adopt(self, plan_path, trust_path, backup_path):
         state = self.operator / "provision"
@@ -1076,14 +1109,18 @@ class Site:
             (current != old_path and not blocked) or os.path.lexists(self.root / "split-current")
         ):
             raise Stop("Unexpected combined release pointer")
-        if current == old_path or blocked:
-            self.database()
-            measured = self.measure_predecessor(active)
-            if measured != plan.predecessor:
-                raise Stop("Inconsistent combined predecessor")
+
+        def check_backup():
             with tempfile.TemporaryDirectory() as directory:
                 live = self.export_live_authz(Path(directory))
-                compare_backup(backup_path, plan.backup_sha256, measured, live)
+                compare_backup(backup_path, plan.backup_sha256, plan.predecessor, live)
+
+        before_switch = current == old_path or blocked
+        if before_switch:
+            self.database()
+            if self.measure_predecessor(active) != plan.predecessor:
+                raise Stop("Inconsistent combined predecessor")
+            check_backup()
         elif current == primary_path:
             import backup_archive
 
@@ -1159,6 +1196,9 @@ class Site:
         say("Switching combined host to split primary reader")
         try:
             self.control("stop")
+            if before_switch:
+                # Members may have written until the services stopped.
+                check_backup()
             check_current_policy(self.root, authority, plan)
             self.switch_link("split-current", primary_path)
             self.switch_link("current", primary_path)

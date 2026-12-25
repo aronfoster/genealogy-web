@@ -405,7 +405,8 @@ class Harness:
                         raise RuntimeError("simulated startup failure")
                     self.running = True
                 elif action == "is-active":
-                    assert self.running
+                    if not self.running:
+                        raise subprocess.CalledProcessError(3, "systemctl")
                 else:
                     raise AssertionError(action)
 

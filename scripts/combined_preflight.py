@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from operation_files import Stop, no_links, private_read
+from operation_files import Stop, no_links, private_read, read_json
 
 SPLIT_INSTALLATION = "split-installation.json"
 SPLIT_PENDING = "split-pending.json"
@@ -24,7 +24,11 @@ SPLIT_RECEIPT = "split-receipt.json"
 SPLIT_AUTHORITY = "split-authority"
 SPLIT_DELIVERIES = "split-deliveries"
 SPLIT_ABORTED = "split-aborted.json"
+DENIAL_HISTORY = "denial-history.json"
 MAX_INPUT_BYTES = 4 * 1024 * 1024
+PUBLICATION_PENDING = (
+    "Interrupted policy publication; retry the same update, or its signed successor after expiry"
+)
 
 SPLIT_STATE_NAMES = (
     SPLIT_INSTALLATION,
@@ -161,6 +165,18 @@ def active_restrictions(raw: bytes) -> bool:
         for grants in [state["permissions"], *state["generations"].values()]
         for row in grants.values()
     )
+
+
+def check_grants(authority: Path, generation: str) -> None:
+    """Refuse a slot whose live grant is missing or forgot an earlier denial."""
+    grants = read_private_json(authority / "policy.json")["state"]["generations"].get(generation)
+    if grants is None:
+        raise Stop("Current policy omits an installed generation")
+    history = authority / DENIAL_HISTORY
+    if os.path.lexists(history):
+        for audience, denied in read_json(history).get(generation, {}).items():
+            if not set(denied) <= set(grants[audience]["denied"]):
+                raise Stop("Current policy dropped an installed generation denial")
 
 
 def combined_identity(authority: Path) -> dict[str, Any]:

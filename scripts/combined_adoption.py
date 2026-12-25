@@ -21,18 +21,30 @@ from typing import Any
 
 from asset_transfer import sync_directory
 from combined_preflight import (
+    DENIAL_HISTORY,
     MAX_INPUT_BYTES,
+    PUBLICATION_PENDING,
     SPLIT_INSTALLATION,
     SPLIT_PENDING,
     SPLIT_RECEIPT,
     PolicyPending,
     check_authority_dir,
+    check_grants,
     read_private_json,
     strict_json,
 )
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from operation_files import Stop, atomic, locked, no_links, private_dir, private_read, write_json
+from operation_files import (
+    Stop,
+    atomic,
+    locked,
+    no_links,
+    private_dir,
+    private_read,
+    read_json,
+    write_json,
+)
 
 from genealogy.model import canonical_bytes
 
@@ -385,6 +397,35 @@ def _check_monotonic_denials(prev: dict[str, Any], current: dict[str, Any]) -> N
                     raise Stop("Policy update dropped generation denial")
 
 
+def _denial_history(authority: Path, *states: dict[str, Any]) -> dict[str, dict[str, list[str]]]:
+    """Every denial each generation ever carried, even while a policy omits it."""
+    path = authority / DENIAL_HISTORY
+    history = read_json(path) if os.path.lexists(path) else {}
+    for state in states:
+        for generation, grants in state["generations"].items():
+            row = history.setdefault(generation, {a: [] for a in AUDIENCES})
+            for audience in AUDIENCES:
+                row[audience] = sorted({*row[audience], *grants[audience]["denied"]})
+    return history
+
+
+def _check_successor(
+    authority: Path, prev_raw: bytes, prev: dict[str, Any], state: dict[str, Any]
+) -> None:
+    if (
+        state["installation"] != prev["installation"]
+        or state["previous"] != _sha256(prev_raw)
+        or state["sequence"] != prev["sequence"] + 1
+        or state["epoch"] < prev["epoch"]
+    ):
+        raise Stop("Stale or non-sequential policy update")
+    _check_monotonic_denials(prev, state)
+    for generation, denied in _denial_history(authority, prev).items():
+        grants = state["generations"].get(generation)
+        if grants and any(not set(denied[a]) <= set(grants[a]["denied"]) for a in AUDIENCES):
+            raise Stop("Policy update dropped generation denial")
+
+
 def _serving_matches(root: Path, state: dict[str, Any], group: int | None) -> bool:
     def matches(path: Path, expected: bytes) -> bool:
         if not path.is_file() or path.is_symlink():
@@ -430,7 +471,9 @@ def _install_successor(
 ) -> None:
     """Persist a verified envelope, or finish its interrupted publication.
 
-    The caller holds policy.lock. This never acknowledges the policy.
+    A reserved policy can expire before it is served. Its direct successor then
+    advances through it as history, with the pin closed throughout. The caller
+    holds policy.lock. This never acknowledges the policy.
     """
     policy_file = authority / "policy.json"
     # Reserve the exact signed successor before closing the pin. A crash
@@ -438,22 +481,33 @@ def _install_successor(
     # replay of the predecessor reopen serving under the old permissions.
     next_file = authority / "policy-next"
     reserved = os.path.lexists(next_file)
-    if reserved and private_read(next_file, max_bytes=MAX_INPUT_BYTES) != raw:
-        raise PolicyPending("Interrupted policy publication; retry the same update")
+    held = private_read(next_file, max_bytes=MAX_INPUT_BYTES) if reserved else raw
     prev_raw = private_read(policy_file, max_bytes=MAX_INPUT_BYTES)
     if raw != prev_raw:
-        prev_state = verify_policy_envelope(prev_raw, policy_key, now=0)
-        if (
-            state["installation"] != prev_state["installation"]
-            or state["previous"] != _sha256(prev_raw)
-            or state["sequence"] != prev_state["sequence"] + 1
-            or state["epoch"] < prev_state["epoch"]
-        ):
-            raise Stop("Stale or non-sequential policy update")
-        _check_monotonic_denials(prev_state, state)
+        chain = [(prev_raw, verify_policy_envelope(prev_raw, policy_key, now=0))]
+        if held != raw:
+            if state["previous"] != _sha256(held):
+                raise PolicyPending(PUBLICATION_PENDING)
+            if held != prev_raw:
+                held_state = verify_policy_envelope(held, policy_key, now=0)
+                _check_successor(authority, *chain[-1], held_state)
+                chain.append((held, held_state))
+        _check_successor(authority, *chain[-1], state)
+        history = _denial_history(authority, *(s for _, s in chain), state)
         if not reserved:
             atomic(next_file, raw)
-        write_serving_policy(root, state, group=group, persist=lambda: atomic(policy_file, raw))
+
+        def persist() -> None:
+            # The pin is closed. Each step leaves a state this function resumes.
+            if held != raw:
+                atomic(policy_file, held)
+                atomic(next_file, raw)
+            write_json(authority / DENIAL_HISTORY, history)
+            atomic(policy_file, raw)
+
+        write_serving_policy(root, state, group=group, persist=persist)
+    elif held != raw:
+        raise PolicyPending(PUBLICATION_PENDING)
     else:
         _sync_serving_if_needed(root, state, group=group)
     if reserved or raw != prev_raw:
@@ -480,10 +534,7 @@ def bootstrap_authority(
     check_authority_dir(authority)
     sync_directory(authority.parent)
     with locked(authority / "policy.lock"):
-        next_file = authority / "policy-next"
-        reserved = os.path.lexists(next_file)
-        if reserved and private_read(next_file, max_bytes=MAX_INPUT_BYTES) != initial_envelope:
-            raise PolicyPending("Interrupted policy publication; retry the same update")
+        reserved = os.path.lexists(authority / "policy-next")
         inst_path = authority / "installation.json"
         key_path = authority / "verification-key.json"
         expected_inst = {"id": trust.installation, "policy_key": trust.policy_key}
@@ -506,7 +557,9 @@ def bootstrap_authority(
                 )
                 live_raw = initial_envelope
         else:
-            if any(os.path.lexists(p) for p in (ack, root / "policy.json", root / "policy.lock")):
+            if reserved or any(
+                os.path.lexists(p) for p in (ack, root / "policy.json", root / "policy.lock")
+            ):
                 raise Stop("Missing live split policy")
             live_raw = initial_envelope
         live_state = verify_policy_envelope(live_raw, trust.policy_key, now=now)
@@ -538,6 +591,9 @@ def _confirm_split(root: Path, authority: Path, inst: dict[str, Any]) -> None:
 
     updates = authority.parent
     pending = updates / SPLIT_PENDING
+    # The rollback target must keep every restriction too, not only this reader.
+    for generation in _installed_generations(updates):
+        check_grants(authority, generation)
     if os.path.lexists(pending):
         decision = read_private_json(pending)
         if decision.get("operation") != "adopt" or decision.get("phase") != "finalizing":
@@ -569,6 +625,18 @@ def _confirm_split(root: Path, authority: Path, inst: dict[str, Any]) -> None:
     Site.measure_slot(Site.address, domain, root, role, slot)
 
 
+def _installed_generations(updates: Path) -> list[str]:
+    """Both slots of a completed adoption, or of one already committed to finish."""
+    installed, pending = updates / SPLIT_INSTALLATION, updates / SPLIT_PENDING
+    if os.path.lexists(installed):
+        installation = read_private_json(installed)
+    elif os.path.lexists(pending):
+        installation = read_private_json(pending).get("installation")
+    else:
+        installation = None
+    return [installation[r]["generation"] for r in ("primary", "recovery")] if installation else []
+
+
 def publish_policy(
     root: Path,
     authority: Path,
@@ -592,6 +660,10 @@ def publish_policy(
         policy_file = authority / "policy.json"
         if not os.path.lexists(policy_file):
             raise Stop("Missing live split policy")
+        # Retiring a slot belongs to the split release controller. Until then an
+        # omission would disable the reader that rollback depends on.
+        if not set(_installed_generations(authority.parent)) <= set(state["generations"]):
+            raise Stop("Policy update omits an installed generation")
         _install_successor(root, authority, raw, state, policy_key, group=group)
 
         required_lock = authority.parent.parent / "operation.lock"
@@ -629,7 +701,7 @@ def check_current_policy(
     check_authority_dir(authority)
     with locked(authority / "policy.lock"):
         if os.path.lexists(authority / "policy-next"):
-            raise PolicyPending("Interrupted policy publication; retry the same update")
+            raise PolicyPending(PUBLICATION_PENDING)
         inst = read_private_json(authority / "installation.json")
         installation = _nonempty_str(inst.get("id"), "installation")
         policy_key = _hex(inst.get("policy_key"), 64, "policy_key")
