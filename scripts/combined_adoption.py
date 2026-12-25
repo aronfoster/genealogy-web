@@ -20,7 +20,16 @@ from pathlib import Path
 from typing import Any
 
 from asset_transfer import sync_directory
-from combined_preflight import MAX_INPUT_BYTES, check_authority_dir, read_private_json, strict_json
+from combined_preflight import (
+    MAX_INPUT_BYTES,
+    SPLIT_INSTALLATION,
+    SPLIT_PENDING,
+    SPLIT_RECEIPT,
+    PolicyPending,
+    check_authority_dir,
+    read_private_json,
+    strict_json,
+)
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from operation_files import Stop, atomic, locked, no_links, private_dir, private_read, write_json
@@ -32,10 +41,6 @@ POLICY_DOMAIN = b"genealogy/split-policy/v1\0"
 AUDIENCES = ("public", "family")
 
 DRAIN_SECONDS = 10
-
-
-class PolicyPending(Stop):
-    """A withdrawal fence has landed while updater locks prevented acknowledgment."""
 
 
 class PolicySuperseded(Stop):
@@ -213,9 +218,15 @@ def _validate_predecessor(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != {"previous", "previous_assets"}:
         raise Stop("Invalid combined predecessor statement")
     previous = value["previous"]
-    if not isinstance(previous, dict) or set(previous) != {"commit", "generation", "rows"}:
+    if not isinstance(previous, dict) or set(previous) != {
+        "commit",
+        "corpus_commit",
+        "generation",
+        "rows",
+    }:
         raise Stop("Invalid combined predecessor release")
     _hex(previous["commit"], 40, "predecessor commit")
+    _hex(previous["corpus_commit"], 40, "predecessor corpus commit")
     _nonempty_str(previous["generation"], "predecessor generation")
     _strict_int(previous["rows"], "predecessor rows", minimum=0)
     assets = value["previous_assets"]
@@ -453,11 +464,54 @@ def bootstrap_authority(
         if not os.path.lexists(key_path):
             write_json(key_path, expected_key)
         if not os.path.lexists(policy_file):
+            atomic(authority / "initial-policy", _sha256(live_raw).encode())
             atomic(policy_file, live_raw)
         _sync_serving_if_needed(root, live_state, group=group)
-        if live_raw == initial_envelope and not os.path.lexists(ack):
+        if (
+            live_raw == initial_envelope
+            and not os.path.lexists(ack)
+            and private_read(authority / "initial-policy", max_bytes=64)
+            == _sha256(live_raw).encode()
+        ):
             atomic(ack, live_raw)
         return live_state
+
+
+def _confirm_split(root: Path, authority: Path, inst: dict[str, Any]) -> None:
+    """Require a fresh response from the installed slot under the published pin."""
+    from site_update import READY, Site, split_release
+
+    updates = authority.parent
+    pending = updates / SPLIT_PENDING
+    if os.path.lexists(pending):
+        decision = read_private_json(pending)
+        if decision.get("operation") != "adopt" or decision.get("phase") != "finalizing":
+            raise PolicyPending("Switch unfinished; policy unconfirmed")
+        installation, receipt = decision["installation"], decision["receipt"]
+    else:
+        if not all(os.path.lexists(updates / name) for name in (SPLIT_INSTALLATION, SPLIT_RECEIPT)):
+            raise PolicyPending(
+                "No confirmed split reader; combined serving cannot enforce withdrawals"
+            )
+        installation = read_private_json(updates / SPLIT_INSTALLATION)
+        receipt = read_private_json(updates / SPLIT_RECEIPT)
+    role = receipt["active_role"]
+    if (
+        role not in ("primary", "recovery")
+        or receipt["phase"] != READY
+        or installation["installation"] != inst["id"]
+        or receipt["installation"] != inst["id"]
+        or installation["policy_key"] != inst["policy_key"]
+        or installation[role]
+        != dict(commit=receipt["active_commit"], generation=receipt["active_generation"])
+    ):
+        raise Stop("Inconsistent split receipt")
+    slot = installation[role]
+    path = split_release(root, slot)
+    if any((root / name).resolve() != path for name in ("current", "split-current")):
+        raise Stop("Unexpected split reader pointer")
+    domain = read_private_json(updates.parent.parent / "config.json")["domain"]
+    Site.measure_slot(Site.address, domain, root, role, slot)
 
 
 def publish_policy(
@@ -509,16 +563,12 @@ def publish_policy(
             next_file.unlink()
             sync_directory(authority)
 
-        if operation_lock is not None:
-            try:
-                with locked(operation_lock):
-                    atomic(authority / "policy-ack", raw)
-                    sync_directory(authority)
-            except Stop:
-                raise Stop("Policy fenced while updater holds operation lock") from None
-        else:
+        required_lock = authority.parent.parent / "operation.lock"
+        if operation_lock is not None and operation_lock != required_lock:
+            raise Stop("Unexpected updater lock")
+        with locked(required_lock):
+            _confirm_split(root, authority, inst)
             atomic(authority / "policy-ack", raw)
-            sync_directory(authority)
         return _sha256(raw)
 
 

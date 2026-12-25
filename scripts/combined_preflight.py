@@ -7,11 +7,13 @@ controller must supply the expected archive digest and release independently.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import stat
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,10 @@ SPLIT_STATE_NAMES = (
     SPLIT_DELIVERIES,
     SPLIT_ABORTED,
 )
+
+
+class PolicyPending(Stop):
+    """The combined reader cannot enforce a pending split restriction."""
 
 
 def strict_json(raw: bytes) -> Any:
@@ -148,6 +154,42 @@ def authority_identity(authority: Path) -> dict[str, Any]:
     return dict(installation=inst, verification=key)
 
 
+def combined_identity(authority: Path) -> dict[str, Any]:
+    """A combined reader can resume only from untouched bootstrap state."""
+    check_authority_dir(authority)
+    if os.path.lexists(authority / "policy-next"):
+        raise PolicyPending("Policy publication pending; combined serving blocked")
+    policy = authority / "policy.json"
+    if not os.path.lexists(policy):
+        # Incomplete setup can be cancelled without expiring signatures.
+        # Preserve the exact partial identity. Never treat missing live state
+        # following publication as a fresh installation.
+        if any(
+            p.name
+            not in {"policy.lock", "installation.json", "verification-key.json", "initial-policy"}
+            and not p.name.startswith(".provision-")
+            for p in authority.iterdir()
+        ):
+            raise Stop("Unexpected partial split authority")
+        return {
+            name: read_private_json(authority / name)
+            for name in ("installation.json", "verification-key.json")
+            if os.path.lexists(authority / name)
+        }
+    initial = private_read(authority / "initial-policy", max_bytes=64)
+    raw = private_read(policy, max_bytes=MAX_INPUT_BYTES)
+    if hashlib.sha256(raw).hexdigest().encode() != initial:
+        raise PolicyPending("Split policy advanced; combined serving blocked")
+    state = strict_json(raw)["state"]
+    if any(
+        row["denied"] or any(t <= time.time() for t in row["deadlines"].values())
+        for grants in [state["permissions"], *state["generations"].values()]
+        for row in grants.values()
+    ):
+        raise PolicyPending("Split restrictions require a policy-aware reader")
+    return authority_identity(authority)
+
+
 def legacy_state(state: Path, *, host: bool) -> None:
     """Only a completed abort leaves the combined updater in charge."""
     validate_legacy_journals(state, host=host)
@@ -159,7 +201,7 @@ def legacy_state(state: Path, *, host: bool) -> None:
         if read_private_json(state / SPLIT_ABORTED) == {
             "operation": "adopt",
             "phase": "aborted",
-            "identity": authority_identity(authority),
+            "identity": combined_identity(authority),
         }:
             return
     if host and {SPLIT_INSTALLATION, SPLIT_RECEIPT} <= present:

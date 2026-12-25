@@ -1,22 +1,32 @@
 """Run the unmodified site launcher and dispatcher with the system interpreter."""
 
+import grp
+import hashlib
+import os
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 
+import combined_adoption as adoption
 import pytest
 import site_update as updater
+from combined_preflight import legacy_state
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from operation_files import atomic, read_json, write_json
+from operation_files import Stop, atomic, read_json, write_json
 from test_adoption_recovery import Interrupted, interrupt
 from test_combined_adoption import (
     PRIMARY_COMMIT,
     PRIMARY_GEN,
     RECOVERY_GEN,
     Harness,
+    _package_backup,
     commit,
     git,
 )
+
+from genealogy.model import canonical_bytes
 
 
 @pytest.fixture
@@ -43,14 +53,15 @@ args = [a for a in sys.argv if a.startswith("X-Genealogy-Probe: ")]
 if args:
     active = (Path(os.environ['HOME']) / 'site/current').resolve().name
     slot = 'primary:{PRIMARY_GEN}' if active == '{PRIMARY_COMMIT}' else 'recovery:{RECOVERY_GEN}'
-    print('200:' + hashlib.sha256((args[0].split()[-1] + ':' + slot).encode()).hexdigest(), end='')
+    pin = (Path(os.environ['HOME']) / 'site/policy.lock').read_bytes()
+    print('200:' + hashlib.sha256((args[0].split()[-1] + ':' + slot + ':').encode() + pin).hexdigest(), end='')
 else:
     print('200', end='')
 PY""",
     }.items():
         atomic(tools / name, f"#!/bin/sh\n{body}\n".encode(), 0o700)
 
-    def launch(action, *, plan=None, direct=False):
+    def launch(action, *, plan=None, direct=False, background=False):
         args = (
             ["/usr/bin/python3", "-B", scripts / "site_update.py"]
             if direct
@@ -61,13 +72,17 @@ PY""",
             args.extend(
                 ["--plan", plan or h.plan_path, "--trust", h.trust_path, "--backup", h.backup_path]
             )
-        return subprocess.run(
-            args,
-            cwd=web,
-            timeout=30,
-            capture_output=True,
-            env={"PATH": f"{tools}:/usr/bin:/bin", "HOME": str(tmp_path), "TMPDIR": str(tmp_path)},
-        )
+        env = {"PATH": f"{tools}:/usr/bin:/bin", "HOME": str(tmp_path), "TMPDIR": str(tmp_path)}
+        if background:
+            return subprocess.Popen(
+                args,
+                cwd=web,
+                env=env,
+                start_new_session=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        return subprocess.run(args, cwd=web, timeout=30, capture_output=True, env=env)
 
     return h, launch
 
@@ -86,6 +101,44 @@ def test_real_adopt_and_split_rollback(host, monkeypatch):
     assert (h.root / "current").resolve() == h.recovery_rel
     assert read_json(h.updates / "split-receipt.json")["active_role"] == "recovery"
     assert launch("rollback").stderr.strip() == b"No previous release"
+
+
+@pytest.mark.parametrize("before", ["installation.json", "verification-key.json", "policy.json"])
+def test_cancel_partial_setup_after_plan_expiry(host, monkeypatch, before):
+    h, launch = host
+    original = adoption.atomic
+
+    def stop(path, *args, **kwargs):
+        if path.name == before:
+            raise Interrupted
+        original(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        interrupt(m, before, adoption)
+        m.setattr(adoption, "atomic", stop)
+        with pytest.raises(Interrupted):
+            h.adopt()
+    with monkeypatch.context() as m:
+        m.setattr(time, "time", lambda: h.statement["policy_deadline"] + 10)
+        with pytest.raises(Stop, match="expired"):
+            h.adopt()
+    # Rollback has no access to the supplied plan or signing material.
+    h.plan_path.unlink()
+    result = launch("rollback")
+    assert result.returncode == 0, result.stderr
+    assert not (h.tmp_path / "actions").exists()
+    legacy_state(h.updates, host=True)
+    assert not (h.updates / "split-pending.json").exists()
+    fresh = dict(h.policy_state, proof="4" * 64, deadline=h.statement["policy_deadline"] + 3600)
+    raw = canonical_bytes(
+        dict(
+            state=fresh,
+            signature=h.policy_key.sign(adoption.POLICY_DOMAIN + canonical_bytes(fresh)).hex(),
+        )
+    )
+    h.write_plan(dict(h.statement, proof=fresh["proof"], policy_deadline=fresh["deadline"]), raw)
+    h.adopt()
+    assert (h.root / "current").resolve() == h.primary_rel
 
 
 def release_python(h):
@@ -111,8 +164,7 @@ def release_python(h):
     return packages
 
 
-def test_real_adopt_checks_signature_then_reaches_database(host):
-    h, launch = host
+def release_dependencies(h):
     packages = release_python(h)
     # Copy the distribution's ABI-compatible Ed25519 library. System Python
     # itself has no genealogy installation; -S ignores distro and user sites.
@@ -136,6 +188,12 @@ def test_real_adopt_checks_signature_then_reaches_database(host):
         shutil.copyfile(updater.WEB / "src/genealogy" / name, packages / "genealogy" / name)
     for item in packages.rglob("*"):
         item.chmod(0o750 if item.is_dir() else 0o640)
+    return packages
+
+
+def test_real_adopt_checks_signature_then_reaches_database(host):
+    h, launch = host
+    release_dependencies(h)
     atomic(
         h.operator / "pg_service.conf",
         f"[genealogy_import]\nhost={h.site.pg_host}\ndbname=genealogy\n".encode(),
@@ -149,6 +207,78 @@ def test_real_adopt_checks_signature_then_reaches_database(host):
     assert result.returncode and b"Unexpected importer role" in result.stderr, result.stderr
     assert not (h.tmp_path / "actions").exists()
     assert not (h.updates / "split-pending.json").exists()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_group_signal_waits_for_real_adoption_fallback(host, sig):
+    h, launch = host
+    packages = release_dependencies(h)
+    # Resume after a hard stop at the primary pointer. The only application
+    # dependency used by archive inspection is the reviewed table inventory.
+    auth = packages / "genealogy/auth"
+    auth.mkdir(mode=0o750)
+    atomic(
+        auth / "operator.py", f"REVIEWED_INVENTORIES = [{set(h.live_authz['tables'])!r}]\n".encode()
+    )
+    web = h.tmp_path / "web"
+    dispatcher = web / "scripts/site_update.py"
+    group = grp.getgrgid(os.getgid()).gr_name
+    dispatcher.write_text(
+        dispatcher.read_text().replace('group = "genealogy"', f"group = {group!r}")
+    )
+    commit(web)
+    digest = _package_backup(
+        h.tmp_path / "resume-backup", h.backup_path, h.predecessor, h.live_authz
+    )
+    h.statement["backup_sha256"] = digest
+    h.write_plan(h.statement, h.initial_policy_raw)
+    write_json(
+        h.updates / "split-pending.json",
+        dict(
+            operation="adopt",
+            phase="starting",
+            predecessor_commit=h.old_rel.name,
+            primary=h.statement["primary"],
+            recovery=h.statement["recovery"],
+            policy_epoch=5,
+            backup_sha256=digest,
+            adoption_sha256=hashlib.sha256(canonical_bytes(h.statement)).hexdigest(),
+        ),
+    )
+    for name in ("current", "split-current"):
+        h.site.switch_link(name, h.primary_rel)
+    atomic(
+        h.tmp_path / "tools/systemctl",
+        f"""#!/usr/bin/python3 -ISB
+import os, sys, time
+from pathlib import Path
+home = Path(os.environ["HOME"])
+if sys.argv[1] == "start":
+    if (home / "site/current").resolve().name == "{PRIMARY_COMMIT}":
+        (home / "switching").touch()
+        time.sleep(20)
+    else:
+        time.sleep(0.7)
+        (home / "restored").touch()
+""".encode(),
+        0o700,
+    )
+    proc = launch("adopt", background=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not (h.tmp_path / "switching").exists():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        os.killpg(proc.pid, sig)
+        output, _ = proc.communicate(timeout=10)
+        assert proc.returncode != 0 and b"Combined predecessor ready" in output
+        assert (h.tmp_path / "restored").is_file()
+        assert (h.root / "current").resolve() == h.old_rel
+        assert not (h.updates / "split-pending.json").exists()
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
 
 
 @pytest.mark.parametrize("unsafe", ["interpreter", "package", "checkout", "marker", "head"])

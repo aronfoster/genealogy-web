@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import combined_adoption as adoption
+import httpx
 import pytest
 import site_update as updater
 from combined_preflight import legacy_state, read_private_json
@@ -21,6 +22,9 @@ from test_combined_adoption import (
     RECOVERY_GEN,
     Harness,
     _gateway_client,
+)
+from test_combined_adoption import (
+    gateway_servers as gateway_servers,
 )
 
 
@@ -120,6 +124,78 @@ def test_failed_recovery_restarts_primary_with_latest_policy(tmp_path):
     assert_denied(h, envelope)
 
 
+@pytest.mark.parametrize("interrupt_finalization", [False, True])
+def test_public_withdrawal_with_running_gateway(tmp_path, monkeypatch, interrupt_finalization):
+    h = Harness(tmp_path)
+    address = h.listen()
+    # Exercise both real curl calls, including the independent slot proof.
+    h.site.probe = updater.Site.probe.__get__(h.site)
+    h.site.measure_serving = updater.Site.measure_serving.__get__(h.site)
+    if interrupt_finalization:
+        with monkeypatch.context() as m:
+            interrupt(m, "split-receipt.json")
+            with pytest.raises(Interrupted):
+                h.adopt()
+    else:
+        h.adopt()
+    issuer = h.make_withdraw_issuer()
+    request = read_json(issuer / "withdraw.json")
+    request["denied"]["public"] = ITEMS
+    write_json(issuer / "withdraw.json", request)
+    with httpx.Client(base_url=address, trust_env=False) as client:
+        assert client.get("/").text == "/"
+        assert client.get("/" + ITEMS[0], headers=FAMILY).text == "/" + ITEMS[0]
+        envelope = withdraw(issuer, confirmed=True)
+        if interrupt_finalization:
+            h.adopt()
+        for role in ("primary", "recovery"):
+            if role == "recovery":
+                h.site.update("rollback")
+            assert read_json(h.updates / "split-receipt.json")["active_role"] == role
+            for headers in ({}, FAMILY):
+                for path in ("/", "/api/people", "/" + ITEMS[0]):
+                    response = client.get(path, headers=headers)
+                    assert (response.status_code, response.content) == (404, b"")
+                assert client.get("/static/site.css", headers=headers).text == "/static/site.css"
+            assert (h.updates / "split-authority/policy.json").read_bytes() == envelope
+            assert not (h.updates / "split-pending.json").exists()
+
+
+def test_combined_cannot_confirm_a_split_withdrawal(tmp_path):
+    h = Harness(tmp_path)
+    h.site.fail_start_for = PRIMARY_COMMIT
+    with pytest.raises(RuntimeError):
+        h.adopt()
+    issuer = h.make_withdraw_issuer(operation_lock=False)
+    with httpx.Client(base_url=h.listen(), trust_env=False) as client:
+        assert h.site.active_target == OLD_COMMIT
+        assert client.get("/" + ITEMS[0], headers=FAMILY).status_code == 200
+        envelope = withdraw(issuer, confirmed=False)
+        assert (h.updates / "split-authority/policy-ack").read_bytes() == h.initial_policy_raw
+        assert (h.updates / "split-authority/policy.json").read_bytes() == envelope
+        # An authorized updater can stop the legacy service, never restart
+        # it or issue a receipt for a withdrawal the reader cannot enforce.
+        for command in ("rollback", "deploy"):
+            with pytest.raises(adoption.PolicyPending):
+                h.site.update(command)
+            assert client.get("/" + ITEMS[0], headers=FAMILY).status_code == 503
+            assert not (h.root / "current").is_symlink()
+        assert withdraw(issuer, confirmed=False) == envelope
+
+
+def test_live_reader_must_agree_with_ready_receipt_before_ack(tmp_path):
+    h = Harness(tmp_path)
+    h.adopt()
+    issuer = h.make_withdraw_issuer()
+    h.site.active_target = OLD_COMMIT
+    envelope = withdraw(issuer, confirmed=False)
+    assert (h.updates / "split-authority/policy-ack").read_bytes() == h.initial_policy_raw
+    h.site.active_target = PRIMARY_COMMIT
+    assert withdraw(issuer, confirmed=True) == envelope
+    with httpx.Client(base_url=h.listen(), trust_env=False) as client:
+        assert client.get("/" + ITEMS[0], headers=FAMILY).status_code == 404
+
+
 def test_interrupt_aborting_retries_predecessor(tmp_path):
     h = Harness(tmp_path)
     h.site.crash_on_start = True
@@ -127,12 +203,12 @@ def test_interrupt_aborting_retries_predecessor(tmp_path):
     with pytest.raises(RuntimeError):
         h.adopt()
     assert read_json(h.updates / "split-pending.json")["phase"] == "aborting"
-    envelope = withdraw(h.make_withdraw_issuer(), confirmed=True)
+    envelope = withdraw(h.make_withdraw_issuer(), confirmed=False)
     h.site.fail_start_for = None
-    h.site.update("rollback")
-    assert h.site.active_target == OLD_COMMIT and h.site.running
-    legacy_state(h.updates, host=True)
-    assert_denied(h, envelope)
+    with pytest.raises(adoption.PolicyPending):
+        h.site.update("rollback")
+    assert not h.site.running
+    assert (h.updates / "split-authority/policy.json").read_bytes() == envelope
 
 
 @pytest.mark.parametrize("refuse", [False, True])
@@ -158,7 +234,6 @@ def test_abort_retains_authority_and_combined_commands(tmp_path, monkeypatch, re
     if refuse:
         assert not h.site.actions
     legacy_state(h.updates, host=True)
-    envelope = withdraw(h.make_withdraw_issuer(), confirmed=True)
     h.site.fail_start_for = None
     if command == "deploy":
         monkeypatch.setattr(updater, "git", lambda *args: RECOVERY_COMMIT)
@@ -169,7 +244,7 @@ def test_abort_retains_authority_and_combined_commands(tmp_path, monkeypatch, re
         monkeypatch.setattr(h.site, "statistics", lambda: None)
     h.site.update(command)
     assert (h.root / "current").resolve() == h.recovery_rel
-    assert_denied(h, envelope)
+    assert (h.updates / "split-authority/policy.json").read_bytes() == h.initial_policy_raw
     (h.updates / "split-aborted.json").unlink()
     with pytest.raises(Stop, match="reconciliation"):
         legacy_state(h.updates, host=True)
@@ -209,7 +284,8 @@ def test_withdrawal_during_start_and_retry(tmp_path, monkeypatch):
     monkeypatch.setattr(h.site, "control", start)
     with pytest.raises(adoption.PolicyPending):
         h.adopt()
-    assert (h.root / "current").resolve() == h.old_rel
+    assert not h.site.running
+    assert ("start", OLD_COMMIT) not in h.site.actions
     assert not (h.updates / "split-receipt.json").exists()
     assert (authority / "policy-ack").read_bytes() == h.initial_policy_raw
     # Even a missing acknowledgement cannot turn a withdrawal into bootstrap.
@@ -217,14 +293,16 @@ def test_withdrawal_during_start_and_retry(tmp_path, monkeypatch):
     with pytest.raises(adoption.PolicyPending):
         h.adopt()
     assert not (authority / "policy-ack").exists()
-    envelope = withdraw(issuer, confirmed=True)
-    with pytest.raises(adoption.PolicySuperseded):
-        h.adopt()
-    assert_denied(h, envelope)
+    envelope = withdraw(issuer, confirmed=False)
+    with pytest.raises(adoption.PolicyPending):
+        h.site.update("rollback")
+    assert not h.site.running
+    assert (authority / "policy.json").read_bytes() == envelope
 
 
 def test_group_repair_and_publication(tmp_path):
     h = Harness(tmp_path)
+    h.listen()
     h.adopt()
     paths = [h.root / name for name in ("policy.json", "policy.lock")]
 
@@ -305,7 +383,8 @@ def test_crash_after_fence_cannot_reopen_predecessor_policy(tmp_path, monkeypatc
     with pytest.raises(adoption.PolicyPending):
         adoption.publish_policy(h.root, authority, h.initial_policy_raw)
     assert (h.root / "policy.lock").read_bytes() == b""
-    adoption.publish_policy(h.root, authority, envelope)
+    with pytest.raises(adoption.PolicyPending):
+        adoption.publish_policy(h.root, authority, envelope)
     assert not (authority / "policy-next").exists()
     assert_denied(h, envelope)
 
@@ -340,8 +419,8 @@ def test_served_generation_measured_from_gateway(tmp_path, monkeypatch):
 
     def probe(*args, **kwargs):
         nonce = next(a for a in args if a.startswith("X-Genealogy-Probe: ")).split()[-1]
-        result = client.get("/robots.txt", headers={"X-Genealogy-Probe": nonce})
-        assert result.text == "/robots.txt"
+        result = client.get("/static/site.css", headers={"X-Genealogy-Probe": nonce})
+        assert result.text == "/static/site.css"
         return f"{result.status_code}:{result.headers['x-genealogy-slot']}".encode()
 
     monkeypatch.setattr(updater, "run", probe)

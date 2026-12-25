@@ -227,7 +227,8 @@ class ReleaseGateway:
 
             async def deliver(snapshot: dict[str, Any]) -> None:
                 nonlocal retry_full
-                allowed = permitted(snapshot, result_id(scope, status, digest.hexdigest(), headers))
+                key = result_id(scope, status, digest.hexdigest(), headers)
+                allowed = permitted(snapshot, key)
                 if any(
                     k.lower() == b"location"
                     and not (
@@ -258,15 +259,26 @@ class ReleaseGateway:
                     (b"cache-control", b"private, no-store"),
                     (b"vary", b"Cookie, Authorization"),
                 ]
-                # A fresh readiness probe measures the serving slot, even if a
-                # different reader would return identical robots.txt bytes.
-                # Never expose a generation ID or bypass normal authorization.
-                if route == "GET /robots.txt" and status == 200:
-                    nonce = dict(scope["headers"]).get(b"x-genealogy-probe")
-                    if nonce and len(nonce) == 64:
-                        role = "recovery" if self.baseline else "primary"
-                        proof = hashlib.sha256(nonce + f":{role}:{self.generation}".encode())
-                        filtered.append((b"x-genealogy-slot", proof.hexdigest().encode()))
+                # Only attest a normally authorized, independently reviewed
+                # static response. Content routes may correctly be closed.
+                nonce = dict(scope["headers"]).get(b"x-genealogy-probe")
+                if (
+                    nonce
+                    and len(nonce) == 64
+                    and operational
+                    and route == "GET /static/site.css"
+                    and status == 200
+                    and all(
+                        isinstance(declared := self.coverage[a].get("item_free_routes"), list)
+                        and route in declared
+                        and key not in self.coverage[a]["results"]
+                        for a in ("public", "family")
+                    )
+                ):
+                    role = "recovery" if self.baseline else "primary"
+                    pin = hashlib.sha256(canonical_bytes(snapshot)).hexdigest()
+                    proof = hashlib.sha256(nonce + f":{role}:{self.generation}:{pin}".encode())
+                    filtered.append((b"x-genealogy-slot", proof.hexdigest().encode()))
                 await send({"type": "http.response.start", "status": status, "headers": filtered})
                 body.seek(0)
                 while chunk := body.read(65536):

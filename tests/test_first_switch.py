@@ -118,7 +118,7 @@ os.execv(sys.argv[4], sys.argv[4:])
 
     for name in ("postgres", "pg_dump", "pg_restore"):
         assert b"(PostgreSQL) 16." in subprocess.check_output([binaries / name, "--version"])
-    with tempfile.TemporaryDirectory(dir="/tmp") as home:
+    with tempfile.TemporaryDirectory() as home:
         data = Path(home) / "db"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -384,7 +384,7 @@ http {{
 @contextmanager
 def serving(root, dsn, reader_secret, dbname="combined"):
     with (
-        tempfile.TemporaryDirectory(dir="/tmp") as directory,
+        tempfile.TemporaryDirectory() as directory,
         endpoint(Path(directory), dbname) as (listener, client, url),
     ):
         child = """

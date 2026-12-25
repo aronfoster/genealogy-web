@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import zlib
+from contextlib import nullcontext
 from pathlib import Path
 
 from asset_transfer import open_verified, sync_directory
@@ -28,7 +29,9 @@ from combined_preflight import (
     SPLIT_INSTALLATION,
     SPLIT_PENDING,
     SPLIT_RECEIPT,
+    PolicyPending,
     authority_identity,
+    combined_identity,
     compare_backup,
     held_lock,
     legacy_state,
@@ -527,7 +530,7 @@ class Site:
                 pass
         run("systemctl", action, *self.units, timeout=180)
 
-    def probe(self):
+    def probe(self, *, split=False):
         args = [
             "curl",
             "-q",
@@ -542,10 +545,8 @@ class Site:
             "%{http_code}",
         ]
         domain = self.config["domain"]
-        probes = [
-            ["-H", "Host: " + domain, self.address + path]
-            for path in ("/", "/api/people", "/robots.txt")
-        ]
+        paths = ("/static/site.css",) if split else ("/", "/api/people", "/robots.txt")
+        probes = [["-H", "Host: " + domain, self.address + path] for path in paths]
         if len(self.units) > 1:
             probes.append(
                 [
@@ -577,36 +578,13 @@ class Site:
         sync_directory(self.root)
 
     def measure_serving(self, role, slot):
-        nonce = os.urandom(32).hex()
-        result = run(
-            "curl",
-            "-q",
-            "--noproxy",
-            "*",
-            "--silent",
-            "--max-time",
-            "20",
-            "--output",
-            "/dev/null",
-            "--write-out",
-            "%{http_code}:%header{x-genealogy-slot}",
-            "-H",
-            "Host: " + self.config["domain"],
-            "-H",
-            "X-Genealogy-Probe: " + nonce,
-            self.address + "/robots.txt",
-            output=subprocess.PIPE,
-            timeout=25,
-        )
-        proof = hashlib.sha256(f"{nonce}:{role}:{slot['generation']}".encode()).hexdigest()
-        if result != f"200:{proof}".encode():
-            raise Stop("Unexpected serving generation or role")
+        self.measure_slot(self.address, self.config["domain"], self.root, role, slot)
 
     def confirm_split(self, role, slot):
         target = split_release(self.root, slot)
         if any((self.root / name).resolve() != target for name in ("current", "split-current")):
             raise Stop("Unexpected split release pointer")
-        self.probe()
+        self.probe(split=True)
         self.measure_serving(role, slot)
 
     def measure_predecessor(self, active_commit):
@@ -631,8 +609,8 @@ class Site:
         if len(parts) != 3:
             raise Stop("Cannot measure active combined generation")
         generation, corpus_commit, row_count = parts[0], parts[1], int(parts[2])
-        if corpus_commit != active_commit:
-            raise Stop("Active database commit differs from combined release")
+        if not re.fullmatch("[0-9a-f]{40}", corpus_commit):
+            raise Stop("Invalid active corpus commit")
         assets = {}
         for path in sorted(self.assets.rglob("*")):
             if path.is_file() and not path.is_symlink():
@@ -642,7 +620,12 @@ class Site:
         if not assets:
             raise Stop("Combined predecessor asset inventory is empty")
         return dict(
-            previous=dict(commit=active_commit, generation=generation, rows=row_count),
+            previous=dict(
+                commit=active_commit,
+                corpus_commit=corpus_commit,
+                generation=generation,
+                rows=row_count,
+            ),
             previous_assets=assets,
         )
 
@@ -661,12 +644,66 @@ class Site:
         return json.loads(out.read_bytes())
 
     def start(self, target, previous, recovery):
-        self.switch_link("current", release(self.root, target))
-        state = dict(runtime_commit=target, previous_commit=previous, phase="starting")
-        write_json(self.journal, dict(state, recovery=recovery))
-        self.control("start")
+        updates = self.operator / "provision/updates"
+        authority = updates / SPLIT_AUTHORITY
+        with locked(authority / "policy.lock") if os.path.lexists(authority) else nullcontext():
+            self._check_combined(updates)
+            self.switch_link("current", release(self.root, target))
+            state = dict(runtime_commit=target, previous_commit=previous, phase="starting")
+            write_json(self.journal, dict(state, recovery=recovery))
+            self.control("start")
         self.probe()
+        self._check_combined(updates)
         write_json(self.journal, dict(state, phase=READY))
+
+    def _check_combined(self, updates):
+        try:
+            legacy_state(updates, host=True)
+        except PolicyPending:
+            # The policy receiver has no service-management authority. Only
+            # an authorized updater operation can stop an already running
+            # legacy reader after a withdrawal arrives following an abort.
+            self._block_combined(read_private_json(self.journal)["runtime_commit"])
+            raise
+
+    def _block_combined(self, commit):
+        """Leave the journal intact, but no unfenced boot target."""
+        self.control("stop")
+        current = self.root / "current"
+        if current.is_symlink() and current.resolve() == release(self.root, commit):
+            current.unlink()
+            sync_directory(self.root)
+
+    @staticmethod
+    def measure_slot(address, domain, root, role, slot):
+        nonce = os.urandom(32).hex()
+        no_links(root / "policy.lock")
+        pin = (root / "policy.lock").read_bytes()
+        if not re.fullmatch(b"[0-9a-f]{64}", pin):
+            raise Stop("Serving policy is fenced")
+        result = run(
+            "curl",
+            "-q",
+            "--noproxy",
+            "*",
+            "--silent",
+            "--max-time",
+            "5",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}:%header{x-genealogy-slot}",
+            "-H",
+            "Host: " + domain,
+            "-H",
+            "X-Genealogy-Probe: " + nonce,
+            address + "/static/site.css",
+            output=subprocess.PIPE,
+            timeout=10,
+        )
+        proof = hashlib.sha256(f"{nonce}:{role}:{slot['generation']}:".encode() + pin).hexdigest()
+        if result != f"200:{proof}".encode() or (root / "policy.lock").read_bytes() != pin:
+            raise Stop("Unexpected serving generation or role")
 
     def _finish_adoption(self, updates, pending):
         # The decision was committed under policy.lock. Replay metadata only;
@@ -698,28 +735,49 @@ class Site:
     def _abort_adoption(self, updates, pending, *, restart):
         predecessor = pending["predecessor_commit"]
         path = release(self.root, predecessor)
+        authority = updates / SPLIT_AUTHORITY
         if restart:
             write_json(updates / SPLIT_PENDING, dict(pending, phase="aborting"))
             self.control("stop")
-            split_link = self.root / "split-current"
-            if split_link.is_symlink():
-                split_link.unlink()
-            self.switch_link("current", path)
-            self.control("start")
-            self.probe()
-        if (self.root / "current").resolve() != path or os.path.lexists(
-            self.root / "split-current"
-        ):
-            raise Stop("Unexpected combined release pointer")
-        authority = updates / SPLIT_AUTHORITY
-        if os.path.lexists(authority):
-            identity = authority_identity(authority)
+        if not os.path.lexists(authority):
+            if restart or any(
+                os.path.lexists(self.root / n)
+                for n in ("policy.json", "policy.lock", "split-current")
+            ):
+                raise Stop("Missing split authority")
+            if (self.root / "current").resolve() != path:
+                raise Stop("Unexpected combined release pointer")
+            (updates / SPLIT_PENDING).unlink()
+            sync_directory(updates)
+            return
+        with locked(authority / "policy.lock"):
+            try:
+                identity = combined_identity(authority)
+            except PolicyPending:
+                self._block_combined(predecessor)
+                raise
+            if "installation" not in identity and (
+                restart
+                or any(os.path.lexists(self.root / n) for n in ("policy.json", "policy.lock"))
+            ):
+                raise Stop("Missing live policy after setup")
+            if restart:
+                split_link = self.root / "split-current"
+                if split_link.is_symlink():
+                    split_link.unlink()
+                self.switch_link("current", path)
+                self.control("start")
+                self.probe()
+            if (self.root / "current").resolve() != path or os.path.lexists(
+                self.root / "split-current"
+            ):
+                raise Stop("Unexpected combined release pointer")
             write_json(
                 updates / SPLIT_ABORTED,
                 dict(operation="adopt", phase="aborted", identity=identity),
             )
-        (updates / SPLIT_PENDING).unlink()
-        sync_directory(updates)
+            (updates / SPLIT_PENDING).unlink()
+            sync_directory(updates)
 
     def _split_rollback(self, updates):
         pending_path = updates / SPLIT_PENDING
@@ -871,6 +929,8 @@ class Site:
                 if pending.get("phase") == "aborting":
                     self._split_rollback(updates)
                     raise Stop("Combined predecessor restored; retry adoption")
+            elif os.path.lexists(updates / SPLIT_ABORTED):
+                self._check_combined(updates)
             if os.path.lexists(updates / SPLIT_INSTALLATION) or os.path.lexists(
                 updates / SPLIT_RECEIPT
             ):
@@ -882,7 +942,7 @@ class Site:
 
     def _run_adoption(self, active, op, fd, *paths):
         python, packages = adoption_runtime(self.root, active)
-        result = subprocess.run(
+        child = subprocess.Popen(
             [
                 python,
                 "-ISB",
@@ -899,12 +959,23 @@ class Site:
             pass_fds=(op, fd),
             stdin=subprocess.DEVNULL,
         )
-        if result.returncode:
+        # Ctrl-C goes to both processes. subprocess.run would kill a child
+        # that is still restarting the predecessor after KeyboardInterrupt.
+        previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+        try:
+            while True:
+                try:
+                    status = child.wait()
+                    break
+                except KeyboardInterrupt:
+                    continue
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        if status:
             raise Stop("Adoption failed; check the last reported phase")
 
     def _adopt_locked(self, active, op, fd, plan_path, trust_path, backup_path):
         from combined_adoption import (
-            PolicyPending,
             bootstrap_authority,
             check_current_policy,
             load_trust,
@@ -1060,7 +1131,7 @@ class Site:
                 self.config = read_json(self.operator / "config.json")
                 self._split_rollback(updates)
                 return
-            legacy_state(updates, host=True)
+            self._check_combined(updates)
             self.config = read_json(self.operator / "config.json")
             old = read_json(self.journal)
             if (
@@ -1112,6 +1183,10 @@ class Site:
                         None if action == "rollback" else (active if active != target else previous)
                     )
                     self.start(target, next_previous, recovery)
+                except PolicyPending:
+                    # A restricted combined installation has no safe legacy
+                    # restart target, including the original software.
+                    raise
                 except BaseException:
                     say(
                         "Switch failed. Restarting original software on current database.",
@@ -1124,8 +1199,19 @@ class Site:
 
 
 def adoption_worker(active, op, fd, *paths):
+    def interrupt(signum, frame):
+        # One interruption requests cancellation. Let recovery run to its
+        # durable boundary even if the operator repeats the signal.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
     try:
         Site()._adopt_locked(active, int(op), int(fd), *map(Path, paths))
+    except KeyboardInterrupt:
+        raise SystemExit("Adoption interrupted; check the last reported phase") from None
     except Stop as error:
         raise SystemExit(str(error)) from None
     except Exception:

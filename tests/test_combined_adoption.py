@@ -13,9 +13,12 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -23,6 +26,7 @@ from typing import Any
 import backup_archive as archive
 import pytest
 import site_update as updater
+import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from operation_files import Stop, atomic, read_json, write_json
 from psycopg.conninfo import make_conninfo
@@ -36,6 +40,7 @@ from genealogy.auth.operator import FEEDBACK_TABLES
 from genealogy.model import canonical_bytes
 
 OLD_COMMIT = "1" * 40
+CORPUS_COMMIT = "4" * 40
 PRIMARY_COMMIT = "2" * 40
 RECOVERY_COMMIT = "3" * 40
 DATA_COMMIT = "f" * 40
@@ -96,8 +101,10 @@ def _package_backup(
 
 
 def _gateway_client(root: Path, *, baseline: bool) -> TestClient:
-    results: dict[str, list[str]] = {}
+    results: dict[str, Any] = {}
     for path, ids in [
+        ("/", "audience"),
+        ("/api/people", "audience"),
         ("/robots.txt", []),
         ("/other", ["unrelated"]),
         ("/search", ITEMS),
@@ -111,7 +118,9 @@ def _gateway_client(root: Path, *, baseline: bool) -> TestClient:
     async def app(scope: Any, receive: Any, send: Any) -> None:
         await Response(scope["path"])(scope, receive, send)
 
-    membership = dict(results=results, items=[*ITEMS, "unrelated"])
+    membership = dict(
+        results=results, items=[*ITEMS, "unrelated"], item_free_routes=["GET /static/site.css"]
+    )
     return TestClient(
         ReleaseGateway(
             app,
@@ -121,6 +130,54 @@ def _gateway_client(root: Path, *, baseline: bool) -> TestClient:
             baseline=baseline,
         )
     )
+
+
+@contextmanager
+def serve(h):
+    # The listener independently follows the service actually started by
+    # control(), including an unfenced combined reader and a stopped service.
+    primary = _gateway_client(h.root, baseline=False).app
+    recovery = _gateway_client(h.root, baseline=True).app
+
+    async def app(scope, receive, send):
+        if not h.site.running:
+            await Response(status_code=503)(scope, receive, send)
+        elif h.site.active_target == OLD_COMMIT:
+            await Response(scope["path"])(scope, receive, send)
+        else:
+            gateway = recovery if h.site.active_target == RECOVERY_COMMIT else primary
+            await gateway(scope, receive, send)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        config = uvicorn.Config(app, lifespan="off", access_log=False, log_level="error", ws="none")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started:
+                assert thread.is_alive() and time.monotonic() < deadline
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+@pytest.fixture(autouse=True)
+def gateway_servers(monkeypatch):
+    with ExitStack() as stack:
+
+        def listen(h):
+            if not hasattr(h, "listener"):
+                h.listener = stack.enter_context(serve(h))
+                monkeypatch.setattr(updater.Site, "address", h.listener)
+            return h.listener
+
+        monkeypatch.setattr(Harness, "listen", listen, raising=False)
+        yield
 
 
 class Harness:
@@ -168,7 +225,12 @@ class Harness:
         self.legacy_snapshot = self._snapshot_legacy()
 
         self.predecessor: dict[str, Any] = {
-            "previous": {"commit": OLD_COMMIT, "generation": "combined-gen-1", "rows": 480},
+            "previous": {
+                "commit": OLD_COMMIT,
+                "corpus_commit": CORPUS_COMMIT,
+                "generation": "combined-gen-1",
+                "rows": 480,
+            },
             "previous_assets": {
                 "assets/slip.txt": {"byte_size": 26, "sha256": hashlib.sha256(b"slip").hexdigest()}
             },
@@ -320,7 +382,7 @@ class Harness:
                 else:
                     raise AssertionError(action)
 
-            def probe(self) -> None:
+            def probe(self, *, split=False) -> None:
                 assert self.running
                 self.actions.append(("probe", self.active_target))
 
@@ -336,6 +398,7 @@ class Harness:
         self.site.adopt(self.plan_path, self.trust_path, self.backup_path)
 
     def make_withdraw_issuer(self, *, operation_lock: bool = True) -> Path:
+        address = self.listen()
         issuer = self.tmp_path / "withdraw-issuer"
         issuer.mkdir(mode=0o700, exist_ok=True)
         _store(issuer / "policy.key", self.policy_key.private_bytes_raw())
@@ -376,6 +439,8 @@ import sys
 from pathlib import Path
 sys.path.insert(0, {str(scripts_dir)!r})
 from combined_adoption import publish_policy
+from site_update import Site
+Site.address = {address!r}
 op = {op_lock_arg}
 print(publish_policy(Path({str(self.root)!r}), Path({str(self.updates / "split-authority")!r}), sys.stdin.buffer.read(), operation_lock=Path(op) if op else None))
 """
@@ -515,7 +580,7 @@ def test_measured_predecessor_and_read_only_authorization_export(tmp_path, datab
     db.execute(
         "INSERT INTO operations.import_run (generation,corpus_commit,schema_version,row_count) "
         "VALUES ('combined-gen-1', %s, 1, 480)",
-        (OLD_COMMIT,),
+        (CORPUS_COMMIT,),
     )
     db.execute("INSERT INTO genealogy.active_generation (generation) VALUES ('combined-gen-1')")
     atomic(h.assets / "slip.txt", b"slip")
@@ -666,7 +731,6 @@ def test_late_withdrawal_refusal_and_baseline_denial_never_restores_access(
 ) -> None:
     from combined_adoption import (
         PolicyPending,
-        PolicySuperseded,
         bootstrap_authority,
         load_trust,
     )
@@ -701,8 +765,8 @@ def test_late_withdrawal_refusal_and_baseline_denial_never_restores_access(
     with pytest.raises(PolicyPending):
         h.site.adopt(h.plan_path, h.trust_path, h.backup_path)
 
-    # Traffic never switched to primary; withdrawn items are already denied on both readers.
-    assert (h.root / "current").resolve() == h.old_rel
+    # No combined boot target remains after the in-flight restriction.
+    assert not (h.root / "current").is_symlink()
     assert not (h.updates / "split-installation.json").exists()
     for baseline in (False, True):
         client = _gateway_client(h.root, baseline=baseline)
@@ -711,25 +775,25 @@ def test_late_withdrawal_refusal_and_baseline_denial_never_restores_access(
         assert client.get("/other", headers=FAMILY).status_code == (404 if baseline else 200)
         assert client.get("/other").status_code == 200
 
-    # Now locks are released: retry withdrawal to confirm acknowledgment.
+    # Locks alone are insufficient: the combined reader cannot enforce this.
     ack = subprocess.run(
         [sys.executable, "-m", "genealogy.withdraw", "--issuer", str(issuer)],
         capture_output=True,
         timeout=15,
     )
-    assert ack.returncode == 0
-    assert list(issuer.glob("*.ack"))
+    assert ack.returncode != 0
+    assert not list(issuer.glob("*.ack"))
+    assert not h.site.running
 
-    # Retrying stale adoption plan MUST fail with PolicySuperseded and NEVER downgrade authority.
-    with pytest.raises(PolicySuperseded):
+    # Retrying the stale plan cannot restart combined or downgrade authority.
+    with pytest.raises(PolicyPending):
         h.site.adopt(h.plan_path, h.trust_path, h.backup_path)
-    assert (h.root / "current").resolve() == h.old_rel
+    assert not (h.root / "current").is_symlink()
     assert not (h.updates / "split-installation.json").exists()
     assert json.loads((authority / "policy.json").read_bytes())["state"]["epoch"] == 6
     h.assert_legacy_preserved()
 
     # Even if a crash happened post-switch before finalization, retry MUST still refuse after withdrawal.
-    (h.root / "current").unlink()
     (h.root / "current").symlink_to(h.primary_rel)
     (h.root / "split-current").symlink_to(h.primary_rel)
     write_json(
@@ -745,13 +809,14 @@ def test_late_withdrawal_refusal_and_baseline_denial_never_restores_access(
             policy_epoch=5,
         ),
     )
-    with pytest.raises(PolicySuperseded):
+    with pytest.raises(PolicyPending):
         h.site.adopt(h.plan_path, h.trust_path, h.backup_path)
     assert json.loads((authority / "policy.json").read_bytes())["state"]["epoch"] == 6
 
     # Rollback keeps epoch 6 intact and never restores withdrawn access.
-    h.site.update("rollback")
-    assert (h.root / "current").resolve() == h.old_rel
+    with pytest.raises(PolicyPending):
+        h.site.update("rollback")
+    assert not h.site.running
     assert json.loads((authority / "policy.json").read_bytes())["state"]["epoch"] == 6
     for baseline in (False, True):
         client = _gateway_client(h.root, baseline=baseline)

@@ -11,12 +11,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+import backup_archive
 import httpx
 import pytest
 import site_update as updater
 from browser_scenarios.records import identifier
 from check_synthetic_browser import materialize
-from operation_files import read_json, write_json
+from combined_adoption import load_trust, verify_adoption_plan
+from combined_preflight import compare_backup
+from operation_files import Stop, read_json, write_json
 from psycopg.rows import dict_row
 from test_first_switch import export, git, postgres_cluster, seed
 from test_projection_contract import png, samples
@@ -64,6 +67,36 @@ def test_site_commands(tmp_path, monkeypatch, capsys):
         dsn, _, secret, connect = cluster
         with connect("combined", autocommit=True, row_factory=dict_row) as db:
             exercise(tmp_path, monkeypatch, db, dsn, secret, capsys)
+
+
+def verify_deployed_backup(site, data, h):
+    scratch = h.tmp_path
+    software = read_json(site.journal)["runtime_commit"]
+    corpus = git(data, "rev-parse", "HEAD")
+    assert software != corpus
+    source = site.measure_predecessor(software)
+    assert source["previous"]["commit"] == software
+    assert source["previous"]["corpus_commit"] == corpus
+    folder = scratch / "snapshot"
+    folder.mkdir(mode=0o700)
+    write_json(folder / "source-manifest.json", source)
+    live = site.export_live_authz(scratch)
+    write_json(folder / "authz.json", live)
+    with (folder / "authz.dump").open("xb") as stream:
+        updater.run("pg_dump", "-Fc", "--schema=authz", "-d", site.service, output=stream)
+    backup_archive.package(folder, source["previous"], backup_archive.metadata(live))
+    archive = folder / "backup.tar"
+    statement = dict(h.statement, predecessor=source, backup_sha256=backup_archive.digest(archive))
+    plan = verify_adoption_plan(
+        h.write_plan(statement, h.initial_policy_raw), load_trust(h.trust_path)
+    )
+    assert plan.predecessor_commit == software
+    assert plan.predecessor == site.measure_predecessor(software)
+    compare_backup(archive, plan.backup_sha256, plan.predecessor, site.export_live_authz(folder))
+    for field, swapped in (("corpus_commit", software), ("commit", corpus)):
+        mismatch = dict(source, previous=dict(source["previous"], **{field: swapped}))
+        with pytest.raises(Stop, match="Inconsistent"):
+            compare_backup(archive, plan.backup_sha256, mismatch, live)
 
 
 def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
@@ -239,6 +272,11 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
     site.web = web
     site.units = ["genealogy.service"]
     site.config = read_json(operator / "config.json")
+    from test_combined_adoption import Harness
+
+    snapshot = tmp_path / "adoption-snapshot"
+    snapshot.mkdir(mode=0o700)
+    signing = Harness(snapshot)
     monkeypatch.setattr(updater, "Site", lambda: site)
     for key in list(os.environ):
         if key.startswith(("PG", "PYTHON", "UV_")):
@@ -303,6 +341,7 @@ def exercise(tmp_path, monkeypatch, db, dsn, secret, capsys):
         site.fail_backup = False
         command("deploy")
         assert (root / "current").resolve().name == new
+        verify_deployed_backup(site, data, signing)
         assert not list((root / "backups").glob("*.partial"))
         assert list((root / "releases").glob(".incomplete-*"))
         with httpx.Client(base_url=site.address, trust_env=False) as client:
