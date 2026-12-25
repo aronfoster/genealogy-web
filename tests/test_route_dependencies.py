@@ -380,11 +380,12 @@ def test_installed_measurement(tmp_path, database, monkeypatch, hidden):
         for name in fixture_pair():
             with pytest.raises(ValueError, match="serving pair"):
                 measure((), pair=fixture_pair() | {name: "0" * 64})
-        with monkeypatch.context() as m:
-            # Simulate a stale imported helper despite matching files on disk.
-            m.setattr(split_routes.split_gateway, "eligible", lambda *args, **kwargs: True)
-            with pytest.raises(ValueError, match="serving pair"):
-                measure(())
+        for name in ("Policy", "RouteResult", "eligible"):
+            with monkeypatch.context() as m:
+                # Simulate a stale imported helper despite matching files on disk.
+                m.setattr(split_routes.split_gateway, name, object())
+                with pytest.raises(ValueError, match="serving pair"):
+                    measure(())
         with pytest.raises(ValueError, match="unapproved"):
             measure((), wrong=True)
         exact = measure(())

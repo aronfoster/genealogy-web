@@ -354,7 +354,10 @@ def check_pair(accepted: Mapping[str, str]) -> None:
         len(installed) != 2
         or installed != accepted
         or ReleaseGateway is not split_gateway.ReleaseGateway
-        or vars(split_gateway).get("eligible") is not split_serving.eligible
+        or any(
+            vars(split_gateway).get(name) is not getattr(split_serving, name)
+            for name in ("Policy", "RouteResult", "eligible")
+        )
     ):
         raise ValueError("unapproved serving pair")
 
