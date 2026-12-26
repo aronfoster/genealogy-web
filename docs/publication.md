@@ -33,6 +33,11 @@ pages and direct download links for both audiences.
   path. For example, `$.citations[2].locator` means the third citation in
   that audience's output. Unknown fields and keys use positions. Diagnostics
   omit record IDs, matched text and URLs.
+* The check catches UUIDs labeled as document or attachment IDs, including
+  `attachments[0][id]`, `documents[12].id` and `type=attachment&id=…`.
+  `disposition=attachment` tells the browser how to deliver a download.
+  A separate generic `id` in that URL can pass; an explicit `attachmentId`
+  still stops publication or the redirect.
 * The check inspects normalized copies, including invisible formatting and
   nested HTML and URL escapes. A fourth decoding pass that still changes the
   text stops compilation. In plain citation locators, the check recognizes

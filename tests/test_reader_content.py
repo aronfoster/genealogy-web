@@ -49,6 +49,15 @@ BLOCKED_PATHS = (
     f"download?attachmentIds%5B0%5D={UUID}",
     f"download?documentIds[12]={UUID}",
     f"download?attachmentIds%255B21%255D={UUID}",
+    f"download?attachments%5B0%5D%5Bid%5D={UUID}",
+    f"download?documents[12].id={UUID}",
+    f"download?documents[2][uuid]={UUID}",
+    f"download?attachments.0.guid={UUID}",
+    f"download?attachments[1][2][ids][3]={UUID}",
+    f"download?documents.12.uuids.0={UUID}",
+    f"download?docs%255B0%255D%252Eguid%255B1%255D={UUID}",
+    f"attachments/0/{UUID}",
+    f"download?disposition=attachment&attachmentId={UUID}",
     f"download?linearDocumentId={UUID}",
     f"download?issueAttachmentId={UUID}",
     f"download?attachmentGuid={UUID}",
@@ -109,6 +118,13 @@ def test_unrelated_terms_and_identifiers():
             f"attachmentId={UUID}a",
             f"attachmentIds[0]={UUID}a",
             f"attachmentIds[other]={UUID}",
+            f"attachments[other][id]={UUID}",
+            f"documents.12.collectionId={UUID}",
+            f"documents[0].id={UUID}a",
+            f"documents[0] from shelf {UUID}",
+            f"collections[0][id]={UUID}",
+            f"download?disposition=attachment&id={UUID}",
+            f"download?response-content-disposition=attachment&uuid={UUID}",
             f"Attachment ID: unknown; shelf “{UUID}”",
             f"collectionIds[0]=“{UUID}”",
             f"Attachment ID: “{UUID[:-1]}”",
@@ -329,7 +345,13 @@ def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, ca
             assert locator in response.text and "FOS-104" not in response.text
             assert (slip["label"] in response.text) == visible
         download = "/assets/" + slip["id"]
-        for key in ("id", "collectionIds%5B0%5D"):
+        for key in (
+            "id",
+            "collectionIds%5B0%5D",
+            "collections%5B0%5D%5Bid%5D",
+            "disposition=attachment&id",
+            "response-content-disposition=attachment&uuid",
+        ):
             target = f"https://example.invalid/download?{key}={UUID}"
             response = client.get(download)
             assert response.status_code == (303 if visible else 404)

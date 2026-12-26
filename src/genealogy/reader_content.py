@@ -8,17 +8,21 @@ from urllib.parse import unquote
 from .projection_contract import COLLECTIONS
 
 _DASH = "-−_\u00ad\u2043"
+_RESOURCE = r"(?:linear|youtrack|issue)?(?:doc(?:ument)?s?|attachments?)"
+_ID_FIELD = r"(?:id|uuid|guid)s?"
+# Decimal indices can occur on either side of an ID field. Other separators
+# must not cross into the next query parameter (e.g. disposition=attachment&id).
+_ID_SEPARATOR = r"(?:\[[0-9]+\]|[./][0-9]+(?=[./\[=?])|[^\w&]|_)"
 _TOKEN = re.compile(
     r"linear|youtrack"
     # Plus can stand for a space in a query. GEN still needs an explicit separator.
     # A dot or colon must touch the number; "fos. 12-14" denotes folios.
     rf"|FOS[\s+]*(?:[:.]|[{_DASH}#/][\s+]*)?\d+"
     rf"|GEN[\s+]*[{_DASH}][\s+]*[1-9][0-9]*"
-    # Only separators (including typographic quotes) and decimal array indices
-    # may intervene between an explicit label and the complete UUID.
-    r"|(?:linear|youtrack|issue)?(?:doc(?:ument)?s?|attachments?)"
-    r"(?:[\W_]*(?:id|uuid|guid)s?(?:[\s+]+is)?)?"
-    r"(?:\[[0-9]+\])*[\W_]+(?:urn:uuid:)?"
+    # An explicit type parameter also identifies the adjacent ID.
+    rf"|(?:type={_RESOURCE}&{_ID_FIELD}"
+    rf"|{_RESOURCE}(?:{_ID_SEPARATOR}*{_ID_FIELD}(?:[\s+]+is)?)?)"
+    rf"{_ID_SEPARATOR}+(?:urn:uuid:)?"
     r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})",
     re.IGNORECASE,
 )
