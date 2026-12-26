@@ -7,15 +7,21 @@ from urllib.parse import unquote
 
 from .projection_contract import COLLECTIONS
 
-_DASH = "-‐‑‒–—−_\u00ad"
-_TRACKER = re.compile(
-    r"linear\.app|(?:\b|_)(?:linear|youtrack)(?:\b|_)"
+_DASH = "-−_\u00ad\u2043"
+_TOKEN = re.compile(
+    r"linear|youtrack"
     # Plus can stand for a space in a query. GEN still needs an explicit separator.
-    rf"|(?:\b|_)(?:FOS[\s+]*(?:[{_DASH}#/][\s+]*)?\d+"
-    rf"|GEN[\s+]*[{_DASH}][\s+]*[1-9][0-9]*)(?:\b|_)"
-    r"|(?:\b|_)(?:docs?|attachments?)[-/_\s+][0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+    rf"|FOS[\s+]*(?:[{_DASH}#/:.][\s+]*)?\d+"
+    rf"|GEN[\s+]*[{_DASH}][\s+]*[1-9][0-9]*"
+    # Require a document or attachment label, even for an explicit ID assignment.
+    r"|(?:doc(?:ument)?s?|attachments?)"
+    rf"(?:[{_DASH}./?\s+\[]*(?:uu)?ids?)?"
+    rf"""[{_DASH}./\s+:=#\[\]"']+"""
+    r"[{(<`]?(?:urn:uuid:)?"
+    r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})",
     re.IGNORECASE,
 )
+_TRACKER = re.compile(rf"linear\.app|(?:\b|_)(?:{_TOKEN.pattern})(?:\b|_)", re.IGNORECASE)
 
 # Only recognize complete, lower-case archival clauses in plain citation locators.
 _LOCATOR = re.compile(r"\$\.citations\[\d+\]\.locator")
@@ -32,17 +38,40 @@ _FIELDS = frozenset(COLLECTIONS) | set(
 )
 
 
+def _formatted_tracker(text: str) -> bool:
+    """Ignore interior format characters but retain the original token boundaries."""
+    visible = "".join(c for c in text if category(c) != "Cf")
+    if visible == text:
+        return False
+    if _TRACKER.search(visible):
+        return True
+    # A second format character can separate the token from an adjacent word.
+    if len(text) - len(visible) > 1:
+        offsets = [i for i, c in enumerate(text) if category(c) != "Cf"]
+        for match in _TOKEN.finditer(visible):
+            start = offsets[match.start()]
+            end = offsets[match.end() - 1] + 1
+            if (not start or not text[start - 1].isalnum()) and (
+                end == len(text) or not text[end].isalnum()
+            ):
+                return True
+    return False
+
+
 def tracker_problem(value: str) -> str | None:
     """Inspect each layer without returning any part of the input."""
     text = normalize("NFKC", value)
     for _ in range(4):
+        if not text.isascii():
+            text = "".join("-" if category(c) == "Pd" else c for c in text)
         if _TRACKER.search(text):
             return "tracker reference"
-        # Keep the first check: removing format characters can erase word boundaries.
-        if not text.isascii():
-            visible = "".join(c for c in text if category(c) != "Cf")
-            if visible != text and _TRACKER.search(visible):
-                return "tracker reference"
+        # A soft hyphen may be an invisible break inside a word or its separator.
+        if not text.isascii() and (
+            _formatted_tracker(text)
+            or ("\u00ad" in text and _formatted_tracker(text.replace("\u00ad", "-")))
+        ):
+            return "tracker reference"
         decoded = normalize("NFKC", unquote(unescape(text)))
         if decoded == text:
             return None

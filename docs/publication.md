@@ -20,6 +20,12 @@ reviewed; never strip matches from supplied text.
 
 ## Checks before publication
 
+**If preparation fails, pending withdrawals do not take effect.** A tracker
+reference in either audience stops the entire update before import. The
+current reader keeps serving the previous records. Resolve the finding or
+publish an urgent withdrawal separately. After import, verify the affected
+pages and direct download links for both audiences.
+
 * Compile both audiences with the intended publication inputs and build year.
   `compile` checks the selected audience; `projection-descriptor` and import
   check both. Recompile and import to check previously published records.
