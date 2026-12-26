@@ -331,7 +331,7 @@ Use `sh scripts/site.sh rollback` from the same clone to switch to the previous
 reader offline or recover an interrupted switch. Both automatic startup recovery
 and manual rollback keep the live database, including newer permission decisions.
 After a completed rollback, another rollback stops with `No previous release`.
-Use deploy to advance again. After an interrupted rollback, the first retry
+Use deploy to advance again while the site is still combined. After an interrupted rollback, the first retry
 restores the last working reader, which may be the newer one. The command
 reports which reader is serving. Run rollback again to reach the older reader
 if it is still available.
@@ -344,6 +344,137 @@ It supersedes the release admission and enrollment instructions for this install
 Use the private runbook for Cloud Shell access. The disposable test in
 `tests/test_site_update.py` uses PostgreSQL 16, real reader processes, invented
 data and local substitutes for service management and identity verification.
+
+### Adopting separate primary and recovery readers
+
+**Rollout on hold.** The owner approved these recovery rules on December 26:
+
+- If a new authenticated withdrawal arrives while the combined reader might
+  still be online after a failed switch, **keep it online and alert the owner immediately**.
+  The withdrawal stays unconfirmed and material may remain visible. The receiver
+  cannot stop, start or restart services. See [Owner alerts](#owner-alerts).
+- A first adoption may already have denials or elapsed item deadlines. Verify
+  the plan, releases, policy, predecessor and backup before downtime. A restricted
+  adoption permanently rules out combined recovery, even after policy rotation
+  or expiry. The updater removes the legacy boot target before stopping it, even
+  on an unrestricted switch, so a withdrawal can safely race the stop. If the split
+  primary cannot be proven, stay offline and retry with a current plan. After
+  adoption only the split readers can serve. Never repoint to the old software.
+
+Before any live switch, prove the deployed owner alert route and retries below.
+Rehearse failed stops, power loss, renewal and recovery under the real service
+accounts and systemd units, including directory traversal, policy group access,
+database access for both audiences, no automatic legacy restart, and separate
+updater and receiver privileges. File checks require the same owner UID for both
+commands. Prove that the receiver and hook are confined under that UID and lack
+service-control access. Require a tested restore, operator access while
+offline and a way to issue and deliver a current signed plan during an outage.
+For both primary and recovery, pass `accepted_pair` to `measure_reader` with
+exactly two keys: `split_gateway.py` and `split_serving.py`, each mapped to
+its independently approved SHA-256 hex digest. Verify the external measurement
+worker against the [full reviewed set](scripts/route_measurement.md), which
+also includes `split_routes.py`, `route_review.py` and `route_dependencies.py`.
+Strip inbound `X-Genealogy-*` headers at ingress. Test actual versioned asset
+URLs for both audiences on both slots. Readiness probes use the bare stylesheet
+and only prove the public database connection.
+
+`sh scripts/site.sh adopt --plan PLAN --trust TRUST --backup BACKUP` needs:
+
+- A plan and policy signed by separate keys. Obtain the trust file independently
+  of the plan. It must never come from the candidate release.
+- Both releases installed, each with an updater-owned `installed` record of its
+  commit and generation, supplied independently.
+- The running software commit and the active corpus commit. They come from
+  different repositories and are checked separately.
+- A restore-tested backup matching the live authorization data. This is checked
+  again after the web services stop. Do not run account or feedback commands
+  during the switch; the updater cannot detect a later write.
+
+Failed preflight, including a stale plan or busy lock, leaves the running
+service alone. A failed stop can leave it running even with no boot link.
+Check the actual service and select recovery by journal state:
+
+| State | `rollback` | `adopt` |
+| --- | --- | --- |
+| Staged, including a failed preflight | Cancels staging; stops combined if restricted | Rechecks all inputs; a fresh plan can replace an expired one |
+| Switching or starting | Restores combined only if still permitted. Otherwise keeps it off | Same plan resumes; a different plan needs `rollback` first |
+| Aborting | Retries recovery with current restrictions | A valid current plan for the predecessor can resume the switch |
+| Failed, nothing restricted | Reaches the previous combined reader, if any | Accepts a plan signed for the current policy |
+| Failed, restricted or split-only | Stops combined if still running and keeps it off | Starts the split primary with a plan signed for the current policy |
+| Adoption committed, records unfinished | Finishes the records, then selects recovery | Finishes the records |
+| Adopted | Selects recovery once | Refused |
+| Interrupted rollback | Keeps a selected reader that proves itself; otherwise tries primary, then recovery | Refused |
+
+After adoption `deploy` stops. Later releases, including retiring either
+installed generation, belong to the split release controller.
+
+If a policy publication is interrupted, retry the same signed policy. After it
+expires, deliver its direct signed successor. Renew an expired policy before
+split rollback. A closed split policy pin does not protect a combined reader.
+Protect the entire `split-authority` directory across recovery. Never reset its
+denial history, `split-only` and `combined-stopped` markers, reserved policy or
+alert records. A signed renewal can change dates; it cannot drop denials by
+omitting and restoring a generation. Both slots must carry the permissions
+restrictions before switching.
+A withdrawal overtaken by a newer policy keeps failing as stale. Its issuer
+should redeliver the current policy, check that it still carries the denial and
+keep that receipt. Never create the old acknowledgement by hand. The initial
+`policy-ack` on an unrestricted host only marks setup. Restricted bootstrap
+writes no acknowledgement until the primary proves itself.
+
+#### Owner alerts
+
+Until adoption is committed, the receiver assumes possible combined exposure
+even with missing or conflicting boot links. It suppresses this warning only
+after a recorded successful stop with combined restart forbidden and no boot
+target. This conservative rule can alert while offline or during a switch.
+After verifying the signature, installation, sequence, expiry and denial history,
+it records a new restriction in the private
+`split-authority/withdrawal-alerts/` queue and attempts notification before
+returning. A renewal without new restrictions does not create an event. Each
+private filename is the signed envelope digest for deduplication. The record
+keeps the historical unconfirmed status and whether the hook accepted the alert.
+No alert, hook exit or queue record confirms enforcement.
+
+If a signed adoption plan advances the policy after setup, the updater also
+queues new restrictions and any interrupted withdrawal for scheduled delivery.
+It never runs the hook. Check pending alerts after any interrupted switch.
+
+**Deadline monitoring is separate.** A new denial or a newly imposed, already
+elapsed item deadline triggers notification. A future deadline, passage of
+time, or renewal carrying the same elapsed deadline does not. The combined
+reader can keep exposing that material. Before rollout, require separate
+monitoring of item and policy deadlines and arrange isolation or verified
+split adoption before they pass. Also monitor and retry the issuer: a busy
+policy lock can refuse delivery before validation, recording or notification.
+
+Install an independently approved **`provision/updates/notify-owner`** on the
+operator host (regular, single link, mode 0700, same owner as the protected
+0700 updates directory). The receiver executes this fixed absolute path directly
+with no arguments, working directory `/`, and only a system `PATH`. The health
+monitor convention applies: UTF-8 JSON on stdin, `checks.withdrawal_unconfirmed`
+set to `critical`, plus fixed `action` text. Only status and response instructions
+leave the receiver. No decision data, digests, addresses or identifiers are
+passed. Configure the recipient independently. Discarded output cannot serve as
+a receipt. Exit zero within five seconds only after accepting responsibility
+for delivery. Missing, unsafe, timed-out or failed hooks leave delivery pending.
+
+Retry the same withdrawal. Also schedule and monitor the following local retry
+on the protected host, including after reboot and when a newer policy supersedes
+the withdrawal. Substitute the absolute protected authority directory:
+
+```sh
+python3 -BEs scripts/withdrawal_alerts.py /protected/provision/updates/split-authority
+```
+
+Retries skip accepted events. A crash after the hook accepts but before the
+status write can repeat a notice. Keep delivery failures visible to the operator.
+Before rollout, demonstrate actual owner receipt, failure and retry from the
+deployed receiver account with synthetic decisions, including a healthy old site.
+On a notice, inspect protected policy and service state immediately. Have the
+authorized updater isolate affected access or adopt with current authority.
+Verify both audiences on both slots and reconcile the issuer receipt. A busy
+lock or invalid input can leave the old reader online even after an updater call.
 
 ### Photograph delivery on an existing site
 

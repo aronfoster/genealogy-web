@@ -14,7 +14,12 @@ case "${1-}" in
     git pull --quiet --ff-only origin main || fail "Cannot refresh public main"
     test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" || fail "Public checkout differs from fetched main"
     ;;
+  adopt)
+    test "$(git branch --show-current)" = main || fail "Public checkout must be on main"
+    changes=$(git status --porcelain) || fail "Cannot inspect public checkout"
+    test -z "$changes" || fail "Public checkout has local changes"
+    ;;
   rollback) ;; # local recovery must work offline
-  *) fail "Expected deploy or rollback" ;;
+  *) fail "Expected deploy, adopt or rollback" ;;
 esac
-exec /usr/bin/python3 -B scripts/site_update.py "$@"
+exec /usr/bin/python3 -B -E -s scripts/site_update.py "$@"
