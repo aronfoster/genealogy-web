@@ -25,6 +25,7 @@ SPLIT_AUTHORITY = "split-authority"
 SPLIT_DELIVERIES = "split-deliveries"
 SPLIT_ABORTED = "split-aborted.json"
 DENIAL_HISTORY = "denial-history.json"
+SPLIT_ONLY = "split-only"
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 PUBLICATION_PENDING = (
     "Interrupted policy publication; retry the same update, or its signed successor after expiry"
@@ -49,13 +50,13 @@ def strict_json(raw: bytes) -> Any:
     if not raw or len(raw) > MAX_INPUT_BYTES:
         raise ValueError
 
-    def unique(items):
+    def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
         result = dict(items)
         if len(result) != len(items):
             raise ValueError
         return result
 
-    def finite(text):
+    def finite(text: str) -> float:
         number = float(text)
         if not math.isfinite(number):
             raise ValueError
@@ -203,10 +204,18 @@ def combined_identity(authority: Path) -> dict[str, Any]:
             for name in ("installation.json", "verification-key.json")
             if os.path.lexists(authority / name)
         }
-    if any(
-        active_restrictions(private_read(path, max_bytes=MAX_INPUT_BYTES))
-        for path in (policy, authority / "policy-next")
-        if os.path.lexists(path)
+    history = authority / DENIAL_HISTORY
+    if (
+        os.path.lexists(authority / SPLIT_ONLY)
+        or (
+            os.path.lexists(history)
+            and any(any(row.values()) for row in read_json(history).values())
+        )
+        or any(
+            active_restrictions(private_read(path, max_bytes=MAX_INPUT_BYTES))
+            for path in (policy, authority / "policy-next")
+            if os.path.lexists(path)
+        )
     ):
         raise PolicyPending(
             "Active restrictions block combined serving; "

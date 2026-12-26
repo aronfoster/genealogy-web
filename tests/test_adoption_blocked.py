@@ -231,7 +231,7 @@ def test_withdrawal_during_switch_recovers_split_only(live):
 
 @pytest.mark.parametrize("kind", ["withdrawn", "expired"])
 @pytest.mark.parametrize("earlier_setup", [False, True])
-def test_restrictions_before_first_adoption_hold(live, kind, earlier_setup):
+def test_restrictions_before_first_adoption(live, kind, earlier_setup):
     h, launch, client = live
     if earlier_setup:
         # A setup cancelled before any policy landed is still a first adoption.
@@ -244,13 +244,13 @@ def test_restrictions_before_first_adoption_hold(live, kind, earlier_setup):
         replace_initial_policy(h, denied=ITEMS)
     else:
         replace_initial_policy(h, item_deadlines={ITEMS[0]: int(time.time()) - 1})
-    result = launch("adopt")
-    assert result.returncode and b"owner decision" in result.stderr, result.stderr
-    assert actions(h) == []
-    assert (h.root / "current").resolve() == h.old_rel
-    assert client.get("/").text == "/"
-    assert not (h.updates / "split-pending.json").exists()
-    legacy_state(h.updates, host=True)
+    for command, slot in (("adopt", PRIMARY_COMMIT), ("rollback", RECOVERY_COMMIT)):
+        result = launch(command)
+        assert result.returncode == 0, result.stderr
+        assert_split(h, client, slot, denied=True)
+        assert client.get(ITEM).text == ITEM
+        assert client.get(ITEM, headers=FAMILY).content == b""
+        assert (h.updates / "split-authority/policy-ack").read_bytes() == h.initial_policy_raw
 
 
 @pytest.mark.parametrize("kind", ["item", "policy"])

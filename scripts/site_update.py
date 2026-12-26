@@ -28,10 +28,10 @@ from combined_preflight import (
     SPLIT_AUTHORITY,
     SPLIT_DELIVERIES,
     SPLIT_INSTALLATION,
+    SPLIT_ONLY,
     SPLIT_PENDING,
     SPLIT_RECEIPT,
     PolicyPending,
-    active_restrictions,
     authority_identity,
     check_grants,
     combined_identity,
@@ -112,7 +112,7 @@ def installed_release(root, commit):
     return path
 
 
-def split_release(root, slot):
+def split_release(root: Path, slot: dict[str, str]) -> Path:
     path = installed_release(root, slot["commit"])
     if (
         set(slot) != {"commit", "generation"}
@@ -720,7 +720,12 @@ class Site:
     def _block_combined(self):
         """Stop serving and leave no boot target. Only adoption can continue."""
         say("Active restrictions: keeping the combined reader off. Adopt with a current plan.")
-        self.control("stop")
+        try:
+            self._remove_boot_links()
+        finally:
+            self.control("stop")
+
+    def _remove_boot_links(self):
         for name in ("current", "split-current"):
             link = self.root / name
             if link.is_symlink():
@@ -728,7 +733,15 @@ class Site:
         sync_directory(self.root)
 
     @staticmethod
-    def measure_slot(address, domain, root, role, slot, *, database=False):
+    def measure_slot(
+        address: str,
+        domain: str,
+        root: Path,
+        role: str,
+        slot: dict[str, str],
+        *,
+        database: bool = False,
+    ) -> None:
         """Check slot identity, and on request a read of that slot's own database.
 
         Withdrawal acknowledgement uses identity alone: a database outage must
@@ -900,6 +913,8 @@ class Site:
             raise Stop("Check previous split operation")
         if os.path.lexists(authority / "policy-next"):
             raise Stop(PUBLICATION_PENDING)
+        if time.time() >= read_private_json(authority / "policy.json")["state"]["deadline"]:
+            raise Stop("Policy deadline has expired; deliver a signed renewal before rollback")
 
         # Interrupted split rollback: keep a reader that already proves itself.
         # Otherwise prefer the last working one, but never strand a working
@@ -1102,8 +1117,9 @@ class Site:
             raise Stop("Conflicting unfinished split adoption; run rollback, then retry")
         staged = pending is None or pending["phase"] == "staged"
         current = (self.root / "current").resolve()
-        blocked = os.path.lexists(updates / SPLIT_ABORTED) and not os.path.lexists(
-            self.root / "current"
+        blocked = not os.path.lexists(self.root / "current") and (
+            os.path.lexists(updates / SPLIT_ABORTED)
+            or (pending is not None and pending["phase"] == "switching")
         )
         if staged and (
             (current != old_path and not blocked) or os.path.lexists(self.root / "split-current")
@@ -1164,16 +1180,7 @@ class Site:
             raise Stop("Release root is not traversable by the reader group")
         if len(json.dumps(finalizing, indent=2)) + 1 > MAX_INPUT_BYTES:
             raise Stop("Adoption journal exceeds the supported size")
-        # HOLD: nobody has approved assuming that the combined reader enforces
-        # restrictions older than its first adoption. Without that decision there
-        # is no safe fallback, so leave a running reader exactly as it is.
-        if not os.path.lexists(authority / "policy.json") and active_restrictions(
-            plan.policy_envelope
-        ):
-            raise Stop(
-                "Restrictions already apply before first adoption; "
-                "an owner decision on combined fallback is required"
-            )
+        first_setup = not os.path.lexists(authority / "policy.json")
         if pending is None:
             write_json(pending_path, record)
         try:
@@ -1183,8 +1190,14 @@ class Site:
             held_lock(lock, fd)
             split_release(self.root, primary)
             split_release(self.root, recovery)
+            self._check_grants(primary)
+            self._check_grants(recovery)
             check_current_policy(self.root, authority, plan)
         except Stop:
+            if staged and (first_setup or pending) and os.path.lexists(authority / SPLIT_ONLY):
+                # Staging failed before downtime. Keep the journal for a
+                # verified retry or an explicit rollback with no fallback.
+                raise
             if staged:
                 try:
                     self._abort_adoption(updates, record, restart=False)
@@ -1195,6 +1208,9 @@ class Site:
 
         say("Switching combined host to split primary reader")
         try:
+            if before_switch and os.path.lexists(authority / SPLIT_ONLY):
+                # A power loss after stop must not boot the legacy reader.
+                self._remove_boot_links()
             self.control("stop")
             if before_switch:
                 # Members may have written until the services stopped.
