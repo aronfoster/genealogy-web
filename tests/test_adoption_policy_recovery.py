@@ -96,9 +96,10 @@ def test_denials_outlive_an_omission_before_adoption(live):
     with pytest.raises(Stop, match="dropped generation denial"):
         deliver(h, edited(h, omitted, restore=PRIMARY_GEN))
     plan_for(h, edited(h, omitted, restore=PRIMARY_GEN))
+    before = actions(h)
     result = launch("adopt")
     assert result.returncode and b"dropped generation denial" in result.stderr
-    assert h.serving() is None
+    assert h.serving() == h.old_rel.name and actions(h) == before
     state = json.loads(edited(h, omitted, restore=PRIMARY_GEN))["state"]
     state["generations"][PRIMARY_GEN]["family"]["denied"] = ITEMS
     plan_for(h, signed_policy(h, state))

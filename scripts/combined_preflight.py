@@ -26,6 +26,7 @@ SPLIT_DELIVERIES = "split-deliveries"
 SPLIT_ABORTED = "split-aborted.json"
 DENIAL_HISTORY = "denial-history.json"
 SPLIT_ONLY = "split-only"
+COMBINED_STOPPED = "combined-stopped"
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 PUBLICATION_PENDING = (
     "Interrupted policy publication; retry the same update, or its signed successor after expiry"
@@ -158,11 +159,12 @@ def authority_identity(authority: Path) -> dict[str, Any]:
     return dict(installation=inst, verification=key)
 
 
-def active_restrictions(raw: bytes) -> bool:
+def active_restrictions(raw: bytes, *, now: int | None = None) -> bool:
     """Whether an already verified policy withholds anything at this moment."""
     state = strict_json(raw)["state"]
+    current = time.time() if now is None else now
     return any(
-        row["denied"] or any(t <= time.time() for t in row["deadlines"].values())
+        row["denied"] or any(t <= current for t in row["deadlines"].values())
         for grants in [state["permissions"], *state["generations"].values()]
         for row in grants.values()
     )

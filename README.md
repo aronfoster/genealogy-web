@@ -349,26 +349,31 @@ data and local substitutes for service management and identity verification.
 
 **Rollout on hold.** The owner approved these recovery rules on December 26:
 
-- If a new authenticated withdrawal arrives while the combined reader is still
-  selected after a failed switch, **keep it online and alert the owner immediately**.
+- If a new authenticated withdrawal arrives while the combined reader might
+  still be online after a failed switch, **keep it online and alert the owner immediately**.
   The withdrawal stays unconfirmed and material may remain visible. The receiver
   cannot stop, start or restart services. See [Owner alerts](#owner-alerts).
 - A first adoption may already have denials or elapsed item deadlines. Verify
   the plan, releases, policy, predecessor and backup before downtime. A restricted
   adoption permanently rules out combined recovery, even after policy rotation
-  or expiry. Remove the legacy boot target before stopping it. If the split
+  or expiry. The updater removes the legacy boot target before stopping it, even
+  on an unrestricted switch, so a withdrawal can safely race the stop. If the split
   primary cannot be proven, stay offline and retry with a current plan. After
   adoption only the split readers can serve. Never repoint to the old software.
 
 Before any live switch, prove the deployed owner alert route and retries below.
-Rehearse a failed switch, power loss, renewal and recovery under the real service
+Rehearse failed stops, power loss, renewal and recovery under the real service
 accounts and systemd units, including directory traversal, policy group access,
 database access for both audiences, no automatic legacy restart, and separate
-updater and receiver privileges. Require a tested restore, operator access while
+updater and receiver privileges. File checks require the same owner UID for both
+commands. Prove that the receiver and hook are confined under that UID and lack
+service-control access. Require a tested restore, operator access while
 offline and a way to issue and deliver a current signed plan during an outage.
-Refresh and independently approve the gateway and serving-helper digests and
-verify the external measurement worker. Strip inbound `X-Genealogy-*` headers
-at ingress. The readiness check only proves the public database connection.
+Refresh and independently approve the `split_gateway.py` and `split_routes.py`
+digests and verify the external measurement worker with `accepted_pair`.
+Strip inbound `X-Genealogy-*` headers at ingress. Test actual versioned asset
+URLs for both audiences on both slots. Readiness probes use the bare stylesheet
+and only prove the public database connection.
 
 `sh scripts/site.sh adopt --plan PLAN --trust TRUST --backup BACKUP` needs:
 
@@ -382,11 +387,15 @@ at ingress. The readiness check only proves the public database connection.
   again after the web services stop. Do not run account or feedback commands
   during the switch; the updater cannot detect a later write.
 
-After a failure, run `rollback`, then retry with a current plan:
+Failed preflight, including a stale plan or busy lock, leaves the running
+service alone. A failed stop can leave it running even with no boot link.
+Check the actual service and select recovery by journal state:
 
 | State | `rollback` | `adopt` |
 | --- | --- | --- |
-| Interrupted before completion | Restores combined only if still permitted. Otherwise keeps it off | Same plan resumes; a different plan needs `rollback` first |
+| Staged, including a failed preflight | Cancels staging; stops combined if restricted | Rechecks all inputs; a fresh plan can replace an expired one |
+| Switching or starting | Restores combined only if still permitted. Otherwise keeps it off | Same plan resumes; a different plan needs `rollback` first |
+| Aborting | Retries recovery with current restrictions | A valid current plan for the predecessor can resume the switch |
 | Failed, nothing restricted | Reaches the previous combined reader, if any | Accepts a plan signed for the current policy |
 | Failed, restricted or split-only | Stops combined if still running and keeps it off | Starts the split primary with a plan signed for the current policy |
 | Adoption committed, records unfinished | Finishes the records, then selects recovery | Finishes the records |
@@ -400,9 +409,10 @@ If a policy publication is interrupted, retry the same signed policy. After it
 expires, deliver its direct signed successor. Renew an expired policy before
 split rollback. A closed split policy pin does not protect a combined reader.
 Protect the entire `split-authority` directory across recovery. Never reset its
-denial history, `split-only` marker, reserved policy or alert records. A signed
-renewal can change dates; it cannot drop denials by omitting and restoring a
-generation. Both slots must carry the permissions restrictions before switching.
+denial history, `split-only` and `combined-stopped` markers, reserved policy or
+alert records. A signed renewal can change dates; it cannot drop denials by
+omitting and restoring a generation. Both slots must carry the permissions
+restrictions before switching.
 A withdrawal overtaken by a newer policy keeps failing as stale. Its issuer
 should redeliver the current policy, check that it still carries the denial and
 keep that receipt. Never create the old acknowledgement by hand. The initial
@@ -411,14 +421,29 @@ writes no acknowledgement until the primary proves itself.
 
 #### Owner alerts
 
-The receiver treats a combined boot pointer as possible exposure, including
-an interrupted return to combined. After verifying the signature, installation,
-sequence, expiry and denial history, it records a new restriction in the private
+Until adoption is committed, the receiver assumes possible combined exposure
+even with missing or conflicting boot links. It suppresses this warning only
+after a recorded successful stop with combined restart forbidden and no boot
+target. This conservative rule can alert while offline or during a switch.
+After verifying the signature, installation, sequence, expiry and denial history,
+it records a new restriction in the private
 `split-authority/withdrawal-alerts/` queue and attempts notification before
 returning. A renewal without new restrictions does not create an event. Each
 private filename is the signed envelope digest for deduplication. The record
 keeps the historical unconfirmed status and whether the hook accepted the alert.
 No alert, hook exit or queue record confirms enforcement.
+
+If a signed adoption plan advances the policy after setup, the updater also
+queues new restrictions and any interrupted withdrawal for scheduled delivery.
+It never runs the hook. Check pending alerts after any interrupted switch.
+
+**Deadline monitoring is separate.** A new denial or a newly imposed, already
+elapsed item deadline triggers notification. A future deadline, passage of
+time, or renewal carrying the same elapsed deadline does not. The combined
+reader can keep exposing that material. Before rollout, require separate
+monitoring of item and policy deadlines and arrange isolation or verified
+split adoption before they pass. Also monitor and retry the issuer: a busy
+policy lock can refuse delivery before validation, recording or notification.
 
 Install an independently approved **`provision/updates/notify-owner`** on the
 operator host (regular, single link, mode 0700, same owner as the protected

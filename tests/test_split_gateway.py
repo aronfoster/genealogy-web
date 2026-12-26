@@ -169,7 +169,7 @@ def test_database_attestation(tmp_path, baseline, fault):
     gateway = ReleaseGateway(
         app, fence, dict(public=row, family=row, epoch=5), "g", baseline=baseline
     )
-    probe = ((b"x-genealogy-probe", b"a" * 64), (b"x-genealogy-check", b"database"))
+    probe = ((b"X-Genealogy-Probe", b"a" * 64), (b"X-Genealogy-Check", b"database"))
 
     def ask(target=path, headers=probe):
         status, body, _, reply = asyncio.run(

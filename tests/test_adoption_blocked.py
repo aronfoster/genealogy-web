@@ -9,7 +9,6 @@ import combined_adoption as adoption
 import httpx
 import pytest
 import site_update as updater
-from combined_preflight import legacy_state
 from operation_files import Stop, atomic, read_json, write_json
 from test_adoption_launcher import host as host
 from test_adoption_launcher import release_dependencies, signed_policy, use_test_group
@@ -300,7 +299,7 @@ def test_only_an_authenticated_plan_can_unblock(live):
         plan_for(h, fork)
         assert launch("adopt").returncode
         assert (h.updates / "split-authority/policy.json").read_bytes() == withdrawn
-        assert h.serving() is None
+        assert h.serving() == h.old_rel.name and actions(h) == before
     # Neither can a direct successor that drops the restriction.
     dropped = json.loads(successor(h, withdrawn))["state"]
     for grants in [dropped["permissions"], *dropped["generations"].values()]:
@@ -308,6 +307,7 @@ def test_only_an_authenticated_plan_can_unblock(live):
     plan_for(h, signed_policy(h, dropped))
     assert b"dropped" in launch("adopt").stderr
     assert (h.updates / "split-authority/policy.json").read_bytes() == withdrawn
+    assert h.serving() == h.old_rel.name and actions(h) == before
     atomic(h.plan_path, good)
     result = launch("adopt")
     assert result.returncode == 0, result.stderr
@@ -475,7 +475,7 @@ def test_real_reader_and_database(tmp_path, readers):
             assert client.get(path, headers=probe).content == b""
 
 
-def test_lapsed_restriction_restores_combined_when_attempt_is_cancelled(tmp_path, monkeypatch):
+def test_signed_extension_cannot_undo_a_restricted_stop(tmp_path, monkeypatch):
     h = Harness(tmp_path)
     h.use_real_checks()
     h.site.fail_start_for = PRIMARY_COMMIT
@@ -499,6 +499,8 @@ def test_lapsed_restriction_restores_combined_when_attempt_is_cancelled(tmp_path
         with pytest.raises(Interrupted):
             h.adopt()
     assert read_json(h.updates / "split-pending.json")["phase"] == "staged"
-    h.site.update("rollback")
-    assert h.site.running and h.site.active_target == OLD_COMMIT
-    legacy_state(h.updates, host=True)
+    with pytest.raises(adoption.PolicyPending):
+        h.site.update("rollback")
+    assert not h.site.running and not (h.root / "current").is_symlink()
+    h.adopt()
+    assert h.serving() == PRIMARY_COMMIT

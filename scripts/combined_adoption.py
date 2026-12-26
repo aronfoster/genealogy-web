@@ -23,6 +23,7 @@ from typing import Any
 
 from asset_transfer import sync_directory
 from combined_preflight import (
+    COMBINED_STOPPED,
     DENIAL_HISTORY,
     MAX_INPUT_BYTES,
     PUBLICATION_PENDING,
@@ -451,9 +452,9 @@ def _check_successor(
     _check_permissions(state)
 
 
-def _new_restriction(prev: dict[str, Any], state: dict[str, Any]) -> bool:
+def _new_restriction(prev: dict[str, Any], state: dict[str, Any], now: int | None) -> bool:
     """Renewal of existing restrictions is not another withdrawal."""
-    now = time.time()
+    current = int(time.time()) if now is None else now
 
     def added(old: dict[str, Any], new: dict[str, Any]) -> bool:
         for audience in AUDIENCES:
@@ -462,7 +463,7 @@ def _new_restriction(prev: dict[str, Any], state: dict[str, Any]) -> bool:
             if set(row["denied"]) - set(before.get("denied", [])):
                 return True
             if any(
-                end <= now < before.get("deadlines", {}).get(item, float("inf"))
+                end <= current < before.get("deadlines", {}).get(item, float("inf"))
                 for item, end in row["deadlines"].items()
             ):
                 return True
@@ -520,6 +521,17 @@ def _reader_group(inst: dict[str, Any], group: int | None) -> int | None:
     return stored
 
 
+def _legacy_exposure(root: Path, authority: Path) -> bool:
+    """Before commitment, only a recorded stop with no legacy restart is safe."""
+    # The links can disappear before stop succeeds, or disagree after a crash.
+    return not (
+        os.path.lexists(authority / SPLIT_ONLY)
+        and os.path.lexists(authority / COMBINED_STOPPED)
+        and not os.path.lexists(root / "current")
+        and private_read(authority / COMBINED_STOPPED, max_bytes=8) == b"stopped\n"
+    )
+
+
 def _install_successor(
     root: Path,
     authority: Path,
@@ -528,7 +540,9 @@ def _install_successor(
     policy_key: str,
     *,
     group: int | None,
+    legacy: bool = False,
     alerts: ExitStack | None = None,
+    now: int | None = None,
 ) -> None:
     """Persist a verified envelope, or finish its interrupted publication.
 
@@ -558,19 +572,26 @@ def _install_successor(
         if not reserved:
             atomic(next_file, raw)
 
-        if alerts is not None:
-            # Include a reservation interrupted between its rename and enqueue.
+        if legacy:
+            # A plan can advance through a reservation interrupted before
+            # enqueue. Persist the event even then. Only the receiver runs
+            # the hook; the updater must never lend it service privileges.
             for (_, before), (envelope, after) in zip(chain, [*chain[1:], (raw, state)]):
-                if _new_restriction(before, after):
+                if _new_restriction(before, after, now):
                     digest = _sha256(envelope)
                     queue_alert(authority, digest)
-                    alerts.callback(_deliver_alert, authority, digest)
+                    if alerts is not None:
+                        alerts.callback(_deliver_alert, authority, digest)
 
         def persist() -> None:
             # The pin is closed. Each step leaves a state this function resumes.
-            if not os.path.lexists(authority / "policy-ack") and active_restrictions(prev_raw):
-                # Bootstrap may have lost power after saving its signed policy
-                # but before marking a date-only restriction as split-only.
+            if (
+                not os.path.lexists(authority / "policy-ack")
+                or os.path.lexists(authority.parent / SPLIT_PENDING)
+                or not os.path.lexists(root / "current")
+            ) and any(active_restrictions(envelope, now=now) for envelope, _ in chain):
+                # Never erase a restriction that could have applied at an
+                # interrupted stop, even if this successor extends the date.
                 atomic(authority / SPLIT_ONLY, b"restricted adoption\n")
             if held != raw:
                 # Preserve every ancestor before removing it. Do not charge
@@ -587,7 +608,7 @@ def _install_successor(
     elif held != raw:
         raise PolicyPending(PUBLICATION_PENDING)
     else:
-        if alerts is not None:
+        if legacy and alerts is not None:
             alerts.callback(_deliver_alert, authority, _sha256(raw))
         _sync_serving_if_needed(root, state, group=group)
     if reserved or raw != prev_raw:
@@ -633,7 +654,14 @@ def bootstrap_authority(
             state = verify_policy_envelope(initial_envelope, trust.policy_key, now=now)
             if reserved or state["previous"] == _sha256(live_raw):
                 _install_successor(
-                    root, authority, initial_envelope, state, trust.policy_key, group=group
+                    root,
+                    authority,
+                    initial_envelope,
+                    state,
+                    trust.policy_key,
+                    group=group,
+                    legacy=_legacy_exposure(root, authority),
+                    now=now,
                 )
                 live_raw = initial_envelope
         else:
@@ -657,7 +685,7 @@ def bootstrap_authority(
             atomic(policy_file, live_raw)
         # The signed envelope itself survives a crash before either write.
         # Repair incomplete setup on retry, before publishing a serving pin.
-        if active_restrictions(live_raw):
+        if active_restrictions(live_raw, now=now):
             atomic(authority / SPLIT_ONLY, b"restricted adoption\n")
         write_json(authority / DENIAL_HISTORY, _denial_history(authority, live_state))
         _sync_serving_if_needed(root, live_state, group=group)
@@ -752,20 +780,23 @@ def publish_policy(
             raise Stop("Missing live split policy")
         # Retiring a slot belongs to the split release controller. Until then an
         # omission would disable the reader that rollback depends on.
-        if not set(_installed_generations(authority.parent)) <= set(state["generations"]):
+        installed = _installed_generations(authority.parent)
+        if not set(installed) <= set(state["generations"]):
             raise Stop("Policy update omits an installed generation")
         required_lock = authority.parent.parent / "operation.lock"
         if operation_lock is not None and operation_lock != required_lock:
             raise Stop("Unexpected updater lock")
-        # Treat a legacy boot target as possible exposure, even across an
-        # interrupted abort. The receiver has no service management authority.
-        legacy = (
-            (root / "current").is_symlink()
-            and not os.path.lexists(root / "split-current")
-            and not os.path.lexists(authority.parent / SPLIT_INSTALLATION)
-        )
+        legacy = not installed and _legacy_exposure(root, authority)
         _install_successor(
-            root, authority, raw, state, policy_key, group=group, alerts=alerts if legacy else None
+            root,
+            authority,
+            raw,
+            state,
+            policy_key,
+            group=group,
+            legacy=legacy,
+            alerts=alerts,
+            now=now,
         )
         if legacy:
             raise PolicyPending("Combined reader may still be serving; withdrawal unconfirmed")
@@ -789,6 +820,7 @@ def check_current_policy(
     plan: AdoptionPlan,
     *,
     now: int | None = None,
+    before_switch: Callable[[], None] | None = None,
     on_current: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Verify under policy.lock that live authority still authorizes this adoption plan.
@@ -839,6 +871,8 @@ def check_current_policy(
             != {"primary": plan.primary.generation, "recovery": plan.recovery.generation}
         ):
             raise PolicySuperseded("Current policy supersedes adoption candidate")
+        if before_switch:
+            before_switch()  # Start the journaled switch without acknowledging enforcement.
         if on_current:
             on_current()
             if not acknowledged:

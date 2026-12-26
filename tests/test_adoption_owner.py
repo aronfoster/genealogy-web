@@ -435,9 +435,11 @@ def test_denial_outlives_repeated_crash_expiry_omission(tmp_path, monkeypatch, i
     with pytest.raises(Stop, match="dropped generation denial"):
         deliver(h, bad)
     plan_for(h, bad)
+    before = list(h.site.actions)
     with pytest.raises(Stop, match="dropped generation denial"):
         h.adopt()
-    assert not h.site.running and not (h.root / "current").is_symlink()
+    assert h.site.actions == before
+    assert h.serving() == (None if initial else OLD_COMMIT)
     state["generations"][RECOVERY_GEN][audience]["denied"] = ITEMS
     plan_for(h, signed_policy(h, state))
     h.adopt()

@@ -22,6 +22,7 @@ from pathlib import Path
 
 from asset_transfer import open_verified, sync_directory
 from combined_preflight import (
+    COMBINED_STOPPED,
     MAX_INPUT_BYTES,
     PUBLICATION_PENDING,
     SPLIT_ABORTED,
@@ -640,12 +641,12 @@ class Site:
 
     def _proven(self, role, slot):
         """Whether the selected slot already serves correctly, without touching it."""
-        if not self._selected(slot):
-            return False
         try:
+            if not self._selected(slot):
+                return False
             self.control("is-active")
             self.confirm_split(role, slot)
-        except (Stop, subprocess.SubprocessError):
+        except (Stop, OSError, subprocess.SubprocessError):
             return False
         return True
 
@@ -759,10 +760,20 @@ class Site:
     def _block_combined(self):
         """Stop serving and leave no boot target. Only adoption can continue."""
         say("Active restrictions: keeping the combined reader off. Adopt with a current plan.")
-        try:
-            self._remove_boot_links()
-        finally:
-            self.control("stop")
+        authority = self.operator / "provision/updates" / SPLIT_AUTHORITY
+        atomic(authority / SPLIT_ONLY, b"restricted adoption\n")
+        self._remove_boot_links()
+        self.control("stop")
+        atomic(authority / COMBINED_STOPPED, b"stopped\n")
+
+    def _stop_legacy(self, updates):
+        """A withdrawal may arrive during a long combined deploy or rollback."""
+        authority = updates / SPLIT_AUTHORITY
+        if os.path.lexists(authority):
+            with locked(authority / "policy.lock"):
+                self._check_combined(updates)
+                self._remove_boot_links()
+        self.control("stop")
 
     def _remove_boot_links(self):
         for name in ("current", "split-current"):
@@ -848,9 +859,6 @@ class Site:
         predecessor = pending["predecessor_commit"]
         path = release(self.root, predecessor)
         authority = updates / SPLIT_AUTHORITY
-        if restart:
-            write_json(updates / SPLIT_PENDING, dict(pending, phase="aborting"))
-            self.control("stop")
         if not os.path.lexists(authority):
             if restart or any(
                 os.path.lexists(self.root / n)
@@ -865,27 +873,25 @@ class Site:
         with locked(authority / "policy.lock"):
             try:
                 identity = combined_identity(authority)
+                if "installation" not in identity and (
+                    restart
+                    or any(os.path.lexists(self.root / n) for n in ("policy.json", "policy.lock"))
+                ):
+                    raise Stop("Missing live policy after setup")
+                if restart:
+                    write_json(updates / SPLIT_PENDING, dict(pending, phase="aborting"))
+                    self._remove_boot_links()
+                    self.control("stop")
+                    # A deadline can pass while the old services are stopping.
+                    identity = combined_identity(authority)
             except PolicyPending:
-                # Close this attempt with the combined reader off. A plan signed
-                # for the current policy can then start the split reader.
+                # Even a staged cancellation can cross a deadline. Journal
+                # recovery before removing the first link or stopping anything.
+                write_json(updates / SPLIT_PENDING, dict(pending, phase="aborting"))
                 self._block_combined()
                 self._record_abort(updates, authority_identity(authority))
                 raise
-            # An earlier restriction may have removed the combined reader. If it
-            # no longer applies, canceling this attempt can restore that reader.
-            restart = restart or (
-                os.path.lexists(updates / SPLIT_ABORTED)
-                and not os.path.lexists(self.root / "current")
-            )
-            if "installation" not in identity and (
-                restart
-                or any(os.path.lexists(self.root / n) for n in ("policy.json", "policy.lock"))
-            ):
-                raise Stop("Missing live policy after setup")
             if restart:
-                split_link = self.root / "split-current"
-                if split_link.is_symlink():
-                    split_link.unlink()
                 self.switch_link("current", path)
                 self.control("start")
                 self.probe()
@@ -954,6 +960,9 @@ class Site:
             raise Stop(PUBLICATION_PENDING)
         if time.time() >= read_private_json(authority / "policy.json")["state"]["deadline"]:
             raise Stop("Policy deadline has expired; deliver a signed renewal before rollback")
+        # Shared authority failures are fatal, unlike an unusable slot on disk.
+        for slot in ("primary", "recovery"):
+            self._check_grants(receipt[slot])
 
         # Interrupted split rollback: keep a reader that already proves itself.
         # Otherwise prefer the last working one, but never strand a working
@@ -991,9 +1000,14 @@ class Site:
             raise Stop("No previous release")
         recovery_slot = receipt["recovery"]
         target_path = split_release(self.root, recovery_slot)
-        if not self._selected(receipt["primary"]):
+        # Only recovery will be started. A missing primary executable must
+        # not prevent leaving the journaled primary for that verified slot.
+        commit = receipt["primary"]["commit"]
+        if not re.fullmatch("[0-9a-f]{40}", commit) or any(
+            (self.root / name).resolve() != self.root / "releases" / commit
+            for name in ("current", "split-current")
+        ):
             raise Stop("Unexpected split release pointer")
-        self._check_grants(recovery_slot)
         recovery_state = dict(
             active_role=receipt["active_role"],
             active_commit=receipt["active_commit"],
@@ -1056,13 +1070,6 @@ class Site:
                     self._finish_adoption(updates, pending)
                     say("Split adoption ready.")
                     return
-                if pending.get("phase") == "aborting":
-                    try:
-                        self._split_rollback(updates)
-                    except PolicyPending:
-                        pass  # The combined reader stays off; the plan may proceed.
-                    else:
-                        raise Stop("Combined predecessor restored; retry adoption")
             elif os.path.lexists(updates / SPLIT_ABORTED):
                 try:
                     legacy_state(updates, host=True)
@@ -1149,16 +1156,18 @@ class Site:
             recovery=recovery,
             policy_epoch=plan.policy_epoch,
         )
+        phase = pending.get("phase") if pending is not None else None
         if pending is not None and (
-            pending.get("phase") not in ("staged", "switching", "starting")
-            or pending != dict(record, phase=pending["phase"])
+            pending.get("operation") != "adopt"
+            or pending.get("predecessor_commit") != active
+            or phase not in ("staged", "switching", "starting", "aborting")
+            or (phase in ("switching", "starting") and pending != dict(record, phase=phase))
         ):
             raise Stop("Conflicting unfinished split adoption; run rollback, then retry")
-        staged = pending is None or pending["phase"] == "staged"
+        staged = phase in (None, "staged")
         current = (self.root / "current").resolve()
         blocked = not os.path.lexists(self.root / "current") and (
-            os.path.lexists(updates / SPLIT_ABORTED)
-            or (pending is not None and pending["phase"] == "switching")
+            os.path.lexists(updates / SPLIT_ABORTED) or phase in ("switching", "aborting")
         )
         if staged and (
             (current != old_path and not blocked) or os.path.lexists(self.root / "split-current")
@@ -1219,7 +1228,18 @@ class Site:
             raise Stop("Release root is not traversable by the reader group")
         if len(json.dumps(finalizing, indent=2)) + 1 > MAX_INPUT_BYTES:
             raise Stop("Adoption journal exceeds the supported size")
-        first_setup = not os.path.lexists(authority / "policy.json")
+
+        def begin_switch():
+            # Under policy.lock after preflight, including both grants. Fence
+            # the old boot target even if a withdrawal races the stop below.
+            write_json(pending_path, dict(record, phase="switching"))
+            try:
+                combined_identity(authority)
+            except PolicyPending:
+                atomic(authority / SPLIT_ONLY, b"restricted adoption\n")
+            if before_switch:
+                self._remove_boot_links()
+
         if pending is None:
             write_json(pending_path, record)
         try:
@@ -1231,25 +1251,31 @@ class Site:
             split_release(self.root, recovery)
             self._check_grants(primary)
             self._check_grants(recovery)
-            check_current_policy(self.root, authority, plan)
+            check_current_policy(self.root, authority, plan, before_switch=begin_switch)
         except Stop:
-            if staged and (first_setup or pending) and os.path.lexists(authority / SPLIT_ONLY):
-                # Staging failed before downtime. Keep the journal for a
-                # verified retry or an explicit rollback with no fallback.
-                raise
-            if staged:
+            # A refused preflight never manages services. Close a new stage
+            # when possible, preserving the authority even if restricted.
+            # Any interrupted stage can be retried with a current plan.
+            if (
+                pending is None
+                and before_switch
+                and read_private_json(pending_path)["phase"] == "staged"
+                and os.path.lexists(authority)
+            ):
                 try:
-                    self._abort_adoption(updates, record, restart=False)
-                except PolicyPending:
-                    pass  # Recorded with the combined reader off. Report the refusal.
+                    with locked(authority / "policy.lock"):
+                        identity = (
+                            authority_identity(authority)
+                            if os.path.lexists(authority / "policy.json")
+                            else combined_identity(authority)
+                        )
+                        self._record_abort(updates, identity)
+                except Stop:
+                    pass  # Leave the staged journal intact for retry.
             raise
-        write_json(pending_path, dict(record, phase="switching"))
 
         say("Switching combined host to split primary reader")
         try:
-            if before_switch and os.path.lexists(authority / SPLIT_ONLY):
-                # A power loss after stop must not boot the legacy reader.
-                self._remove_boot_links()
             self.control("stop")
             if before_switch:
                 # Members may have written until the services stopped.
@@ -1304,7 +1330,7 @@ class Site:
             ):
                 recovery = old["recovery"]
                 release(self.root, recovery["runtime_commit"])
-                self.control("stop")
+                self._stop_legacy(updates)
                 self.start(recovery["runtime_commit"], recovery["previous_commit"], recovery)
                 say(
                     f"Recovered the last working reader. {recovery['runtime_commit'][:12]} is serving."
@@ -1335,7 +1361,7 @@ class Site:
                 recovery = dict(runtime_commit=active, previous_commit=previous)
                 write_json(self.journal, dict(old, phase="stopping", recovery=recovery))
                 try:
-                    self.control("stop")
+                    self._stop_legacy(updates)
                     if command:
                         obsolete = self.install_portraits(Path(directory) / "portraits")
                         run(*command, pass_fds=(fd,))
@@ -1354,7 +1380,7 @@ class Site:
                     say(
                         "Switch failed. Restarting original software on current database.",
                     )
-                    self.control("stop")
+                    self._stop_legacy(updates)
                     self.start(active, previous, recovery)
                     say("Original software ready.")
                     raise

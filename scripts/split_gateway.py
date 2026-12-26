@@ -193,7 +193,7 @@ class ReleaseGateway:
             and scope["raw_path"] == scope["path"].encode()
         )
 
-        requested = dict(scope["headers"])
+        requested = {k.lower(): v for k, v in scope["headers"]}
         nonce = requested.get(b"x-genealogy-probe", b"")
         probing = len(nonce) == 64 and operational and route == "GET /static/site.css"
         readable = False
