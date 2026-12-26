@@ -37,7 +37,9 @@ pages and direct download links for both audiences.
   nested HTML and URL escapes. A fourth decoding pass that still changes the
   text stops compilation. In plain citation locators, the check recognizes
   register folio ranges (“Parish register, fos 104-105”) and measured extents
-  (“Workshop papers, 3 linear feet, box 2”). The folio rule deliberately
+  (“Workshop papers, 3 linear feet, box 2”). Dotted references such as
+  “MS 12, fos. 12-14” also pass. A dot or colon immediately followed by a
+  number (`FOS.104`, `FOS:104`) triggers review. The undotted folio rule
   requires lowercase `register, fos` followed by a range. “Baptism Register,
   fos 104-105” still stops for review. The check scans the remaining text
   and preserves the entire locator. Ambiguous wording such as “linear

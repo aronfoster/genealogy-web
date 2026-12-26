@@ -11,13 +11,14 @@ _DASH = "-−_\u00ad\u2043"
 _TOKEN = re.compile(
     r"linear|youtrack"
     # Plus can stand for a space in a query. GEN still needs an explicit separator.
-    rf"|FOS[\s+]*(?:[{_DASH}#/:.][\s+]*)?\d+"
+    # A dot or colon must touch the number; "fos. 12-14" denotes folios.
+    rf"|FOS[\s+]*(?:[:.]|[{_DASH}#/][\s+]*)?\d+"
     rf"|GEN[\s+]*[{_DASH}][\s+]*[1-9][0-9]*"
-    # Require a document or attachment label, even for an explicit ID assignment.
-    r"|(?:doc(?:ument)?s?|attachments?)"
-    rf"(?:[{_DASH}./?\s+\[]*(?:uu)?ids?)?"
-    rf"""[{_DASH}./\s+:=#\[\]"']+"""
-    r"[{(<`]?(?:urn:uuid:)?"
+    # Only separators (including typographic quotes) and decimal array indices
+    # may intervene between an explicit label and the complete UUID.
+    r"|(?:linear|youtrack|issue)?(?:doc(?:ument)?s?|attachments?)"
+    r"(?:[\W_]*(?:id|uuid|guid)s?(?:[\s+]+is)?)?"
+    r"(?:\[[0-9]+\])*[\W_]+(?:urn:uuid:)?"
     r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})",
     re.IGNORECASE,
 )

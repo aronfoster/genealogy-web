@@ -32,6 +32,12 @@ BLOCKED_PATHS = (
     f"doc\u00ad{UUID}",
     f"word\u200batt\u2060achment_id={UUID}",
     f"Attachment ID: {UUID}",
+    f"Attachment ID: “{UUID}”",
+    f"Document ID: ‘{UUID}’",
+    f"Attachment ID: «{UUID}»",
+    f"Attachment ID: „{UUID}“",
+    f"Attachment ID: 「{UUID}」",
+    f"download?attachmentId=%E2%80%9C{UUID}%E2%80%9D",
     f"document_{UUID}.md",
     f"download?attachmentId={UUID}",
     f"download?q=Attachment+ID%253A+{UUID}",
@@ -40,6 +46,15 @@ BLOCKED_PATHS = (
     f"download?document_id={UUID}",
     f"download?attachment-id=%7B{UUID.upper()}%7D",
     f"download?attachmentIds%5B%5D={UUID}",
+    f"download?attachmentIds%5B0%5D={UUID}",
+    f"download?documentIds[12]={UUID}",
+    f"download?attachmentIds%255B21%255D={UUID}",
+    f"download?linearDocumentId={UUID}",
+    f"download?issueAttachmentId={UUID}",
+    f"download?attachmentGuid={UUID}",
+    f"download?type=attachment&id={UUID}",
+    f"attachment(id={UUID})",
+    f"Attachment ID is {UUID}",
     f"download?data=%7B%22documentId%22%3A%22{UUID}%22%7D",
     f"documents/{UUID}",
     f"download?doc={UUID}",
@@ -68,6 +83,7 @@ TRACKER_TARGETS = (
 )
 
 ARCHIVAL_LOCATORS = ("Parish register, fos 104-105", "Workshop papers, 3 linear feet, box 2")
+FOLIO_REFERENCES = ("Parish register, fos. 104-105", "MS 12, fos. 12-14")
 
 
 @pytest.mark.parametrize("target", TRACKER_TARGETS)
@@ -80,6 +96,7 @@ def test_unrelated_terms_and_identifiers():
         (
             "Gen. 42, Gen 42, Gen42, generation-42",
             "Gen:42, GEN-42a, FOS-104b, OTHER-42",
+            *FOLIO_REFERENCES,
             "progen-42",
             "Genealogy",
             "collinear",
@@ -90,6 +107,11 @@ def test_unrelated_terms_and_identifiers():
             f"documentary_{UUID}.md",
             f"documents/search?collectionId={UUID}",
             f"attachmentId={UUID}a",
+            f"attachmentIds[0]={UUID}a",
+            f"attachmentIds[other]={UUID}",
+            f"Attachment ID: unknown; shelf “{UUID}”",
+            f"collectionIds[0]=“{UUID}”",
+            f"Attachment ID: “{UUID[:-1]}”",
         )
     )
     assert not contains_tracker("https://example.org/notes%2520folder")
@@ -156,6 +178,7 @@ def test_tracker_forms(text):
         "Workshop papers, 3 linear feet, Linear",
         "Parish register, fos 104-105; GEN_42",
         "Parish register, fos 104-105; FOS.104",
+        "MS 12, fos. 12-14; FOS:104",
         "Parish register, fos 104-105; %2546OS-42",
     ],
 )
@@ -257,11 +280,15 @@ def test_visible_asset_blocks_paired_compilation(tmp_path, target, visibility):
     assert next(r for r in records if r["id"] == slip["id"])["label"] == target
 
 
-@pytest.mark.parametrize("visibility", ["public", "family"])
 @pytest.mark.parametrize("locator", ARCHIVAL_LOCATORS)
-def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, caplog):
+def test_archival_exceptions_require_a_citation_locator(locator):
     assert contains_tracker({"citations": [{"transcription": locator}]})
     assert contains_tracker({"sources": [{"locator": locator}]})
+
+
+@pytest.mark.parametrize("visibility", ["public", "family"])
+@pytest.mark.parametrize("locator", (*ARCHIVAL_LOCATORS, *FOLIO_REFERENCES))
+def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, caplog):
     inputs, _, _ = setup_story(tmp_path, "public")
     corpus = tmp_path / "corpus"
     page = next(r for _, r in read_records(corpus) if r["id"] == rid("citation"))
@@ -302,10 +329,11 @@ def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, ca
             assert locator in response.text and "FOS-104" not in response.text
             assert (slip["label"] in response.text) == visible
         download = "/assets/" + slip["id"]
-        target = f"https://example.invalid/download?id={UUID}"
-        response = client.get(download)
-        assert response.status_code == (303 if visible else 404)
-        assert response.headers.get("location") == (target if visible else None)
+        for key in ("id", "collectionIds%5B0%5D"):
+            target = f"https://example.invalid/download?{key}={UUID}"
+            response = client.get(download)
+            assert response.status_code == (303 if visible else 404)
+            assert response.headers.get("location") == (target if visible else None)
         for path, reason in (
             *((candidate, "tracker reference") for candidate in BLOCKED_PATHS),
             ("download?q=FOS+104", "tracker reference"),
