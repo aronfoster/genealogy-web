@@ -194,8 +194,10 @@ narrative ID, including drafts, stale reviews and rights failures. Imports using
 also report stale and ineligible story counts for each audience. Keep the detailed report private.
 
 For a private review without media, call `genealogy.publication.review_story_metadata(corpus,
-inputs=inputs)` with `private-metadata` inputs. It checks the complete story set for each
-audience and returns public and family documents marked `verification: metadata`. If an
+inputs=inputs)` with `private-metadata` inputs. For each audience it checks all non-retired
+stories whose effective visibility permits that audience. This excludes drafts without a
+review receipt, stories with stale receipts and stories on hold. It returns public and
+family documents marked `verification: metadata`. If an
 expected story loses a required dependency, the entire review fails. For example, withdrawing
 photo permission can withhold a story from serving and fail review. Apply withdrawals
 immediately, independently of review success.
