@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,53 @@ def assert_image_denied(client, url):
         assert "private" in response.headers["cache-control"]
         assert "no-store" in response.headers["cache-control"]
         assert response.headers["vary"] == "Cookie, Authorization"
+
+
+@pytest.mark.parametrize("audience", ["family", "public"])
+@pytest.mark.parametrize(
+    "caption, credited",
+    [
+        ("A view\nWorkshop artist", True),
+        ("Workshop artist\n", True),
+        ("A view\nWorkshop artist\n", True),
+        ("A view\r\nWorkshop artist\r\n", True),
+        ("A view\nWorkshop artist\n\n", False),
+        ("A view\nWorkshop artist\r\n\r\n", False),
+        ("A view\nWorkshop artist \r\n", False),
+        ("A view by Workshop artist\n", False),
+        ("A view\nWorkshop artist\r", False),
+    ],
+)
+def test_story_caption_credit(tmp_path, audience, caption, credited):
+    inputs, row, asset = setup_story(tmp_path, audience)
+    row["story"]["figures"][0]["caption"] = caption
+    approve(row, audience, tmp_path / "corpus")
+    write_record(tmp_path / "corpus", row)
+    docs = {doc["audience"]: doc for doc in outputs(tmp_path, inputs, STORIES)}
+
+    class Store:
+        @contextmanager
+        def open(self, selected):
+            assert selected == audience
+            yield self
+
+        def get(self, rid, categories):
+            return next((r for c in categories for r in docs[audience][c] if r["id"] == rid), None)
+
+        def claims(self, ids):
+            return [
+                dict(r, collection="assertions")
+                for r in docs[audience]["assertions"]
+                if r["subject_id"] in ids
+            ]
+
+    client = TestClient(create_app(store=Store(), authorize_family=lambda _: audience == "family"))
+    response = client.get("/stories/" + row["id"])
+    assert response.status_code == 200
+    credit = "" if credited else "Workshop artist · "
+    citation = row["story"]["figures"][0]["citation_id"]
+    link = f'<a href="/sources/{asset["source_id"]}#{citation}">'
+    assert f"<figcaption>{caption}<small>{credit}{link}" in response.text
 
 
 @pytest.mark.parametrize("audience", ["family", "public"])

@@ -419,7 +419,10 @@ class Presenter:
                 caption = figure["caption"]
                 credit = asset["portrait_attribution"]
                 # A transcribed caption may already end with the exact credit line.
-                credited = caption == credit or caption.endswith("\n" + credit)
+                credited = any(
+                    caption == line or caption.endswith("\n" + line)
+                    for line in (credit, credit + "\n", credit + "\r\n")
+                )
                 block.update(
                     caption=caption,
                     alt=figure["alt"],
