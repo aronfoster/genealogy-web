@@ -34,10 +34,16 @@ pages and direct download links for both audiences.
   that audience's output. Unknown fields and keys use positions. Diagnostics
   omit record IDs, matched text and URLs.
 * The check catches UUIDs labeled as document or attachment IDs, including
-  `attachments[0][id]`, `documents[12].id` and `type=attachment&id=…`.
-  `disposition=attachment` tells the browser how to deliver a download.
-  A separate generic `id` in that URL can pass; an explicit `attachmentId`
-  still stops publication or the redirect.
+  `attachments[0][id]` and `documents[12].id`. It also stops external archive
+  URLs like `/document/<UUID>` and `/documents/<UUID>` because the path
+  alone cannot establish the source of the identifier.
+* Within one query, `type`, `kind`, `entityType` or `resourceType` naming a
+  document or attachment pairs with a complete UUID in `id`, `uuid` or `guid`.
+  Order and intervening parameters do not matter. For example, both
+  `type=attachment&id=…` and `id=…&lang=en&type=attachment` trigger review.
+  `disposition=attachment` describes download behavior. A separate generic
+  `id` in that URL can pass; an explicit `attachmentId` still stops publication
+  or the redirect.
 * The check inspects normalized copies, including invisible formatting and
   nested HTML and URL escapes. A fourth decoding pass that still changes the
   text stops compilation. In plain citation locators, the check recognizes
