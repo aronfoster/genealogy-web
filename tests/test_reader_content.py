@@ -4,6 +4,7 @@ import hashlib
 import subprocess
 import sys
 from contextlib import contextmanager
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 from browser_scenarios.records import identifier
@@ -32,6 +33,7 @@ BLOCKED_PATHS = (
     f"doc\u00ad{UUID}",
     f"word\u200batt\u2060achment_id={UUID}",
     f"Attachment ID: {UUID}",
+    f"Attachment #{UUID}",
     f"Attachment ID: “{UUID}”",
     f"Document ID: ‘{UUID}’",
     f"Attachment ID: «{UUID}»",
@@ -64,6 +66,16 @@ BLOCKED_PATHS = (
     f"download?type=attachment&id={UUID}",
     f"download?id={UUID}&type=attachment",
     f"download?id={UUID}&type=document",
+    f"download?id={UUID}&return=/search?sort=date&type=attachment",
+    f"download?type=attachment&return=/search?sort=date&id={UUID}",
+    f"download?uuid={UUID}&return=/search%3Fsort%3Ddate&kind=document",
+    f"download/a=b&c=d?kind=document&uuid={UUID}",
+    f"download?next=https%3A%2F%2Fexample.invalid%2F%3Ftype%3Ddocument%26id%3D{UUID}",
+    f"download?type=attachment&ids={UUID},{UUID}",
+    f"download?type=attachment&ids=missing%2C{UUID}",
+    f"download?type=attachment&id={UUID}.pdf",
+    f"download?id={UUID}/view&type=document",
+    f'download?type=attachment&id={UUID}","label":"scan"',
     f"download?kind=attachment&preview=1&uuid={UUID}",
     f"download?uuid={UUID}&lang=en&entityType=document",
     f"download?resourceType=attachment&mode=raw&id={UUID}",
@@ -148,6 +160,12 @@ def test_unrelated_terms_and_identifiers():
             f"download?id={UUID}a&kind=document",
             f"download?type=attachment#section&id={UUID}",
             f"download?type=document&next=https://example.invalid/?id={UUID}",
+            f"download?id={UUID}&next=/search?type=document",
+            f"download?type=document&next=%2Fsearch%3Fx%3D1%26id%3D{UUID}",
+            f"download?id={UUID}&next=%2Fsearch%3Fx%3D1%26type%3Ddocument",
+            f"download?type=document&id=prefix{UUID}.pdf",
+            f"download?type=document&id={UUID}a.pdf",
+            f"download?type=document#id={UUID}",
             f"download?id={UUID} other?type=attachment",
             f"Attachment ID: unknown; shelf “{UUID}”",
             f"collectionIds[0]=“{UUID}”",
@@ -156,6 +174,20 @@ def test_unrelated_terms_and_identifiers():
     )
     assert not contains_tracker("https://example.org/notes%2520folder")
     assert contains_tracker("https://example.org/notes%2525252520folder")
+
+
+@pytest.mark.parametrize("type_first", [True, False])
+@pytest.mark.parametrize(
+    "destination", ["/search?sort=date", "/a?b=c?d=e", "/search%3Fsort%3Ddate"]
+)
+def test_typed_outer_query_with_return_path(type_first, destination):
+    parts = ["type=attachment", f"return={destination}", f"id={UUID}"]
+    query = "&".join(parts if type_first else reversed(parts))
+    url = f"https://example.invalid/download?{query}#page"
+    pairs = parse_qsl(urlsplit(url).query)
+    assert len(pairs) == 3 and ("type", "attachment") in pairs and ("id", UUID) in pairs
+    assert contains_tracker(url)
+    assert contains_tracker(query)
 
 
 @pytest.mark.parametrize(
@@ -378,6 +410,7 @@ def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, ca
             "type=collection&id",
             "kind=document&collectionId",
             "fileType=attachment&id",
+            "type=document&next=https://example.invalid/?id",
         ):
             target = f"https://example.invalid/download?{key}={UUID}"
             response = client.get(download)

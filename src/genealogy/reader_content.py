@@ -12,8 +12,8 @@ _RESOURCE = r"(?:linear|youtrack|issue)?(?:doc(?:ument)?s?|attachments?)"
 _ID_FIELD = r"(?:id|uuid|guid)s?"
 _UUID = r"(?:urn:uuid:)?(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})"
 # Decimal indices can occur on either side of an ID field. Other separators
-# must not cross into the next query parameter (e.g. disposition=attachment&id).
-_ID_SEPARATOR = r"(?:\[[0-9]+\]|[./][0-9]+(?=[./\[=?])|[^\w&]|_)"
+# must not join a resource to an ID field in another parameter or fragment.
+_ID_SEPARATOR = r"(?:\[[0-9]+\]|[./][0-9]+(?=[./\[=?])|[^\w&#]|_)"
 _TOKEN = re.compile(
     r"linear|youtrack"
     # Plus can stand for a space in a query. GEN still needs an explicit separator.
@@ -21,14 +21,14 @@ _TOKEN = re.compile(
     rf"|FOS[\s+]*(?:[:.]|[{_DASH}#/][\s+]*)?\d+"
     rf"|GEN[\s+]*[{_DASH}][\s+]*[1-9][0-9]*"
     rf"|{_RESOURCE}(?:{_ID_SEPARATOR}*{_ID_FIELD}(?:[\s+]+is)?)?"
-    rf"{_ID_SEPARATOR}+{_UUID}",
+    rf"(?:{_ID_SEPARATOR}|#)+{_UUID}",
     re.IGNORECASE,
 )
 _TRACKER = re.compile(rf"(?:\b|_)(?:{_TOKEN.pattern})(?:\b|_)", re.IGNORECASE)
 _TYPE_KEY = re.compile(r"(?:type|kind|(?:entity|resource)[_-]?type)", re.IGNORECASE)
 _ID_KEY = re.compile(rf"{_ID_FIELD}(?:\[[0-9]*\]|\.[0-9]+)*", re.IGNORECASE)
 _TYPE_VALUE = re.compile(rf"\W*{_RESOURCE}\W*", re.IGNORECASE)
-_ID_VALUE = re.compile(rf"\W*{_UUID}\W*", re.IGNORECASE)
+_ID_VALUE = re.compile(rf"(?:^|,)[^\w,]*{_UUID}(?:\b|_)", re.IGNORECASE)
 
 # Only recognize complete, lower-case archival clauses in plain citation locators.
 _LOCATOR = re.compile(r"\$\.citations\[\d+\]\.locator")
@@ -53,22 +53,40 @@ def _query_part(value: str) -> str:
         if decoded == value:
             break
         value = decoded
-    return value
+    value = normalize("NFKC", value)
+    return "".join(c for c in value if category(c) != "Cf") if not value.isascii() else value
 
 
-def _typed_id(text: str) -> bool:
+def _typed_id(text: str, depth: int = 0) -> bool:
     """Pair explicit resource types and complete UUIDs within one query only."""
-    if "&" not in text or "=" not in text:
+    if "&" not in text and "%" not in text:
         return False
-    # Scan pairs once, preserving duplicate keys without collecting a parameter list.
-    for query in re.finditer(r"[^?#\s<>]+", text):
+    if depth < 3 and "&" in text:
+        html = unescape(text)
+        if html != text and _typed_id(html, depth + 1):
+            return True
+    for token in re.finditer(r"[^\s<>]+", text):
+        # A return path may itself contain '?' inside an outer parameter.
+        link = token[0].partition("#")[0]
+        path, marker, query = link.partition("?")
+        if not marker or ("&" in path and re.match(r"[\w.%\[\]-]+=", path)):
+            query = link  # Bare query snippet.
+        elif depth < 3 and "%" in path and _typed_id(unquote(path), depth + 1):
+            return True
+        # Split before decoding. Escaped '&' in a nested URL stays in its value.
         has_type = has_id = False
-        for pair in re.finditer(r"(?:^|&)([^&=]+)=([^&]*)", query[0]):
-            key = _query_part(pair[1])
+        for pair in re.finditer(r"[^&]+", query):
+            name, equals, value = pair[0].partition("=")
+            nested = value if equals else name
+            if depth < 3 and "%" in nested and _typed_id(unquote(nested), depth + 1):
+                return True
+            if not equals:
+                continue
+            key = _query_part(name)
             if _TYPE_KEY.fullmatch(key):
-                has_type |= bool(_TYPE_VALUE.fullmatch(_query_part(pair[2])))
+                has_type |= bool(_TYPE_VALUE.fullmatch(_query_part(value)))
             elif _ID_KEY.fullmatch(key):
-                has_id |= bool(_ID_VALUE.fullmatch(_query_part(pair[2])))
+                has_id |= bool(_ID_VALUE.search(_query_part(value)))
             if has_type and has_id:
                 return True
     return False
@@ -79,7 +97,7 @@ def _formatted_tracker(text: str) -> bool:
     visible = "".join(c for c in text if category(c) != "Cf")
     if visible == text:
         return False
-    if _TRACKER.search(visible) or _typed_id(visible):
+    if _TRACKER.search(visible):
         return True
     # A second format character can separate the token from an adjacent word.
     if len(text) - len(visible) > 1:
@@ -97,10 +115,12 @@ def _formatted_tracker(text: str) -> bool:
 def tracker_problem(value: str) -> str | None:
     """Inspect each layer without returning any part of the input."""
     text = normalize("NFKC", value)
+    if _typed_id(text):
+        return "tracker reference"
     for _ in range(4):
         if not text.isascii():
             text = "".join("-" if category(c) == "Pd" else c for c in text)
-        if _TRACKER.search(text) or _typed_id(text):
+        if _TRACKER.search(text):
             return "tracker reference"
         # A soft hyphen may be an invisible break inside a word or its separator.
         if not text.isascii() and (
@@ -108,10 +128,7 @@ def tracker_problem(value: str) -> str | None:
             or ("\u00ad" in text and _formatted_tracker(text.replace("\u00ad", "-")))
         ):
             return "tracker reference"
-        html = unescape(text)
-        if html != text and _typed_id(html):
-            return "tracker reference"
-        decoded = normalize("NFKC", unquote(html))
+        decoded = normalize("NFKC", unquote(unescape(text)))
         if decoded == text:
             return None
         text = decoded

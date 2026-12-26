@@ -40,7 +40,14 @@ pages and direct download links for both audiences.
 * Within one query, `type`, `kind`, `entityType` or `resourceType` naming a
   document or attachment pairs with a complete UUID in `id`, `uuid` or `guid`.
   Order and intervening parameters do not matter. For example, both
-  `type=attachment&id=…` and `id=…&lang=en&type=attachment` trigger review.
+  `type=attachment&id=…` and `id=…&return=/search?sort=date&type=attachment`
+  trigger review. The query starts at the first `?` and ends before `#`.
+  A later `?` can be part of a value. The check splits parameters at `&`
+  and each pair at its first `=` before URL decoding. It checks bare query
+  snippets and encoded nested links separately. Whitespace ends a URL in text.
+* An ID value or comma-separated list item can start with a quoted or
+  unquoted UUID. A filename extension or `/view` after the UUID still
+  triggers review; a longer alphanumeric identifier does not.
   `disposition=attachment` describes download behavior. A separate generic
   `id` in that URL can pass; an explicit `attachmentId` still stops publication
   or the redirect.
