@@ -23,6 +23,7 @@ from .projection_contract import (
     validate_story_metadata,
 )
 from .publication_inputs import PublicationInputs
+from .reader_content import tracker_finding
 from .stories import eligible_story, story_references
 
 
@@ -328,6 +329,9 @@ def _compile_publication(
         output["verification"] = "metadata"
     assert_no_text_leaks(output, forbidden_ids)
     (name_policy or NamePolicy()).scan(output, forbidden_names)
+    if finding := tracker_finding(output):
+        reason, path = finding
+        raise ValueError(f"{reason} in {audience} reader output at {path}")
     return output
 
 
