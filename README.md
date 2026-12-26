@@ -369,8 +369,11 @@ updater and receiver privileges. File checks require the same owner UID for both
 commands. Prove that the receiver and hook are confined under that UID and lack
 service-control access. Require a tested restore, operator access while
 offline and a way to issue and deliver a current signed plan during an outage.
-Refresh and independently approve the `split_gateway.py` and `split_routes.py`
-digests and verify the external measurement worker with `accepted_pair`.
+For both primary and recovery, pass `accepted_pair` to `measure_reader` with
+exactly two keys: `split_gateway.py` and `split_serving.py`, each mapped to
+its independently approved SHA-256 hex digest. Verify the external measurement
+worker against the [full reviewed set](scripts/route_measurement.md), which
+also includes `split_routes.py`, `route_review.py` and `route_dependencies.py`.
 Strip inbound `X-Genealogy-*` headers at ingress. Test actual versioned asset
 URLs for both audiences on both slots. Readiness probes use the bare stylesheet
 and only prove the public database connection.
