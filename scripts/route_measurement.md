@@ -47,11 +47,16 @@ replaying the candidate before sealing. Run once for each reader generation.
 
 The independent resource probe checks only `GET /static/site.css` with no
 query string. The reader links to `/static/site.css?v=…`. Any nonempty query
-string disqualifies a request from the independent-handler exception. When
-current policy denies an unknown item for an applicable audience, the bare
-path can return 200 with the required declarations while the browser's
-versioned request returns 404 in both primary and recovery. A permitted page
-can therefore appear unstyled even when the probe passes.
+string disqualifies a request from the independent-handler exception. Under
+any active restriction for an applicable audience, including withdrawal of a
+known item, denial of an unknown item or an expired item deadline, the bare
+path can return 200 with the required declarations while the versioned URL
+returns 404 in both primary and recovery. A permitted page can therefore
+appear unstyled even when the probe passes.
+
+Before rollout, test the exact asset URLs emitted by the rendered reader,
+including versioned stylesheets and scripts, through both gateways for both
+audiences with and without active restrictions.
 
 Update the off-repository reader worker and its protected accepted check set
 together before switching to this measurement interface. Accept the matching
