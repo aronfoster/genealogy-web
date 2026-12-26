@@ -5,6 +5,7 @@ import hashlib
 import json
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,10 @@ from genealogy.importer import import_corpus
 from genealogy.model import canonical_bytes, read_records, write_record
 from genealogy.projection_contract import (
     BASELINE,
+    COLLECTIONS,
     ENHANCED,
     STORIES,
+    assertion_subjects,
     descriptor,
     digest,
     validate_output,
@@ -662,3 +665,227 @@ def test_public_story_private_subject(tmp_path, deceased):
     for change in [{"audience": "family"}, {"decision": "deny"}]:
         write_record(corpus, {**grant, **change})
         assert row["id"] not in str(outputs(tmp_path, inputs, STORIES)[0])
+
+
+class _DocumentRepository:
+    def __init__(self, document):
+        self.document = document
+        self.by_category = {
+            category: {row["id"]: row for row in document[category]} for category in COLLECTIONS
+        }
+
+    def get(self, record_id, categories):
+        for category in categories:
+            row = self.by_category[category].get(record_id)
+            if row is not None:
+                if category in ("assertions", "alternatives", "history"):
+                    return {**row, "collection": category}
+                return dict(row)
+        return None
+
+    def claims(self, ids):
+        wanted = set(ids)
+        return [
+            {**row, "collection": category}
+            for category in ("assertions", "alternatives", "history")
+            for row in self.document[category]
+            if any(ref in wanted for _, ref in assertion_subjects(row))
+        ]
+
+    def has_stories(self):
+        return any("story" in row for row in self.document["narratives"])
+
+
+class _DocumentStore:
+    def __init__(self, public_doc, family_doc):
+        self.docs = {"public": public_doc, "family": family_doc}
+
+    @contextmanager
+    def open(self, audience):
+        yield _DocumentRepository(self.docs[audience])
+
+
+def _add_family_subject(corpus, story_id, *, deceased):
+    records = [r for _, r in read_records(corpus)]
+    pid = identifier("person", 753, historical=True)
+    name_id = identifier("assertion", 754, historical=True)
+    sample_name = next(
+        r
+        for r in records
+        if r.get("assertion_type") == "person.name"
+        and r.get("subject_id") == identifier("person", 1, historical=True)
+    )
+    write_record(
+        corpus, dict(type="person", id=pid, schema_version=1, visibility="family", retired=False)
+    )
+    write_record(
+        corpus,
+        {
+            **sample_name,
+            "id": name_id,
+            "subject_id": pid,
+            "visibility": "family",
+            "value": {"raw": "Alder Fenwick", "normalized": "alder fenwick", "name_kind": "birth"},
+        },
+    )
+    if deceased:
+        death = next(r for r in records if r.get("assertion_type") == "person.death")
+        write_record(
+            corpus,
+            {
+                **death,
+                "id": identifier("assertion", 753, historical=True),
+                "subject_id": pid,
+                "visibility": "family",
+            },
+        )
+    else:
+        write_record(
+            corpus,
+            dict(
+                type="consent",
+                id=identifier("consent", 753, historical=True),
+                schema_version=1,
+                visibility="admin",
+                retired=False,
+                decision="grant",
+                audience="public",
+                recorded_at="2026-01-01",
+                method="Synthetic permission",
+                person_id=pid,
+                scope=[pid, name_id, story_id],
+            ),
+        )
+    return pid, "Alder Fenwick"
+
+
+def _story_readers(public_doc, family_doc):
+    store = _DocumentStore(public_doc, family_doc)
+    return (
+        TestClient(create_app(store=store)),
+        TestClient(create_app(store=store, authorize_family=lambda _: True)),
+    )
+
+
+@pytest.mark.parametrize("deceased", [False, True])
+def test_story_subject_label_suppressed_when_all_subjects_hidden_from_public(tmp_path, deceased):
+    inputs, row, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    private_pid, private_name = _add_family_subject(corpus, row["id"], deceased=deceased)
+    row["subjects"] = [private_pid]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, "public", corpus)
+    write_record(corpus, row)
+
+    public_doc, family_doc = outputs(tmp_path, inputs, STORIES)
+    public_client, family_client = _story_readers(public_doc, family_doc)
+    path = "/stories/" + row["id"]
+
+    for response in (public_client.get(path), family_client.get(path + "?public=1")):
+        assert response.status_code == 200
+        assert "People in this story" not in response.text
+        assert private_pid not in response.text and private_name not in response.text
+        assert "From the workshop." in response.text
+        assert "#cit_01755555-1111-7000-8000-000000000258" in response.text
+
+    family_response = family_client.get(path)
+    assert family_response.status_code == 200
+    assert (
+        f'<p>People in this story: <a href="/people/{private_pid}">{private_name}</a></p>'
+        in family_response.text
+    )
+    assert "From the workshop." in family_response.text
+
+
+@pytest.mark.parametrize("audience", ["public", "family"])
+def test_story_subject_label_suppressed_with_zero_visible_subjects_per_audience(tmp_path, audience):
+    inputs, row, _ = setup_story(tmp_path, audience)
+    corpus = tmp_path / "corpus"
+    row["subjects"] = [identifier("person", 1, historical=True)]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, audience, corpus)
+    write_record(corpus, row)
+
+    public_doc, family_doc = outputs(tmp_path, inputs, STORIES)
+    target_doc = public_doc if audience == "public" else family_doc
+    story = next(r for r in target_doc["narratives"] if r["id"] == row["id"])
+    story["subjects"] = []
+    validate_output(target_doc, audience, STORIES)
+
+    public_client, family_client = _story_readers(public_doc, family_doc)
+    client = public_client if audience == "public" else family_client
+    response = client.get("/stories/" + row["id"])
+    assert response.status_code == 200
+    assert "People in this story" not in response.text
+    assert "From the workshop." in response.text
+    assert "#cit_01755555-1111-7000-8000-000000000258" in response.text
+
+
+@pytest.mark.parametrize("deceased", [False, True])
+def test_story_subject_label_retains_partial_visible_subjects(tmp_path, deceased):
+    inputs, row, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    public_pid = identifier("person", 1, historical=True)
+    private_pid, private_name = _add_family_subject(corpus, row["id"], deceased=deceased)
+    row["subjects"] = [public_pid, private_pid]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, "public", corpus)
+    write_record(corpus, row)
+
+    public_doc, family_doc = outputs(tmp_path, inputs, STORIES)
+    public_client, family_client = _story_readers(public_doc, family_doc)
+    path = "/stories/" + row["id"]
+
+    public_response = public_client.get(path)
+    assert public_response.status_code == 200
+    assert (
+        f'<p>People in this story: <a href="/people/{public_pid}">Lark Flintsail</a></p>'
+        in public_response.text
+    )
+    assert private_pid not in public_response.text and private_name not in public_response.text
+
+    family_response = family_client.get(path)
+    assert family_response.status_code == 200
+    assert (
+        f'<p>People in this story: <a href="/people/{public_pid}">Lark Flintsail</a>, '
+        f'<a href="/people/{private_pid}">{private_name}</a></p>' in family_response.text
+    )
+
+
+@pytest.mark.parametrize("audience", ["public", "family"])
+def test_story_subject_label_retains_all_visible_subjects(tmp_path, audience):
+    inputs, row, _ = setup_story(tmp_path, audience)
+    corpus = tmp_path / "corpus"
+    first_pid = identifier("person", 1, historical=True)
+    second_pid = identifier("person", 2, historical=True)
+    row["subjects"] = [first_pid, second_pid]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, audience, corpus)
+    write_record(corpus, row)
+
+    public_doc, family_doc = outputs(tmp_path, inputs, STORIES)
+    public_client, family_client = _story_readers(public_doc, family_doc)
+    path = "/stories/" + row["id"]
+    expected = (
+        f'<p>People in this story: <a href="/people/{first_pid}">Lark Flintsail</a>, '
+        f'<a href="/people/{second_pid}">Wren Flintsail</a></p>'
+    )
+
+    public_response = public_client.get(path)
+    if audience == "public":
+        assert public_response.status_code == 200
+        assert expected in public_response.text
+    else:
+        assert public_response.status_code == 404
+
+    family_response = family_client.get(path)
+    assert family_response.status_code == 200
+    assert expected in family_response.text

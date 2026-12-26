@@ -8,7 +8,8 @@
 <a href="/stories">All stories</a>
 <h1>{{ title }}</h1>
 <p>{{ data.byline }} · {{ data.date_label }} · {{ data.edition | capitalize }}</p>
-<p>People in this story: {% for p in data.people %}<a href="{{ record_url('people', p.id) }}">{{ p.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+{%- if data.people %}
+<p>People in this story: {% for p in data.people %}<a href="{{ record_url('people', p.id) }}">{{ p.name }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
 {% macro prose(runs) -%}
 {% for run in runs %}{% if run.url %}<a href="{{ run.url }}">{{ run.text }}</a>{% else %}{{ run.text }}{% endif %}{% endfor %}
 {%- endmacro %}
