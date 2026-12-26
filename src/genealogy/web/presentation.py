@@ -7,7 +7,7 @@ from collections import Counter
 from itertools import combinations
 from urllib.parse import urlsplit
 
-from ..evidence_urls import safe_evidence_url
+from ..evidence_urls import locator_urls, safe_evidence_url
 from ..names import NAME_LABELS, select_name
 from ..stories import story_blocks
 from .card_dates import card_dates
@@ -72,18 +72,7 @@ def date_text(date: Record) -> str:
 
 def locator_segments(locator: str) -> list[Record]:
     """Replace safe URLs in place; retain every occurrence and surrounding character."""
-    matches = []
-    for match in re.finditer(r"https?://[^\s<>\"'|]+", locator):
-        url = match.group()
-        while True:
-            trimmed = url.rstrip(".,;")
-            if trimmed.endswith(")") and trimmed.count(")") > trimmed.count("("):
-                trimmed = trimmed[:-1]
-            if trimmed == url:
-                break
-            url = trimmed
-        if safe_evidence_url(url):
-            matches.append((match.start(), url, urlsplit(url).hostname))
+    matches = [(start, url, urlsplit(url).hostname) for start, url in locator_urls(locator)]
     counts = Counter(host for _, _, host in matches)
     seen: Counter[str | None] = Counter()
     result: list[Record] = []

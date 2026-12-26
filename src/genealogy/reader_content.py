@@ -5,6 +5,7 @@ from html import unescape
 from unicodedata import category, normalize
 from urllib.parse import unquote, unquote_plus
 
+from .evidence_urls import locator_urls
 from .projection_contract import COLLECTIONS
 
 _DASH = "-−_\u00ad\u2043"
@@ -31,8 +32,9 @@ _DIRECT_KEY = re.compile(rf"{_DIRECT_LABEL}{_ID_SEPARATOR}*", re.IGNORECASE)
 _TYPE_VALUE = re.compile(rf"\W*{_RESOURCE}\W*", re.IGNORECASE)
 _ID_VALUE = re.compile(rf"(?:^|,)[^\w,]*{_UUID}(?:\b|_)", re.IGNORECASE)
 # Plain labels may have spaces after commas. Stop at prose or another assignment.
+_LIST_ITEM = r"(?:urn:uuid:)?[^,;:=&?#\s<>]+"
 _LABEL_LIST = re.compile(
-    rf"(?<!\w){_DIRECT_LABEL}[ \t]*[:=][ \t]*([^,;:=&?#\s<>]+(?:,[ \t]*[^,;:=&?#\s<>]+)+)",
+    rf"(?<!\w){_DIRECT_LABEL}[ \t]*[:=][ \t]*({_LIST_ITEM}(?:,[ \t]*{_LIST_ITEM})+)",
     re.IGNORECASE,
 )
 
@@ -137,10 +139,26 @@ def _formatted_tracker(text: str) -> bool:
     return False
 
 
-def tracker_problem(value: str) -> str | None:
+def tracker_problem(value: str, *, locator: bool = False) -> str | None:
     """Inspect each layer without returning any part of the input."""
     text = normalize("NFKC", value)
-    if _query_reference(text):
+    query_text = text
+    if locator:
+        links = list(locator_urls(value))
+        for _, url in links:
+            # The prefix can contain its own '?' and hide the destination's query.
+            if problem := tracker_problem(url):
+                return problem
+        # Keep the full field scan, resetting query state between links only.
+        cursor = 0
+        for start, url in links[:-1]:
+            end = start + len(url)
+            if _query_reference(normalize("NFKC", value[cursor:end])):
+                return "tracker reference"
+            cursor = end
+        if cursor:
+            query_text = normalize("NFKC", value[cursor:])
+    if _query_reference(query_text):
         return "tracker reference"
     for _ in range(4):
         if not text.isascii():
@@ -177,9 +195,10 @@ def tracker_finding(value: object, path: str = "$") -> tuple[str, str] | None:
                 return finding
     elif isinstance(value, str):
         # Keep encoded text, URLs and every other field under the full check.
-        if _LOCATOR.fullmatch(path) and re.fullmatch(r"[\w .,;()'’–-]+", value):
+        locator = bool(_LOCATOR.fullmatch(path))
+        if locator and re.fullmatch(r"[\w .,;()'’–-]+", value):
             value = _ARCHIVAL_CLAUSE.sub(" ", value)
-        if problem := tracker_problem(value):
+        if problem := tracker_problem(value, locator=locator):
             return problem, path
     return None
 

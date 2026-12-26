@@ -33,6 +33,10 @@ pages and direct download links for both audiences.
   path. For example, `$.citations[2].locator` means the third citation in
   that audience's output. Unknown fields and keys use positions. Diagnostics
   omit record IDs, matched text and URLs.
+* The compiler checks the whole citation locator and each exact HTTPS
+  destination the reader will link. A question mark in `[Scan?](…)` or a
+  `|` after a URL cannot hide its query. Parameters from separate links
+  stay separate. The supplied locator and link order are preserved.
 * The check catches UUIDs labeled as document or attachment IDs, including
   `attachments[0][id]` and `documents[12].id`. It also stops external archive
   URLs like `/document/<UUID>` and `/documents/<UUID>` because the path
@@ -78,7 +82,8 @@ pages and direct download links for both audiences.
   download permissions. The reader checks short-lived download targets at
   request time. A displayed link can return 404 if the check blocks the
   redirect. Look for `Blocked asset redirect` and the reason in the application
-  log; the warning omits the address and asset ID.
+  log; the warning omits the address and asset ID. A split gateway can
+  independently deny an external redirect without this application warning.
 * The approved-family `POST /api/feedback` success response still includes
   an internal issue key. The receipt client validates it and displays only
   the reference. Changing this contract requires a coordinated client and

@@ -4,6 +4,7 @@ import hashlib
 import subprocess
 import sys
 from contextlib import contextmanager
+from html import escape
 from urllib.parse import parse_qsl, quote, urlsplit
 
 import pytest
@@ -15,10 +16,11 @@ from test_stories import setup_story, stage
 
 from genealogy.model import read_records, write_record
 from genealogy.projection_contract import BASELINE, STORIES
-from genealogy.publication import compile_publications
-from genealogy.reader_content import contains_tracker, tracker_finding
+from genealogy.publication import compile_publication, compile_publications
+from genealogy.reader_content import contains_tracker, tracker_finding, tracker_problem
 from genealogy.validation import CorpusValidator
 from genealogy.web.app import create_app
+from genealogy.web.presentation import locator_segments
 from genealogy.web.repository import PostgresStore
 
 UUID = "12345678-1234-4234-8234-123456789abc"
@@ -56,6 +58,7 @@ BLOCKED_PATHS = (
     f"word\u200batt\u2060achment_id={UUID}",
     f"Attachment ID: {UUID}",
     f"Attachment IDs: missing, “{UUID}”",
+    f"Attachment IDs: 123, urn:uuid:{UUID}",
     f"Attachment #{UUID}",
     f"Attachment ID: “{UUID}”",
     f"Document ID: ‘{UUID}’",
@@ -197,6 +200,7 @@ def test_unrelated_terms_and_identifiers():
             f"Attachment ID: unknown; shelf “{UUID}”",
             f"collectionIds[0]=“{UUID}”",
             f"collectionIds=123,{UUID}",
+            f"Attachment IDs: 123, collection: urn:uuid:{UUID}",
             f"disposition=attachment&ids=123,{UUID}",
             f"attachmentIds=123,{UUID}a",
             f"type=document&next=%2Fsearch%3Fx%3D1%26ids%3D123%2C{UUID}",
@@ -302,10 +306,85 @@ def test_tracker_forms(text):
         "Parish register, fos 104-105; FOS.104",
         "MS 12, fos. 12-14; FOS:104",
         "Parish register, fos 104-105; %2546OS-42",
+        "[Original GEN-42?](https://archive.invalid/folio)",
+        f'type=document&next="https://archive.invalid/folio"&id={UUID}',
+        f"https://archive.invalid/folio | Register type=document&ids=123,{UUID}",
     ],
 )
 def test_ambiguous_or_mixed_locator_still_blocks(locator):
     assert contains_tracker({"citations": [{"locator": locator}]})
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "[Original scan?]({})",
+        "{}|Register",
+        "Plate?(({}).);,",
+        "Index?'{}'",
+        'Scan?"{}"',
+        "Copy?<{}>",
+        "https://example.invalid/first|[Second?]({})|https://example.invalid/third",
+    ],
+)
+def test_each_rendered_locator_destination_is_checked(wrapper):
+    for path in (
+        f"download?type=document&id={UUID}",
+        f"download?ids=123,{UUID}&type=attachment",
+        f"download?kind=document&return=/scan?sort=date&guid={UUID}",
+        f"download?attachments[0][ids]=123,{UUID}",
+        "scan(1)?q=GEN%2D42",
+        "scan(2)?q=%2525252520",
+        f"archive?disposition=attachment&id={UUID}",
+    ):
+        target = "https://example.invalid/" + path
+        locator = wrapper.format(target)
+        segments = locator_segments(locator)
+        assert "".join(s.get("url", s.get("text")) for s in segments) == locator
+        urls = [s["url"] for s in segments if "url" in s]
+        assert target in urls
+        problems = [problem for url in urls if (problem := tracker_problem(url))]
+        expected = (problems[0], "$.citations[0].locator") if problems else None
+        assert tracker_finding({"citations": [{"locator": locator}]}) == expected
+
+
+@pytest.mark.parametrize("separator", ["|", '"', "'", "><", " ", ")\n("])
+def test_distinct_locator_links_do_not_share_parameters(separator):
+    first = "https://example.invalid/scan?type=document&lang=en"
+    second = f"https://archive.invalid/view?mode=raw&id={UUID}"
+    for a, b in ((first, second), (second, first)):
+        locator = a + separator + b
+        assert [s["url"] for s in locator_segments(locator) if "url" in s] == [a, b]
+        assert not contains_tracker({"citations": [{"locator": locator}]})
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    ["[Original scan?]({})", "{}|Register", "https://example.invalid/first|[Copy?]({})", None],
+)
+def test_blocked_citation_destinations(tmp_path, wrapper):
+    inputs, _, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    page = next(r for _, r in read_records(corpus) if r["id"] == rid("citation"))
+    for query in (f"type=document&id={UUID}", f"ids=123,{UUID}&type=attachment"):
+        target = "https://example.invalid/download?" + query
+        if wrapper:
+            page["locator"] = wrapper.format(target)
+            field = "locator"
+        else:
+            page["locations"] = [dict(kind="external_original", label="Original scan?", url=target)]
+            field = "locations[0].url"
+        write_record(corpus, page)
+        records = CorpusValidator().validate(corpus, tmp_path / "assets")
+        for audience in ("public", "family"):
+            with pytest.raises(ValueError) as error:
+                compile_publication(records, audience, inputs=inputs)
+            assert str(error.value) == (
+                f"tracker reference in {audience} reader output at $.citations[0].{field}"
+            )
+        with pytest.raises(ValueError, match="tracker reference in public reader output"):
+            compile_publications(records, inputs=inputs)
+        assert next(r for r in records if r["id"] == page["id"]) == page
 
 
 def test_diagnostics_omit_values_ids_and_untrusted_keys():
@@ -408,17 +487,7 @@ def test_archival_exceptions_require_a_citation_locator(locator):
     assert contains_tracker({"sources": [{"locator": locator}]})
 
 
-@pytest.mark.parametrize("visibility", ["public", "family"])
-@pytest.mark.parametrize("locator", (*ARCHIVAL_LOCATORS, *FOLIO_REFERENCES))
-def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, caplog):
-    inputs, _, _ = setup_story(tmp_path, "public")
-    corpus = tmp_path / "corpus"
-    page = next(r for _, r in read_records(corpus) if r["id"] == rid("citation"))
-    page.update(locator=locator, transcription="FOS-104", transcription_visibility="admin")
-    write_record(corpus, page)
-    slip = add_slip(tmp_path, f"Workshop slip {UUID}", visibility)
-    public, family = outputs(tmp_path, inputs, BASELINE)
-
+def source_store(public, family):
     class Store:
         @contextmanager
         def open(self, audience):
@@ -437,11 +506,69 @@ def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, ca
         def has_stories(self):
             return False
 
+    return Store()
+
+
+def test_independent_archive_links_preserve_wording_and_targets(tmp_path):
+    inputs, _, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    page = next(r for _, r in read_records(corpus) if r["id"] == rid("citation"))
+    first = "https://example.invalid/scan(1)?type=document&lang=en"
+    second = f"https://example.invalid/scan?mode=raw&id={UUID}"
+    original = f"https://archive.invalid/scan?disposition=attachment&id={UUID}"
+    locator = f"{first}|{second}; see [First?]({first})."
+    page.update(
+        locator=locator,
+        locations=[dict(kind="external_original", label="Supplied scan?", url=original)],
+    )
+    write_record(corpus, page)
+    public, family = outputs(tmp_path, inputs, BASELINE)
+    segments = locator_segments(locator)
+    assert [s["url"] for s in segments if "url" in s] == [first, second, first]
+    for approved, doc in ((False, public), (True, family)):
+        assert doc["citations"][0]["locator"] == locator
+        app = create_app(store=source_store(public, family), authorize_family=lambda _: approved)
+        client = TestClient(app)
+        path = "/sources/" + page["source_id"]
+        data = client.get("/api" + path).json()
+        citation = data["citations"][0]
+        assert citation["locator"] == locator and citation["segments"] == segments
+        assert citation["locations"][0]["url"] == original
+        html = client.get(path).text
+        assert (
+            f'href="{escape(original)}" target="_blank" rel="noopener noreferrer">Supplied scan?'
+            in html
+        )
+        rendered = html.split('<p class="locator">', 1)[1].split("</p>", 1)[0]
+        for index, url in enumerate((first, second, first), 1):
+            link = (
+                f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">'
+                f'example.invalid record ({index} of 3)<span class="sr-only">'
+                " (external site, opens in new tab)</span></a>"
+            )
+            assert link in rendered
+            rendered = rendered.replace(link, url, 1)
+        assert rendered == locator
+
+
+@pytest.mark.parametrize("visibility", ["public", "family"])
+@pytest.mark.parametrize("locator", (*ARCHIVAL_LOCATORS, *FOLIO_REFERENCES))
+def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, caplog):
+    inputs, _, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    page = next(r for _, r in read_records(corpus) if r["id"] == rid("citation"))
+    page.update(locator=locator, transcription="FOS-104", transcription_visibility="admin")
+    write_record(corpus, page)
+    slip = add_slip(tmp_path, f"Workshop slip {UUID}", visibility)
+    public, family = outputs(tmp_path, inputs, BASELINE)
+
     for approved in (False, True):
         visible = approved or visibility == "public"
         client = TestClient(
             create_app(
-                store=Store(), authorize_family=lambda _: approved, asset_url=lambda *_: target
+                store=source_store(public, family),
+                authorize_family=lambda _: approved,
+                asset_url=lambda *_: target,
             ),
             follow_redirects=False,
         )
