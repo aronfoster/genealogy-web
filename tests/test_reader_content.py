@@ -328,14 +328,14 @@ def test_ambiguous_or_mixed_locator_still_blocks(locator):
     ],
 )
 def test_each_rendered_locator_destination_is_checked(wrapper):
-    for path in (
-        f"download?type=document&id={UUID}",
-        f"download?ids=123,{UUID}&type=attachment",
-        f"download?kind=document&return=/scan?sort=date&guid={UUID}",
-        f"download?attachments[0][ids]=123,{UUID}",
-        "scan(1)?q=GEN%2D42",
-        "scan(2)?q=%2525252520",
-        f"archive?disposition=attachment&id={UUID}",
+    for path, reason in (
+        (f"download?type=document&id={UUID}", "tracker reference"),
+        (f"download?ids=123,{UUID}&type=attachment", "tracker reference"),
+        (f"download?kind=document&return=/scan?sort=date&guid={UUID}", "tracker reference"),
+        (f"download?attachments[0][ids]=123,{UUID}", "tracker reference"),
+        ("scan(1)?q=GEN%2D42", "tracker reference"),
+        ("scan(2)?q=%2525252520", "excessive encoding"),
+        (f"archive?disposition=attachment&id={UUID}", None),
     ):
         target = "https://example.invalid/" + path
         locator = wrapper.format(target)
@@ -343,9 +343,72 @@ def test_each_rendered_locator_destination_is_checked(wrapper):
         assert "".join(s.get("url", s.get("text")) for s in segments) == locator
         urls = [s["url"] for s in segments if "url" in s]
         assert target in urls
-        problems = [problem for url in urls if (problem := tracker_problem(url))]
-        expected = (problems[0], "$.citations[0].locator") if problems else None
+        for url in urls:
+            assert tracker_problem(url) == (reason if url == target else None)
+        expected = (reason, "$.citations[0].locator") if reason else None
         assert tracker_finding({"citations": [{"locator": locator}]}) == expected
+
+
+@pytest.mark.parametrize("scheme", ["https", "http", "HtTpS", "HTTP"])
+@pytest.mark.parametrize("wrapper", ["[Scan?]({})", "{}|Register", 'Copy?"{}"', "Plate?(({}).);,"])
+def test_pasted_links_in_reader_text(scheme, wrapper):
+    for query, blocked in (
+        (f"id={UUID}&type=attachment", True),
+        (f"type=document&id={UUID}", True),
+        (f"kind=attachment&return=/search?sort=date&uuid={UUID}", True),
+        (f"guids[0]=missing,{UUID}.pdf&resourceType=document", True),
+        (f"entityType=attachment&ids=123,{UUID}", True),
+        (f"documents[0][ids]=123,{UUID}", True),
+        (f"kind=document&collectionId={UUID}", False),
+        (f"disposition=attachment&id={UUID}", False),
+        (f"kind=document&id={UUID}a", False),
+        (f"type=attachment#id={UUID}", False),
+        (f"type=document&next=https://other.invalid/?id={UUID}", False),
+    ):
+        url = f"{scheme}://example.invalid/download?{query}"
+        text = wrapper.format(url)
+        assert (url in [s.get("url") for s in locator_segments(text)]) == (scheme == "https")
+        delimiter = "://"
+        for _ in range(3):
+            delimiter = quote(delimiter, safe="")
+            assert contains_tracker(wrapper.format(url.replace("://", delimiter, 1))) == blocked
+        for _ in range(4):
+            for value in {text, wrapper.format(url)}:
+                for group, field in (
+                    ("citations", "locator"),
+                    ("citations", "transcription"),
+                    ("sources", "title"),
+                    ("assets", "label"),
+                    ("narratives", "body"),
+                ):
+                    expected = ("tracker reference", f"$.{group}[0].{field}") if blocked else None
+                    assert tracker_finding({group: [{field: value}]}) == expected, value
+            url = quote(url, safe="")
+            text = quote(text, safe="")
+        assert tracker_problem(text) == "excessive encoding"
+
+
+def test_encoded_nested_link_does_not_supply_an_outer_id():
+    for inner, blocked in (
+        (f"https://archive.invalid/?x=1&id={UUID}", False),
+        (f"https://archive.invalid/?kind=attachment&id={UUID}", True),
+    ):
+        value = f"[Scan?](HTTP://example.invalid/?type=document&next={quote(inner, safe='')})"
+        for _ in range(3):
+            assert contains_tracker(value) == blocked
+            value = quote(value, safe="")
+
+
+@pytest.mark.parametrize("separator", ["|", '"', "'"])
+def test_encoded_paste_beside_an_unrelated_link(separator):
+    other = "https://archive.invalid/scan?type=document&lang=en"
+    for key, blocked in (("type=attachment", True), ("kind=collection", False)):
+        url = f"HTTP://example.invalid/download?{key}&id={UUID}"
+        for _ in range(3):
+            url = quote(url, safe="")
+            paste = f"[Scan?]({url})"
+            assert contains_tracker(paste + separator + other) == blocked
+            assert contains_tracker(other + separator + paste) == blocked
 
 
 @pytest.mark.parametrize("separator", ["|", '"', "'", "><", " ", ")\n("])
@@ -356,6 +419,9 @@ def test_distinct_locator_links_do_not_share_parameters(separator):
         locator = a + separator + b
         assert [s["url"] for s in locator_segments(locator) if "url" in s] == [a, b]
         assert not contains_tracker({"citations": [{"locator": locator}]})
+        mixed = locator.replace("https://example.", "HtTp://example.")
+        for text in (locator, mixed, quote(mixed, safe="")):
+            assert not contains_tracker({"citations": [{"transcription": text}]})
 
 
 @pytest.mark.parametrize(
@@ -507,6 +573,60 @@ def source_store(public, family):
             return False
 
     return Store()
+
+
+@pytest.mark.parametrize("visibility", ["public", "family", "admin"])
+@pytest.mark.parametrize(
+    "text,blocked",
+    [
+        (f"[Scan?](https://example.invalid/download?id={UUID}&type=attachment)", True),
+        (f"[Scan?](HTTP://example.invalid/download?type=document&id={UUID})", True),
+        (quote(f"[Scan?](hTtPs://example.invalid/?type=document&ids=123,{UUID})", safe=""), True),
+        (f"[Scan?](https://example.invalid/download?type=collection&id={UUID})", False),
+        (
+            f"Original? http://a.invalid/?type=document&lang=en|HTTPS://b.invalid/?x=1&id={UUID}",
+            False,
+        ),
+    ],
+)
+def test_transcription_links_obey_visibility(tmp_path, visibility, text, blocked):
+    inputs, _, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    page = next(r for _, r in read_records(corpus) if r["id"] == rid("citation"))
+    page.update(transcription=text, transcription_visibility=visibility)
+    write_record(corpus, page)
+    records = CorpusValidator().validate(corpus, tmp_path / "assets")
+    if blocked and visibility != "admin":
+        with pytest.raises(ValueError) as error:
+            compile_publications(records, inputs=inputs)
+        assert str(error.value) == (
+            f"tracker reference in {visibility} reader output at $.citations[0].transcription"
+        )
+    else:
+        compile_publications(records, inputs=inputs)
+    for audience in ("public", "family"):
+        visible = visibility in ("public", audience)
+        if visible and blocked:
+            with pytest.raises(ValueError) as error:
+                compile_publication(records, audience, inputs=inputs)
+            assert str(error.value) == (
+                f"tracker reference in {audience} reader output at $.citations[0].transcription"
+            )
+            continue
+        doc = compile_publication(records, audience, inputs=inputs)
+        assert doc["citations"][0].get("transcription") == (text if visible else None)
+        app = create_app(
+            store=source_store(doc, doc), authorize_family=lambda _: audience == "family"
+        )
+        client = TestClient(app)
+        path = "/sources/" + page["source_id"]
+        api, html = client.get("/api" + path), client.get(path)
+        assert api.status_code == html.status_code == 200
+        assert api.json()["citations"][0].get("transcription") == (text if visible else None)
+        assert (f"<blockquote>{escape(text)}</blockquote>" in html.text) == visible
+        if not visible:
+            assert UUID not in api.text and UUID not in html.text
+    assert next(r for r in records if r["id"] == page["id"]) == page
 
 
 def test_independent_archive_links_preserve_wording_and_targets(tmp_path):

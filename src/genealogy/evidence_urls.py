@@ -21,9 +21,9 @@ def safe_evidence_url(url: str) -> bool:
         return False
 
 
-def locator_urls(locator: str) -> Iterator[tuple[int, str]]:
-    """Yield the original offset and exact destination of each linked occurrence."""
-    for match in re.finditer(r"https?://[^\s<>\"'|]+", locator):
+def url_candidates(text: str, *, ignore_case: bool = False) -> Iterator[tuple[int, str]]:
+    """Locate pasted HTTP(S) addresses without deciding which ones to link."""
+    for match in re.finditer(r"https?://[^\s<>\"'|]+", text, re.I if ignore_case else 0):
         url = match.group()
         excess = url.count(")") - url.count("(")
         end = len(url)
@@ -33,6 +33,11 @@ def locator_urls(locator: str) -> Iterator[tuple[int, str]]:
             elif url[end - 1] not in ".,;":
                 break
             end -= 1
-        url = url[:end]
+        yield match.start(), url[:end]
+
+
+def locator_urls(locator: str) -> Iterator[tuple[int, str]]:
+    """Yield the original offset and exact destination of each linked occurrence."""
+    for start, url in url_candidates(locator):
         if safe_evidence_url(url):
-            yield match.start(), url
+            yield start, url

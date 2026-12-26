@@ -33,10 +33,13 @@ pages and direct download links for both audiences.
   path. For example, `$.citations[2].locator` means the third citation in
   that audience's output. Unknown fields and keys use positions. Diagnostics
   omit record IDs, matched text and URLs.
-* The compiler checks the whole citation locator and each exact HTTPS
-  destination the reader will link. A question mark in `[Scan?](…)` or a
+* The compiler checks each projected string, including pasted HTTP and HTTPS
+  addresses in plain text. It recognizes mixed-case schemes and escaped links
+  within the decoding limit below. A question mark in `[Scan?](…)` or a
   `|` after a URL cannot hide its query. Parameters from separate links
-  stay separate. The supplied locator and link order are preserved.
+  stay separate. The compiler also checks each exact HTTPS destination the
+  reader links in a citation locator. These checks preserve supplied wording
+  and link order and do not turn plain text into links.
 * The check catches UUIDs labeled as document or attachment IDs, including
   `attachments[0][id]` and `documents[12].id`. It also stops external archive
   URLs like `/document/<UUID>` and `/documents/<UUID>` because the path

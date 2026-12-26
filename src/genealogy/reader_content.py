@@ -1,11 +1,12 @@
 """Check reader output without changing it or reporting private text."""
 
 import re
+from collections.abc import Iterator
 from html import unescape
 from unicodedata import category, normalize
 from urllib.parse import unquote, unquote_plus
 
-from .evidence_urls import locator_urls
+from .evidence_urls import locator_urls, url_candidates
 from .projection_contract import COLLECTIONS
 
 _DASH = "-−_\u00ad\u2043"
@@ -91,6 +92,24 @@ def _query_pairs(query: str, depth: int) -> bool:
     return False
 
 
+def _query_inputs(text: str) -> Iterator[str]:
+    """Inspect pasted addresses even when a label contains the first '?'."""
+    for match in re.finditer(r"[^\s<>#]+", text.replace(")[", ") [")):
+        token = match[0]
+        cursor = 0
+        if "://" in token:
+            links = list(url_candidates(token, ignore_case=True))
+            for index, (start, url) in enumerate(links):
+                if url != token:
+                    yield url
+                # Keep outer query context but never pair two separate links.
+                if index + 1 < len(links):
+                    end = start + len(url)
+                    yield token[cursor:end]
+                    cursor = end
+        yield token[cursor:]
+
+
 def _query_reference(text: str, depth: int = 0) -> bool:
     if "=" not in text and "%" not in text and "&" not in text:
         return False
@@ -98,10 +117,24 @@ def _query_reference(text: str, depth: int = 0) -> bool:
         html = unescape(text)
         if html != text and _query_reference(html, depth + 1):
             return True
-    # Keep adjacent Markdown links and fragment routes independent.
-    for token in re.finditer(r"[^\s<>#]+", text.replace(")[", ") [")):
+    for token in _query_inputs(text):
         # A return path may itself contain '?' inside an outer parameter.
-        link = token[0].lstrip("('\"“‘«")
+        link = token.lstrip("('\"“‘«")
+        # A pasted address can have an escaped scheme or query marker while
+        # its assignments remain literal. Never decode across a value boundary.
+        if depth < 3 and "%" in link:
+            prefix, equals, rest = link.partition("=")
+            for layer in range(depth + 1, 4):
+                decoded = unquote(prefix)
+                if decoded == prefix:
+                    break
+                if not equals or any(decoded.count(m) > prefix.count(m) for m in ("://", "?")):
+                    if _query_reference(decoded + equals + rest, layer):
+                        return True
+                    break
+                prefix = decoded
+            if not equals:
+                continue
         path, marker, query = link.partition("?")
         if not marker or ("&" in path and re.match(r"[\w.%\[\]-]+=", path)):
             query = link  # Bare query snippet.
@@ -139,26 +172,9 @@ def _formatted_tracker(text: str) -> bool:
     return False
 
 
-def tracker_problem(value: str, *, locator: bool = False) -> str | None:
-    """Inspect each layer without returning any part of the input."""
+def _string_problem(value: str) -> str | None:
     text = normalize("NFKC", value)
-    query_text = text
-    if locator:
-        links = list(locator_urls(value))
-        for _, url in links:
-            # The prefix can contain its own '?' and hide the destination's query.
-            if problem := tracker_problem(url):
-                return problem
-        # Keep the full field scan, resetting query state between links only.
-        cursor = 0
-        for start, url in links[:-1]:
-            end = start + len(url)
-            if _query_reference(normalize("NFKC", value[cursor:end])):
-                return "tracker reference"
-            cursor = end
-        if cursor:
-            query_text = normalize("NFKC", value[cursor:])
-    if _query_reference(query_text):
+    if _query_reference(text):
         return "tracker reference"
     for _ in range(4):
         if not text.isascii():
@@ -180,6 +196,14 @@ def tracker_problem(value: str, *, locator: bool = False) -> str | None:
     return "excessive encoding"
 
 
+def tracker_problem(value: str) -> str | None:
+    """Apply the same full check to each exact reader destination and the field."""
+    for _, url in locator_urls(value):
+        if url != value and (problem := _string_problem(url)):
+            return problem
+    return _string_problem(value)
+
+
 def tracker_finding(value: object, path: str = "$") -> tuple[str, str] | None:
     """Locate the first problem using zero-based projection positions, never IDs."""
     if isinstance(value, dict):
@@ -195,10 +219,9 @@ def tracker_finding(value: object, path: str = "$") -> tuple[str, str] | None:
                 return finding
     elif isinstance(value, str):
         # Keep encoded text, URLs and every other field under the full check.
-        locator = bool(_LOCATOR.fullmatch(path))
-        if locator and re.fullmatch(r"[\w .,;()'’–-]+", value):
+        if _LOCATOR.fullmatch(path) and re.fullmatch(r"[\w .,;()'’–-]+", value):
             value = _ARCHIVAL_CLAUSE.sub(" ", value)
-        if problem := tracker_problem(value, locator=locator):
+        if problem := tracker_problem(value):
             return problem, path
     return None
 
