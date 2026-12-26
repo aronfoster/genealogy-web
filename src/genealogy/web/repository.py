@@ -17,6 +17,7 @@ PEOPLE_SCOPES = {
     "tree": ["tree"],
     "tree_possible": ["tree", "possible"],
     "possible": ["possible"],
+    "other": ["other"],
     "all": [],
 }
 
@@ -55,13 +56,19 @@ class Repository:
     def people_page(
         self, query: str, offset: int, scope: str, sort: str
     ) -> tuple[list[Record], int]:
+        rows, counts = self.people_with_counts(query, offset, scope, sort)
+        return rows, counts[scope]
+
+    def people_with_counts(
+        self, query: str, offset: int, scope: str, sort: str
+    ) -> tuple[list[Record], dict[str, int]]:
         # Every token must match authorized names/record names, dates or places.
         # No source prose, relationship text, private counts, or raw corpus query.
         field, _, direction = sort.partition("_")
         if field not in {"birth", "death", "name"} or direction not in {"asc", "desc"}:
             raise ValueError("Invalid people sort")
         order = "DESC" if direction == "desc" else "ASC"
-        params: tuple[Any, ...] = (scope, PEOPLE_SCOPES[scope], query.split())
+        params: tuple[Any, ...] = (query.split(), scope, PEOPLE_SCOPES[scope])
         years = ""
         ordering = f"name {order}, id"
         if field != "name":
@@ -108,17 +115,20 @@ class Repository:
               LEFT JOIN {ns}.entity e ON e.document->>'subject_id'=s.subject_id
                 AND e.category IN ('assertions','alternatives')
               GROUP BY s.person_id
-            ), matches AS (
+            ), searched AS (
               SELECT p.id, p.document,
                      lower(coalesce(display.document->'value'->>'raw','Name not yet established')) AS name
               FROM people p JOIN searchable s USING(id)
               LEFT JOIN {ns}.assertion display
                 ON display.id=p.document->>'display_name_assertion_id'
-              WHERE (%s = 'all' OR p.document->>'family_scope' = ANY(%s::text[]))
-                AND NOT EXISTS (SELECT 1 FROM unnest(%s::text[]) token
+              WHERE NOT EXISTS (SELECT 1 FROM unnest(%s::text[]) token
                                 WHERE strpos(lower(s.words),lower(token))=0)
+            ), matches AS (
+              SELECT * FROM searched
+              WHERE %s = 'all' OR document->>'family_scope' = ANY(%s::text[])
             ) SELECT jsonb_build_object(
-              'total', (SELECT count(*) FROM matches),
+              'groups', ARRAY(SELECT jsonb_build_array(document->>'family_scope', count(*))
+                              FROM searched GROUP BY document->>'family_scope'),
               'people', ARRAY(SELECT document FROM matches"""
             + years
             + " ORDER BY "
@@ -126,7 +136,16 @@ class Repository:
             + " LIMIT 26 OFFSET %s))",
             (*params, offset),
         )[0]
-        return page["people"], page["total"]
+        groups = dict(page["groups"])
+        # Combined scopes overlap. Count each matching person once, even for
+        # legacy projections where only All people includes unclassified rows.
+        counts = {
+            key: sum(groups.get(value, 0) for value in values)
+            if key != "all"
+            else sum(groups.values())
+            for key, values in PEOPLE_SCOPES.items()
+        }
+        return page["people"], counts
 
     def sources(self, query: str, kind: str, offset: int, sort: str = "title_asc") -> list[Record]:
         if sort not in {"title_asc", "title_desc"}:

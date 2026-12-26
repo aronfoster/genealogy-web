@@ -48,6 +48,10 @@ export async function checkPeopleFilters(
     );
     await ready();
     await count(0);
+    assert.equal(
+      await page.locator('#scope option[value="other"]').textContent(),
+      "Other people in records (1)",
+    );
     await page.locator("#q").press("Tab");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Tab");
@@ -65,6 +69,10 @@ export async function checkPeopleFilters(
     await page.waitForURL(base + combined);
     await ready();
     await count(25);
+    assert.equal(
+      await page.locator('#scope option[value="possible"]').textContent(),
+      `Possible connections only (${candidates})`,
+    );
     assert.equal(
       await page.locator(".cards .badge.alternatives").count(),
       candidates,
@@ -236,6 +244,11 @@ export async function checkPeopleFilters(
   );
   assert(Math.abs((await page.evaluate(() => window.scrollY)) - scroll) <= 2);
   await manualListingOnly(page);
+  // A publication restart should refresh counts but leave draft choices alone.
+  await page.locator("#scope").selectOption("other");
+  const other = page.locator('#scope option[value="other"]');
+  const label = await other.textContent();
+  await other.evaluate((option) => (option.textContent = "Stale count"));
   await page.route("**/people?*offset=*", async (route) => {
     assert.equal(
       new URL(route.request().url()).searchParams.get("scope"),
@@ -263,6 +276,8 @@ export async function checkPeopleFilters(
   assert.equal(new URL(page.url()).searchParams.get("scope"), "tree_possible");
   assert.equal(new URL(page.url()).searchParams.get("sort"), "death_desc");
   assert.equal(new URL(page.url()).searchParams.has("offset"), false);
+  assert.equal(await other.textContent(), label);
+  assert.equal(await page.locator("#scope").inputValue(), "other");
   await count(25);
   await page.unroute("**/people?*offset=*");
 
@@ -292,6 +307,15 @@ export async function checkPeopleFilters(
       await plain.locator(".cards h3 a").allTextContents(),
       orderedNames.slice(0, 25),
     );
+    await plain.locator("#scope").selectOption("other");
+    await plain.locator("#q").fill(expected.otherQuery);
+    await plain.locator('form[role="search"] button').click();
+    await plain.waitForURL((url) => url.searchParams.get("scope") === "other");
+    assert.equal(await plain.locator(".cards article").count(), 1);
+    await plain.getByRole("link", { name: "Clear search" }).click();
+    await plain.waitForURL((url) => !url.searchParams.has("q"));
+    assert.equal(await plain.locator("#scope").inputValue(), "other");
+    assert.equal(await plain.locator("#sort").inputValue(), "name_desc");
   } finally {
     await plain.close();
   }

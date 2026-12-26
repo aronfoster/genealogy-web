@@ -27,9 +27,18 @@ using invented examples.
 
 Home, `/people` and `/api/people` start with the established family tree, including
 spouses and adopted children. Use `scope=tree_possible` to include people with a
-possible connection, `possible` for those people alone, or `all` to include other
-people in records. Possible connections are marked on cards. Changing the scope
+possible connection, `possible` for those people alone, `other` for people
+classified as other people in records, or `all` for everyone visible. Other
+does not establish that someone was unrelated. Possible connections are marked
+on cards. Changing the scope
 does not establish a relationship or change the underlying tree.
+
+People API `scopes` entries give `value`, `label` and `count` for every choice,
+including zero matches. Each count applies the submitted search before paging,
+independently of the selected scope, in the current audience. Scopes overlap:
+use the `all` count for the number of distinct matches. Only the explicit
+`other` classification matches `scope=other`. Source `kinds` likewise count
+title matches before type selection and retain the selected type at zero.
 
 People support `sort=name_asc` (default), `name_desc`, `birth_asc`, `birth_desc`,
 `death_asc` and `death_desc`. Year sorting uses the person's own accepted,
