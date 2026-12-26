@@ -117,6 +117,8 @@ def eligible_story(
 
 def story_status(records: list[Record], document: Record) -> dict[str, str]:
     """Private operator diagnostics for exactly the compiled audience and snapshot."""
+    if document.get("verification") == "metadata":
+        raise ValueError("metadata review cannot establish publication status")
     audience = document["audience"]
     indexed = {r["id"]: r for r in records}
     published = {r["id"] for r in document["narratives"]}
