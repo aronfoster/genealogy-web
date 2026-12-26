@@ -16,7 +16,7 @@
 {% for b in data.blocks %}
 {% if b.kind == 'figure' %}
 <figure>{% if b.url %}<img loading="lazy" src="{{ b.url }}" alt="{{ b.alt }}">{% endif %}
-<figcaption>{{ b.caption }} <small>{{ b.credit }} · <a href="{{ b.page.url }}">{{ b.page.text }}</a></small></figcaption></figure>
+<figcaption>{{ b.caption }}<small>{% if b.credit %}{{ b.credit }} · {% endif %}<a href="{{ b.page.url }}">{{ b.page.text }}</a></small></figcaption></figure>
 {% elif b.kind == 'heading' %}<h2>{{ prose(b.runs) }}</h2>
 {% elif b.kind == 'quote' %}<blockquote>{{ prose(b.runs) }}</blockquote>
 {% else %}<p>{{ prose(b.runs) }}</p>{% endif %}

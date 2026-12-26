@@ -416,10 +416,17 @@ class Presenter:
                     or not asset["bytes_available"]
                 ):
                     raise ProjectionInvariantError
+                caption = figure["caption"]
+                credit = asset["portrait_attribution"]
+                # A transcribed caption may already end with the exact credit line.
+                credited = any(
+                    caption == line or caption.endswith("\n" + line)
+                    for line in (credit, credit + "\n", credit + "\r\n")
+                )
                 block.update(
-                    caption=figure["caption"],
+                    caption=caption,
                     alt=figure["alt"],
-                    credit=asset["portrait_attribution"],
+                    credit=None if credited else credit,
                     page=page_link(figure["citation_id"]),
                     url=record_url("portraits/" + audience, aid) if images_enabled else None,
                 )
