@@ -1,5 +1,8 @@
 """Use independently cited invented material for same-audience controls."""
 
+import hashlib
+from pathlib import Path
+
 import pytest
 from browser_scenarios.records import identifier
 from route_dependencies import dependencies
@@ -11,6 +14,14 @@ from genealogy.model import read_records, write_record
 
 def rid(kind, n):
     return identifier(kind, n, historical=True)
+
+
+def fixture_pair():
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    return {
+        name: hashlib.sha256((scripts / name).read_bytes()).hexdigest()
+        for name in ("split_gateway.py", "split_serving.py")
+    }
 
 
 def independent_story(root, audience):
@@ -337,7 +348,7 @@ def test_installed_measurement(tmp_path, database, monkeypatch, hidden):
         )
         apps = {a: (app, {}) for a in docs}
 
-        def measure(links, wrong=False):
+        def measure(links, wrong=False, pair=None):
             review = prepare(
                 generation,
                 "public",
@@ -356,10 +367,25 @@ def test_installed_measurement(tmp_path, database, monkeypatch, hidden):
             approvals = {"public": "0" * 64 if wrong else review["binding"]}
             return asyncio.run(
                 split_routes.measure_reader(
-                    apps, tokens, docs, inventory, pin, accepted_reviews=approvals
+                    apps,
+                    tokens,
+                    docs,
+                    inventory,
+                    pin,
+                    accepted_reviews=approvals,
+                    accepted_pair=fixture_pair() if pair is None else pair,
                 )
             )
 
+        for name in fixture_pair():
+            with pytest.raises(ValueError, match="serving pair"):
+                measure((), pair=fixture_pair() | {name: "0" * 64})
+        for name in ("Policy", "RouteResult", "eligible"):
+            with monkeypatch.context() as m:
+                # Simulate a stale imported helper despite matching files on disk.
+                m.setattr(split_routes.split_gateway, name, object())
+                with pytest.raises(ValueError, match="serving pair"):
+                    measure(())
         with pytest.raises(ValueError, match="unapproved"):
             measure((), wrong=True)
         exact = measure(())

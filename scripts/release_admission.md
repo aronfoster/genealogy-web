@@ -167,12 +167,14 @@ and closing the write side. The service must authenticate its client,
 resolve pinned definitions and exact checkouts, and return one strict JSON
 object followed by EOF (up to 4 MiB).
 
-The 120-second client timeout is not a total deadline. It applies separately
-to connecting, to sending the request and to each wait for response data.
-A response that keeps arriving slowly can take longer, and every request
-starts new waits. The service must therefore bound its own total time per
-request, start its response within 120 seconds, then send it and close
-without delay. The adapter does not enforce a total limit.
+The client shares a 120-second monotonic deadline across a qualification,
+including both repositories and all current lookups. Connect, send and each
+receive use the remaining time. Slow responses cannot reset it. Wrap the
+controller's entire guarded validation in `release_qualification.runner_budget()`
+to share that deadline across authorization and the sources recheck.
+Elapsed non-socket work counts against the budget, but the client cannot
+interrupt Git, GitHub calls or remote work. The service must enforce its own
+execution limit and close promptly. Bound other subprocesses independently.
 
 If a wait times out, the proposal stops. Confirm the runner has
 finished, then repeat the proposal with the same inputs so the runner can
@@ -214,6 +216,38 @@ qualification object. Even adding an unrelated review requires checks bound
 to the new digest. Defer routine register edits between proposal and issuance.
 Apply revocations immediately. Older approvals containing only the enrollment hash fail.
 Preserve immutable sealed records. No seal or enrollment is created here.
+
+### Disposable reservation rehearsal
+
+`scripts/release_rehearsal.py` is a single-slot reference for synthetic
+tests only. Keep it outside the installed tool manifest. From a disposable
+checkout with the locked dev dependencies, run:
+
+```sh
+.venv/bin/pytest -q tests/test_release_integration.py -k 'guarded_rehearsal or runner_deadline'
+```
+
+The fixture seeds an isolated Unix socket reader with synthetic receipts.
+All queue, publish and invalidate transitions use `update` on one local
+SQLite index for both sources. `BEGIN IMMEDIATE` excludes competing writers
+while independent `current` connections read committed state. On contention
+stop and retry the complete operation; never discard an invalidation or fall
+back to cached success. An invalidated attempt cannot be republished.
+
+The controller takes the index writer reservation first, then opens its
+separate private ledger. Initial and reserved attempts authorize and recheck
+sources on one fresh adapter instance. A failed authorization stops there.
+The index stays locked through the synchronous ledger commit and synthetic
+seal. Interrupting seal creation leaves a reservation. Retry with the exact
+same approval: an unsealed slot repeats validation using current reads only;
+a sealed slot returns the stored bytes without calling admission or sealing
+again. A different envelope stops. Never reset a slot to recover a failure.
+
+This assumes trusted local storage and cooperating writers. Do not give the
+runner ledger access. The fixture supplies no production service, key,
+delivery path, crash recovery for external signing effects or isolation
+boundary. The installed controller and executor still need independent
+verification below. Keep issuance disabled.
 
 ## Recording and verifying a change
 

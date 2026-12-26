@@ -256,7 +256,7 @@ class CorpusValidator:
                 else:
                     self.unverified_assets.append(r["id"])
             elif kind == "consent":
-                if r["visibility"] not in {"admin", "withheld"}:
+                if VISIBILITY_RANK[r["visibility"]] >= VISIBILITY_RANK["family"]:
                     fail("privacy.governance", r)
                 if not r.get("person_id") and not r.get("informant_source_id"):
                     fail("consent.subject_required", r)

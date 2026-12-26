@@ -720,7 +720,7 @@ section {
 .family-story p,
 .family-story blockquote,
 .family-story figcaption {
-  white-space: pre-line;
+  white-space: pre-wrap;
 }
 .family-story figure {
   margin: 2rem 0;

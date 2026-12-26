@@ -3,12 +3,15 @@
 import copy
 import hashlib
 import json
+import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from browser_scenarios.records import identifier
+from markupsafe import escape
 from starlette.testclient import TestClient
 from test_projection_contract import TARGET, outputs, png, samples
 
@@ -16,8 +19,10 @@ from genealogy.importer import import_corpus
 from genealogy.model import canonical_bytes, read_records, write_record
 from genealogy.projection_contract import (
     BASELINE,
+    COLLECTIONS,
     ENHANCED,
     STORIES,
+    assertion_subjects,
     descriptor,
     digest,
     validate_output,
@@ -80,6 +85,67 @@ def stage(tmp_path, inputs, admin, profile, *, expected_counts=None):
     return docs
 
 
+def assert_image_denied(client, url):
+    for response in (
+        client.get(url),
+        client.head(url),
+        client.get(url, headers={"Range": "bytes=0-3"}),
+    ):
+        assert response.status_code == 404
+        assert "content-range" not in response.headers
+        assert "image/png" not in response.headers["content-type"]
+        assert "private" in response.headers["cache-control"]
+        assert "no-store" in response.headers["cache-control"]
+        assert response.headers["vary"] == "Cookie, Authorization"
+
+
+@pytest.mark.parametrize("audience", ["family", "public"])
+@pytest.mark.parametrize(
+    "caption, credited",
+    [
+        ("A view\nWorkshop artist", True),
+        ("Workshop artist\n", True),
+        ("A view\nWorkshop artist\n", True),
+        ("A view\r\nWorkshop artist\r\n", True),
+        ("A view\nWorkshop artist\n\n", False),
+        ("A view\nWorkshop artist\r\n\r\n", False),
+        ("A view\nWorkshop artist \r\n", False),
+        ("A view by Workshop artist\n", False),
+        ("A view\nWorkshop artist\r", False),
+    ],
+)
+def test_story_caption_credit(tmp_path, audience, caption, credited):
+    inputs, row, asset = setup_story(tmp_path, audience)
+    row["story"]["figures"][0]["caption"] = caption
+    approve(row, audience, tmp_path / "corpus")
+    write_record(tmp_path / "corpus", row)
+    docs = {doc["audience"]: doc for doc in outputs(tmp_path, inputs, STORIES)}
+
+    class Store:
+        @contextmanager
+        def open(self, selected):
+            assert selected == audience
+            yield self
+
+        def get(self, rid, categories):
+            return next((r for c in categories for r in docs[audience][c] if r["id"] == rid), None)
+
+        def claims(self, ids):
+            return [
+                dict(r, collection="assertions")
+                for r in docs[audience]["assertions"]
+                if r["subject_id"] in ids
+            ]
+
+    client = TestClient(create_app(store=Store(), authorize_family=lambda _: audience == "family"))
+    response = client.get("/stories/" + row["id"])
+    assert response.status_code == 200
+    credit = "" if credited else "Workshop artist · "
+    citation = row["story"]["figures"][0]["citation_id"]
+    link = f'<a href="/sources/{asset["source_id"]}#{citation}">'
+    assert f"<figcaption>{caption}<small>{credit}{link}" in response.text
+
+
 @pytest.mark.parametrize("audience", ["family", "public"])
 def test_story_database_reader(tmp_path, database, audience):
     inputs, row, asset = setup_story(tmp_path, audience)
@@ -137,8 +203,20 @@ def test_story_database_reader(tmp_path, database, audience):
         session["approved"] = signed_in
         visible = signed_in or audience == "public"
         story = client.get(path)
+        if not signed_in:
+            assert_image_denied(client, "/portraits/family/" + asset["id"])
+        if audience == "family":
+            assert_image_denied(client, "/portraits/public/" + asset["id"])
         assert story.status_code == (200 if visible else 404)
-        assert (row["title"] in client.get("/stories").text) is visible
+        catalogue = client.get("/stories")
+        assert (row["title"] in catalogue.text) is visible
+        for response in (story, catalogue):
+            assert "private" in response.headers["cache-control"]
+            assert "no-store" in response.headers["cache-control"]
+            assert response.headers["vary"] == "Cookie, Authorization"
+        if not visible:
+            assert row["title"] not in story.text
+            assert asset["id"] not in story.text
         assert ('href="/stories"' in client.get("/about").text) is visible
         assert ('href="/stories"' in client.get("/access").text) is (audience == "public")
         assert '<nav aria-label="Main">' not in client.get("/missing").text
@@ -151,14 +229,10 @@ def test_story_database_reader(tmp_path, database, audience):
         assert client.get("/assets/" + asset["id"]).status_code == 404
         assert client.get("/assets/" + original_id, follow_redirects=False).status_code == 404
         assert original_id not in client.get("/api/sources/" + asset["source_id"]).text
-        assert (
-            story.headers["vary"] == "Cookie, Authorization"
-            and "noindex" in story.headers["x-robots-tag"]
-        )
+        assert "noindex" in story.headers["x-robots-tag"]
         for subject in row["subjects"]:
             assert (path in client.get("/people/" + subject).text) is visible
             assert "We lifted" not in client.get("/api/people/" + subject).text
-        assert "no-store" in story.headers["cache-control"]
         if visible:
             assert "&lt;i&gt;water&lt;/i&gt;" in story.text and 'src="https://' not in story.text
             assert "<h2>From the workshop letter</h2>" in story.text
@@ -175,6 +249,10 @@ def test_story_database_reader(tmp_path, database, audience):
             assert image in story.text and response.content == png()
             assert "no-store" in response.headers["cache-control"]
             assert response.headers["vary"] == "Cookie, Authorization"
+            partial = client.get(image, headers={"Range": "bytes=0-3"})
+            assert partial.status_code == 206 and partial.content == png()[:4]
+            assert partial.headers["cache-control"] == response.headers["cache-control"]
+            assert partial.headers["vary"] == response.headers["vary"]
     session["approved"] = True
     assert client.get(path + "?public=1").status_code == (200 if audience == "public" else 404)
     second = copy.deepcopy(row)
@@ -193,8 +271,8 @@ def test_story_database_reader(tmp_path, database, audience):
     stage(tmp_path, inputs, admin, STORIES)
     assert client.get(path).status_code == 404 and row["title"] not in client.get("/stories").text
     assert row["title"] not in client.get("/api/people/" + row["subjects"][0]).text
-    assert client.get(image).status_code == client.head(image).status_code == 404
-    assert client.get(image, headers={"Range": "bytes=0-3"}).status_code == 404
+    assert_image_denied(client, image)
+    assert_image_denied(client, "/portraits/public/" + asset["id"])
     assert client.get(image + "/thumbnail").status_code == 404
     source = client.get("/api/sources/" + asset["source_id"])
     assert source.status_code == 200 and asset["id"] not in source.text
@@ -523,11 +601,60 @@ def test_private_review_and_status_commands(tmp_path, database):
     )
 
 
+@pytest.mark.skipif(not os.getenv("STORY_CHROME"), reason="set STORY_CHROME to a Chrome executable")
+def test_long_story_layout(tmp_path, database):
+    from playwright.sync_api import sync_playwright
+
+    inputs, row, asset = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    blob = png(size=960)
+    checksum = hashlib.sha256(blob).hexdigest()
+    (tmp_path / "assets" / checksum).write_bytes(blob)
+    asset.update(sha256=checksum, storage_key=checksum, byte_size=len(blob))
+    write_record(corpus, asset)
+    figure = row["story"]["figures"][0]
+    figure["caption"] = "Proof    one\n" + "Mill" * 45
+    row["body"] = "The water rose along the bank.\n\n" * 60 + row["body"]
+    approve(row, "public", corpus)
+    write_record(corpus, row)
+    admin, dsns = database
+    stage(tmp_path, inputs, admin, STORIES)
+    app = create_app(store=PostgresStore(*dsns), portrait_root=tmp_path / "assets")
+    with TestClient(app) as client, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ["STORY_CHROME"])
+        page = browser.new_page()
+
+        def serve(route):
+            response = client.get(route.request.url)
+            route.fulfill(
+                status=response.status_code, headers=response.headers, body=response.content
+            )
+
+        page.route("**/*", serve)
+        for width in (1280, 320):
+            page.set_viewport_size({"width": width, "height": 740})
+            page.goto("http://testserver/stories/" + row["id"])
+            image = page.locator("figure img")
+            image.scroll_into_view_if_needed()
+            image.evaluate("img => img.decode()")
+            assert image.get_attribute("alt") == figure["alt"]
+            assert image.evaluate("img => img.naturalWidth === 960 && img.width === img.height")
+            assert image.bounding_box()["width"] <= width
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            caption = page.locator("figcaption")
+            assert caption.inner_text().startswith(figure["caption"] + "\nWorkshop artist · ")
+            caption.locator("a").click()
+            assert page.locator(".citation:target").get_attribute("id") == figure["citation_id"]
+        browser.close()
+
+
 def test_album_letter_and_catalogue_pagination(tmp_path, database):
     inputs, _, asset = setup_story(tmp_path, "family")
     corpus = tmp_path / "corpus"
     row = json.loads(EXAMPLE.with_name("album-letter.json").read_text())
     figures = row["story"]["figures"]
+    figures[2]["alt"] = 'A sign reading "Open" & a wheel'
+    figures[2]["caption"] += "\nNotice compositor"
     first_page = json.loads(
         (corpus / "citation" / (figures[0]["citation_id"] + ".json")).read_text()
     )
@@ -596,6 +723,21 @@ def test_album_letter_and_catalogue_pagination(tmp_path, database):
     html = client.get("/stories/" + row["id"]).text
     positions = [html.index("/portraits/family/" + f["asset_id"]) for f in figures]
     assert positions == sorted(positions)
+    source = "/sources/" + asset["source_id"]
+    source_html = client.get(source).text
+    credits = ["Workshop artist", "Mill printer", "Notice compositor", "Inset photographer"]
+    for fragment, figure, credit in zip(html.split("<figure>")[1:], figures, credits, strict=True):
+        markup = fragment.split("</figure>")[0]
+        assert f'alt="{escape(figure["alt"])}"' in markup
+        target = figure["citation_id"]
+        assert f'id="{target}"' in source_html
+        assert markup.count(credit) == 1
+        assert (
+            markup.index("<figcaption>")
+            <= markup.index(credit)
+            < markup.index(f'href="{source}#{target}"')
+        )
+        assert "<figcaption>" + figure["caption"] in markup
     assert html.count("Both photographs by the mill printer.") == 1
     assert positions[1] < html.index("Both photographs by the mill printer.") < positions[2]
     assert "Notice compositor" in html and "Inset photographer" in html
@@ -662,3 +804,227 @@ def test_public_story_private_subject(tmp_path, deceased):
     for change in [{"audience": "family"}, {"decision": "deny"}]:
         write_record(corpus, {**grant, **change})
         assert row["id"] not in str(outputs(tmp_path, inputs, STORIES)[0])
+
+
+class _DocumentRepository:
+    def __init__(self, document):
+        self.document = document
+        self.by_category = {
+            category: {row["id"]: row for row in document[category]} for category in COLLECTIONS
+        }
+
+    def get(self, record_id, categories):
+        for category in categories:
+            row = self.by_category[category].get(record_id)
+            if row is not None:
+                if category in ("assertions", "alternatives", "history"):
+                    return {**row, "collection": category}
+                return dict(row)
+        return None
+
+    def claims(self, ids):
+        wanted = set(ids)
+        return [
+            {**row, "collection": category}
+            for category in ("assertions", "alternatives", "history")
+            for row in self.document[category]
+            if any(ref in wanted for _, ref in assertion_subjects(row))
+        ]
+
+    def has_stories(self):
+        return any("story" in row for row in self.document["narratives"])
+
+
+class _DocumentStore:
+    def __init__(self, public_doc, family_doc):
+        self.docs = {"public": public_doc, "family": family_doc}
+
+    @contextmanager
+    def open(self, audience):
+        yield _DocumentRepository(self.docs[audience])
+
+
+def _add_family_subject(corpus, story_id, *, deceased):
+    records = [r for _, r in read_records(corpus)]
+    pid = identifier("person", 753, historical=True)
+    name_id = identifier("assertion", 754, historical=True)
+    sample_name = next(
+        r
+        for r in records
+        if r.get("assertion_type") == "person.name"
+        and r.get("subject_id") == identifier("person", 1, historical=True)
+    )
+    write_record(
+        corpus, dict(type="person", id=pid, schema_version=1, visibility="family", retired=False)
+    )
+    write_record(
+        corpus,
+        {
+            **sample_name,
+            "id": name_id,
+            "subject_id": pid,
+            "visibility": "family",
+            "value": {"raw": "Alder Fenwick", "normalized": "alder fenwick", "name_kind": "birth"},
+        },
+    )
+    if deceased:
+        death = next(r for r in records if r.get("assertion_type") == "person.death")
+        write_record(
+            corpus,
+            {
+                **death,
+                "id": identifier("assertion", 753, historical=True),
+                "subject_id": pid,
+                "visibility": "family",
+            },
+        )
+    else:
+        write_record(
+            corpus,
+            dict(
+                type="consent",
+                id=identifier("consent", 753, historical=True),
+                schema_version=1,
+                visibility="admin",
+                retired=False,
+                decision="grant",
+                audience="public",
+                recorded_at="2026-01-01",
+                method="Synthetic permission",
+                person_id=pid,
+                scope=[pid, name_id, story_id],
+            ),
+        )
+    return pid, "Alder Fenwick"
+
+
+def _story_readers(public_doc, family_doc):
+    store = _DocumentStore(public_doc, family_doc)
+    return (
+        TestClient(create_app(store=store)),
+        TestClient(create_app(store=store, authorize_family=lambda _: True)),
+    )
+
+
+@pytest.mark.parametrize("deceased", [False, True])
+def test_story_subject_label_suppressed_when_all_subjects_hidden_from_public(tmp_path, deceased):
+    inputs, row, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    private_pid, private_name = _add_family_subject(corpus, row["id"], deceased=deceased)
+    row["subjects"] = [private_pid]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, "public", corpus)
+    write_record(corpus, row)
+
+    public_doc, family_doc = outputs(tmp_path, inputs, STORIES)
+    public_client, family_client = _story_readers(public_doc, family_doc)
+    path = "/stories/" + row["id"]
+
+    for response in (public_client.get(path), family_client.get(path + "?public=1")):
+        assert response.status_code == 200
+        assert "People in this story" not in response.text
+        assert private_pid not in response.text and private_name not in response.text
+        assert "From the workshop." in response.text
+        assert "#cit_01755555-1111-7000-8000-000000000258" in response.text
+
+    family_response = family_client.get(path)
+    assert family_response.status_code == 200
+    assert (
+        f'<p>People in this story: <a href="/people/{private_pid}">{private_name}</a></p>'
+        in family_response.text
+    )
+    assert "From the workshop." in family_response.text
+
+
+@pytest.mark.parametrize("audience", ["public", "family"])
+def test_story_subject_label_suppressed_with_zero_visible_subjects_per_audience(tmp_path, audience):
+    inputs, row, _ = setup_story(tmp_path, audience)
+    corpus = tmp_path / "corpus"
+    row["subjects"] = [identifier("person", 1, historical=True)]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, audience, corpus)
+    write_record(corpus, row)
+
+    public_doc, family_doc = outputs(tmp_path, inputs, STORIES)
+    target_doc = public_doc if audience == "public" else family_doc
+    story = next(r for r in target_doc["narratives"] if r["id"] == row["id"])
+    story["subjects"] = []
+    validate_output(target_doc, audience, STORIES)
+
+    public_client, family_client = _story_readers(public_doc, family_doc)
+    client = public_client if audience == "public" else family_client
+    response = client.get("/stories/" + row["id"])
+    assert response.status_code == 200
+    assert "People in this story" not in response.text
+    assert "From the workshop." in response.text
+    assert "#cit_01755555-1111-7000-8000-000000000258" in response.text
+
+
+@pytest.mark.parametrize("deceased", [False, True])
+def test_story_subject_label_retains_partial_visible_subjects(tmp_path, deceased):
+    inputs, row, _ = setup_story(tmp_path, "public")
+    corpus = tmp_path / "corpus"
+    public_pid = identifier("person", 1, historical=True)
+    private_pid, private_name = _add_family_subject(corpus, row["id"], deceased=deceased)
+    row["subjects"] = [public_pid, private_pid]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, "public", corpus)
+    write_record(corpus, row)
+
+    public_doc, family_doc = outputs(tmp_path, inputs, STORIES)
+    public_client, family_client = _story_readers(public_doc, family_doc)
+    path = "/stories/" + row["id"]
+
+    public_response = public_client.get(path)
+    assert public_response.status_code == 200
+    assert (
+        f'<p>People in this story: <a href="/people/{public_pid}">Lark Flintsail</a></p>'
+        in public_response.text
+    )
+    assert private_pid not in public_response.text and private_name not in public_response.text
+
+    family_response = family_client.get(path)
+    assert family_response.status_code == 200
+    assert (
+        f'<p>People in this story: <a href="/people/{public_pid}">Lark Flintsail</a>, '
+        f'<a href="/people/{private_pid}">{private_name}</a></p>' in family_response.text
+    )
+
+
+@pytest.mark.parametrize("audience", ["public", "family"])
+def test_story_subject_label_retains_all_visible_subjects(tmp_path, audience):
+    inputs, row, _ = setup_story(tmp_path, audience)
+    corpus = tmp_path / "corpus"
+    first_pid = identifier("person", 1, historical=True)
+    second_pid = identifier("person", 2, historical=True)
+    row["subjects"] = [first_pid, second_pid]
+    row["assertions"] = []
+    row["story"]["figures"] = []
+    row["body"] = "From the workshop. [[cit_01755555-1111-7000-8000-000000000258]]"
+    approve(row, audience, corpus)
+    write_record(corpus, row)
+
+    public_doc, family_doc = outputs(tmp_path, inputs, STORIES)
+    public_client, family_client = _story_readers(public_doc, family_doc)
+    path = "/stories/" + row["id"]
+    expected = (
+        f'<p>People in this story: <a href="/people/{first_pid}">Lark Flintsail</a>, '
+        f'<a href="/people/{second_pid}">Wren Flintsail</a></p>'
+    )
+
+    public_response = public_client.get(path)
+    if audience == "public":
+        assert public_response.status_code == 200
+        assert expected in public_response.text
+    else:
+        assert public_response.status_code == 404
+
+    family_response = family_client.get(path)
+    assert family_response.status_code == 200
+    assert expected in family_response.text

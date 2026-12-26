@@ -11,6 +11,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import split_gateway
+import split_serving
 from split_gateway import ITEM_FREE_ROUTES, ReleaseGateway, result_id
 
 # Even access and feedback HTML can include a navigation hint from the story catalogue.
@@ -300,10 +302,12 @@ async def _verify_fence(
         if row.get("portrait_attribution") and row["bytes_available"]
     ]
     items = images or coverage[audience]["items"] or ["unknown"]
-    for blocked in (None, "family", "public", "unprocessed"):
+    for blocked in (None, "family", "public", "unknown", "unprocessed"):
         grants: Document = {
             a: dict(denied=items[:1] if a == blocked else [], deadlines={}) for a in AUDIENCES
         }
+        if blocked == "unknown":
+            grants[audience]["denied"] = ["unknown"]
         raw = json.dumps(
             dict(
                 epoch=epoch,
@@ -319,10 +323,9 @@ async def _verify_fence(
         code, body, _, _ = await request(gateway, "/api/people", state, family=family)
         if code != (200 if allowed else 404) or (not allowed and body):
             raise ValueError("gateway failed the restriction probe")
-        if blocked == "family":
-            code, _, _, _ = await request(gateway, "/static/site.css", state, family=family)
-            if code != 200:
-                raise ValueError("gateway suppressed a reviewed independent resource")
+        code, body, _, _ = await request(gateway, "/static/site.css", state, family=family)
+        if (code, bool(body)) != ((404, False) if blocked == "unprocessed" else (200, True)):
+            raise ValueError("gateway failed the independent resource probe")
         if images:
             for suffix in ("", "/thumbnail"):
                 for method, headers in VARIANTS:
@@ -340,6 +343,25 @@ async def _verify_fence(
                         raise ValueError("gateway failed the derivative restriction probe")
 
 
+def check_pair(accepted: Mapping[str, str]) -> None:
+    """Compare the installed worker modules with an independently pinned pair."""
+    installed = {
+        module.__name__ + ".py": hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+        for module in (split_gateway, split_serving)
+        if module.__file__
+    }
+    if (
+        len(installed) != 2
+        or installed != accepted
+        or ReleaseGateway is not split_gateway.ReleaseGateway
+        or any(
+            vars(split_gateway).get(name) is not getattr(split_serving, name)
+            for name in ("Policy", "RouteResult", "eligible")
+        )
+    ):
+        raise ValueError("unapproved serving pair")
+
+
 async def measure_reader(
     apps: Mapping[str, tuple[Any, Mapping[str, Any]]],
     tokens: Mapping[str, str],
@@ -348,12 +370,14 @@ async def measure_reader(
     pin: Document,
     *,
     accepted_reviews: Mapping[str, str],
+    accepted_pair: Mapping[str, str],
 ) -> Document:
     """Worker boundary. Take approvals from protected inputs independently of the candidate.
 
     Use the same read-only transactions for the whole sweep. Never return a
     partial pair or export the review material in the signed inventory.
     """
+    check_pair(accepted_pair)
     if not set(accepted_reviews) <= set(AUDIENCES) or set(
         inventory.get("route_reviews", {})
     ) != set(accepted_reviews):
@@ -376,4 +400,5 @@ async def measure_reader(
         await verify_gateway(
             app, state, audience, coverage, documents[audience], inventory["generation"], pin
         )
+    check_pair(accepted_pair)
     return coverage

@@ -47,6 +47,11 @@ def main(*, legacy: Callable[[int, NamePolicy | None], PublicationInputs] | None
     validate = sub.add_parser("validate")
     validate.add_argument("corpus", type=Path)
     validate.add_argument("--asset-root", type=Path)
+    validate.add_argument(
+        "--legacy-visibility",
+        action="store_true",
+        help="report private record IDs and legacy visibility fields on stderr without edits",
+    )
     review = sub.add_parser(
         "story-review", help="print a proposed reviewed record for a private data change"
     )
@@ -101,6 +106,21 @@ def main(*, legacy: Callable[[int, NamePolicy | None], PublicationInputs] | None
             records = validator.validate(args.corpus, args.asset_root)
             for warning in validator.warnings:
                 print(f"warning: {warning}", file=sys.stderr)
+            if args.legacy_visibility:
+                legacy_fields = {}
+                for record in records:
+                    fields = [
+                        key
+                        for key in (
+                            "visibility",
+                            "reader_description_visibility",
+                            "transcription_visibility",
+                        )
+                        if record.get(key) == "admin"
+                    ]
+                    if fields:
+                        legacy_fields[record["id"]] = fields
+                print(json.dumps(legacy_fields, sort_keys=True), file=sys.stderr)
             print(
                 f"valid: {len(records)} records; {len(validator.unverified_assets)} assets unverified"
             )

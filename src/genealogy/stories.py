@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from .model import VISIBILITY_RANK, canonical_bytes
+from .model import VISIBILITY_RANK, canonical_bytes, content_visibility
 
 Record = dict[str, Any]
 _ID = r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
@@ -117,6 +117,8 @@ def eligible_story(
 
 def story_status(records: list[Record], document: Record) -> dict[str, str]:
     """Private operator diagnostics for exactly the compiled audience and snapshot."""
+    if document.get("verification") == "metadata":
+        raise ValueError("metadata review cannot establish publication status")
     audience = document["audience"]
     indexed = {r["id"]: r for r in records}
     published = {r["id"] for r in document["narratives"]}
@@ -127,6 +129,8 @@ def story_status(records: list[Record], document: Record) -> dict[str, str]:
         review = row["story"].get("review")
         if row["id"] in published:
             status = "published"
+        elif content_visibility(row["visibility"]) == "unpublished":
+            status = "unpublished"
         elif not review:
             status = "draft"
         elif (

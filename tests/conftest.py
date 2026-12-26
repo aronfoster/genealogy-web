@@ -1,11 +1,24 @@
 import os
 import uuid
+from importlib.resources import files
+from unittest.mock import patch
 
 import psycopg
 import pytest
 from check_web import serialized_migration
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+
+
+@pytest.fixture
+def migrations_through_009(tmp_path):
+    """Initialize a disposable pre-upgrade database with the original SQL and checksums."""
+    sql = tmp_path / "old" / "sql"
+    sql.mkdir(parents=True)
+    for migration in files("genealogy").joinpath("sql").iterdir():
+        if migration.name.endswith(".sql") and migration.name < "010":
+            (sql / migration.name).write_bytes(migration.read_bytes())
+    return patch("genealogy.database.files", return_value=sql.parent)
 
 
 @pytest.fixture

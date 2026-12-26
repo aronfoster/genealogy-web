@@ -328,6 +328,44 @@ class Site:
     def dump(self, stream):
         run(*ADMIN, "pg_dump", "-w", "-Fc", *self.db_args, output=stream)
 
+    def check_visibility(self, corpus, repo):
+        # Only the scalar visibility staged by importer.deterministic_rows is
+        # constrained. Nested labels and governance records work on 009.
+        for path in corpus.rglob("*.json"):
+            row = json.loads(path.read_bytes())
+            if (
+                row["type"] not in {"consent", "research_question"}
+                and row["visibility"] == "unpublished"
+            ):
+                break
+        else:
+            return
+
+        # The importer cannot read the migration ledger. Use the same local
+        # endpoint as the backup, without granting it any additional privileges.
+        migration = repo / "src/genealogy/sql/010_unpublished_visibility.sql"
+        try:
+            applied = run(
+                *ADMIN,
+                "psql",
+                "-XwAt",
+                *self.db_args,
+                "-c",
+                "SELECT sha256 FROM operations.schema_migration "
+                "WHERE version = '010_unpublished_visibility.sql'",
+                output=subprocess.PIPE,
+                timeout=15,
+            )
+            if applied.strip() == hashlib.sha256(migration.read_bytes()).hexdigest().encode():
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise Stop(
+            "Cannot verify migration 010 for unpublished records. No changes imported; "
+            "pending withdrawals have not taken effect. Have the operator verify or apply "
+            "010_unpublished_visibility.sql before retrying."
+        )
+
     def backup(self):
         directory = self.root / "backups"
         private_dir(directory)
@@ -448,6 +486,7 @@ class Site:
             work / "portraits",
             *common,
         )
+        self.check_visibility(corpus, repo)
         return [
             cli,
             "import",

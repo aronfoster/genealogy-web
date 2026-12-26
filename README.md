@@ -27,9 +27,18 @@ using invented examples.
 
 Home, `/people` and `/api/people` start with the established family tree, including
 spouses and adopted children. Use `scope=tree_possible` to include people with a
-possible connection, `possible` for those people alone, or `all` to include other
-people in records. Possible connections are marked on cards. Changing the scope
+possible connection, `possible` for those people alone, `other` for people
+classified as other people in records, or `all` for everyone visible. Other
+does not establish that someone was unrelated. Possible connections are marked
+on cards. Changing the scope
 does not establish a relationship or change the underlying tree.
+
+People API `scopes` entries give `value`, `label` and `count` for every choice,
+including zero matches. Each count applies the submitted search before paging,
+independently of the selected scope, in the current audience. Scopes overlap:
+use the `all` count for the number of distinct matches. Only the explicit
+`other` classification matches `scope=other`. Source `kinds` likewise count
+title matches before type selection and retain the selected type at zero.
 
 People support `sort=name_asc` (default), `name_desc`, `birth_asc`, `birth_desc`,
 `death_asc` and `death_desc`. Year sorting uses the person's own accepted,
@@ -48,6 +57,69 @@ include `total`, numeric `next` and `previous` offsets and matching `next_url` a
 `previous_url` links. Links retain explicit sorts; an omitted sort uses the default.
 When there is no next or previous step, its offset and URL are null. Beyond the
 last page, `previous` still steps back by 25 (to a minimum of zero).
+
+## Choosing visibility at intake
+
+Set `visibility` explicitly for each record. Apply existing decisions at their
+approved scope. Check related records, `reader_description_visibility` and
+`transcription_visibility` separately.
+
+- `public`: approved information about confirmed deceased people and text
+  specifically cleared for anonymous readers. A public story can credit a
+  living author without opening their profile.
+- `family`: the usual audience for family manuscripts, stories, photographs,
+  living relatives and their relationships, subject to consent and restrictions.
+  Check both endpoints of a relationship and everyone in an image.
+- `unpublished`: an owner hold, unfinished research or a specific unresolved
+  restriction. Record the affected material, reason, responsible person and
+  release condition privately. Keep governance records such as consents private.
+- `withheld`: preserve deliberate exclusions. Keep denials, withdrawals and
+  retirement decisions in force.
+
+Only `public` and `family` are reader audiences. A target audience supplies
+neither permission nor editorial review. Only narratives with `story` metadata
+wait for a story review receipt. Plain narratives and other eligible records
+can appear at the next import, so clear them before setting a reader audience.
+Cite the accepted source and record
+only grants backed by actual authority for the particular use. Keep restricted
+originals separate from eligible excerpts and derivatives. Compare both reader
+versions against the source, including names, gaps, titles, bylines and captions.
+Resolve a historical name shared with a living person with an exact reviewed
+occurrence for each affected audience and field. Check that the private profile
+and its links stay hidden.
+
+### Upgrading content visibility
+
+1. Install compatible validators, compilers and importers before introducing
+   `unpublished` in the corpus. They accept legacy `admin` in all three visibility
+   fields with the same restrictions as `unpublished`. The private `--story-status`
+   report labels either hold `unpublished`. Account roles are unchanged.
+2. Before importing new labels, have the operator use `genealogy db-migrate` to
+   apply separately approved migrations through `010_unpublished_visibility.sql`.
+   The new check accepts both spellings without changing existing rows or reader
+   views. The combined updater verifies 010 before downtime for staged records
+   with `visibility: unpublished`. It never applies migrations. Nested fields and
+   private governance records do not use the constrained database column.
+3. Run `genealogy validate CORPUS --legacy-visibility` privately. The last stderr
+   line maps legacy record IDs to affected fields. It changes no files. Leave
+   signed inputs intact. Even a spelling change in cited evidence can invalidate
+   a story receipt. Review changed evidence and renew affected receipts only
+   after approval. Rebuild both outputs and check exclusions and withdrawals.
+4. For manual imports, regenerate the projection descriptor and have its new
+   digest approved and pinned. The contract includes the changed entity schema,
+   even when both reader documents are identical. The combined updater generates
+   its descriptor during preparation.
+
+**A failed preflight leaves pending withdrawals unapplied.** If the check cannot
+verify 010, the current reader keeps serving the previous records. Resolve the
+prerequisite, retry the update and verify the affected pages and direct URLs.
+For urgent withdrawals on 009, keep legacy labels on staged records and publish
+the withdrawal separately with compatible tooling.
+
+Older validators and importers reject the new spelling. A software rollback
+keeps the database and does not convert records. Leave the expanded check in
+place and use compatible tools for subsequent imports. Never restore an older
+corpus to undo a label change at the cost of later withdrawals.
 
 ## Projection compatibility
 
@@ -136,9 +208,10 @@ Only reinstate after resolving the claim and checking the new audience outputs.
 
 The `stories-v1` projection adds illustrated stories to the existing profile capabilities.
 Readers can open the Stories catalogue or follow a link from any associated person.
-The [invented workshop letter](tests/fixtures/stories/workshop-letter.json) is an admin-only
-authoring example. Its [integration tests](tests/test_stories.py) supply the invented people,
-permissions, page citation and photograph, then compile, import and read it.
+The [invented workshop letter](tests/fixtures/stories/workshop-letter.json) targets
+family readers and has no review receipt. Its [integration tests](tests/test_stories.py)
+supply the invented people, permissions, page citation and photograph, then
+compile, import and read it.
 
 Follow [source fidelity](#source-fidelity) when preparing or rendering a story.
 Keep a single canonical `narrative` with its existing ID, title, body, subjects and assertion
@@ -166,7 +239,11 @@ can illustrate a story without appearing as anyone's profile photo. Apply the sa
 photograph policy to each figure. Unidentified subjects or unresolved rights
 belong in the private draft. Leave original scans outside the reader.
 
-Start at `visibility: admin` with no `story.review`. For publication, review the **entire**
+Choose the [intended audience at intake](#choosing-visibility-at-intake) and omit
+`story.review` until approval. Keep the story `unpublished` until its references
+are cleared for that audience. A broader visibility than a required reference can
+fail validation of the entire corpus, even without a review receipt.
+For publication, review the **entire**
 record, source text, identifiers, image bytes, labels, captions, credit and audience, including
 how the asset will appear on its source page and at its direct URL. The cited pages and
 sources must independently qualify for that audience, including transcription permission
@@ -176,7 +253,7 @@ already be visible in the audience’s profile evidence. Living people need stor
 permission. Oral or family testimony also requires informant permission for the citation
 and story. Withhold the whole story if a required item loses eligibility.
 
-After editorial approval, set the narrative's visibility to the intended audience in the
+After editorial approval, confirm the narrative's visibility matches that audience in the
 private proposal. A record with no matching receipt stays out of both serving views.
 Run the following against the same validated corpus. The command prints the proposed
 canonical record with its receipt for inspection in the private data change. Its input
@@ -192,6 +269,27 @@ immediately. Compiling with `--projection-profile stories-v1` warns when reviewe
 are withheld for that audience. Add `--story-status` for a private stderr report keyed by
 narrative ID, including drafts, stale reviews and rights failures. Imports using this profile
 also report stale and ineligible story counts for each audience. Keep the detailed report private.
+
+For a private review without media, call `genealogy.publication.review_story_metadata(corpus,
+inputs=inputs)` with `private-metadata` inputs. For each audience it checks all non-retired
+stories whose effective visibility permits that audience. This excludes drafts without a
+review receipt, stories with stale receipts and stories on hold. It returns public and
+family documents marked `verification: metadata`. If an
+expected story loses a required dependency, the entire review fails. For example, withdrawing
+photo permission can withhold a story from serving and fail review. Apply withdrawals
+immediately, independently of review success.
+
+Active profile evidence can support a shared citation. The review keeps a portrait row only
+if a story figure uses it or a visible `source.interpretation` names it as its subject,
+including alternatives and history. Figures retain their markers, captions, credits and
+citations. All assets are unavailable, with no hashes, hosted copies or profile photos.
+
+The reviewer checks exact name occurrences before redaction. Independently check both
+audiences against the same records, including eligible citation locations at their original
+positions and the labels and attributions of removed portrait rows. The returned documents
+alone cannot establish name policy compliance or produce a serving descriptor. Separately
+validate the protected bytes and independently check both full projections before accepting
+any images.
 
 The digest detects edits to the story, referenced claims, cited pages, source records and figure assets.
 It records the reviewed revision. Computing it is an editorial step after permission

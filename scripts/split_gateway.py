@@ -200,6 +200,13 @@ class ReleaseGateway:
 
         def permitted(snapshot: dict[str, Any], key: str) -> bool | None:
             now = int(time.time())
+            # Even an unaffected projection must attest the shared handler.
+            item_free = operational and all(
+                isinstance(declared := self.coverage[a].get("item_free_routes"), list)
+                and route in declared
+                and key not in self.coverage[a]["results"]
+                for a in audiences
+            )
             for audience in audiences:
                 state = policy(snapshot, audience)
                 expired = any(now >= t for _, t in state.deadlines)
@@ -228,13 +235,6 @@ class ReleaseGateway:
                         items = []
                     else:
                         items = membership["items"]
-                declared = membership.get("item_free_routes", [])
-                item_free = (
-                    operational
-                    and isinstance(declared, list)
-                    and route in declared
-                    and key not in membership["results"]
-                )
                 if affected and self.baseline and not item_free:
                     return False
                 if affected and items is None and not item_free:

@@ -3,13 +3,50 @@
 import asyncio
 import hashlib
 import json
+import re
 
 import pytest
 from split_gateway import ReleaseGateway
 from split_routes import request
 from starlette.responses import Response
+from starlette.testclient import TestClient
 
 from genealogy.model import canonical_bytes
+from genealogy.web.app import render
+
+
+@pytest.mark.parametrize("baseline", [False, True])
+def test_family_unknown_requires_both_declarations(tmp_path, baseline):
+    async def app(scope, receive, send):
+        await Response(b"ready")(scope, receive, send)
+
+    fence = tmp_path / "policy.json"
+    path = "/static/site.css"
+    public = dict(items=[], results={}, item_free_routes=[])
+    family = dict(public, item_free_routes=["GET " + path])
+    gateway = ReleaseGateway(
+        app, fence, dict(epoch=5, public=public, family=family), "g", baseline=baseline
+    )
+
+    def get(target=path, signed_in=True):
+        return asyncio.run(request(gateway, target, {}, family=signed_in))[:2]
+
+    assert get() == (404, b"")
+    grants = dict(
+        public=dict(denied=[], deadlines={}), family=dict(denied=["unknown"], deadlines={})
+    )
+    raw = json.dumps(
+        dict(epoch=5, processed_head=True, deadline=2**62, generations={"g": grants})
+    ).encode()
+    fence.write_bytes(raw)
+    fence.with_suffix(".lock").write_text(hashlib.sha256(raw).hexdigest())
+    assert get("/api/people", False) == (200, b"ready")
+    assert get("/api/people") == (404, b"")
+    assert get() == (404, b"")
+    public["item_free_routes"].append("GET " + path)
+    assert get() == (200, b"ready")
+    fence.unlink()
+    assert get() == get("/api/people", False) == (404, b"")
 
 
 @pytest.mark.parametrize("baseline", [True, False])
@@ -36,9 +73,16 @@ def test_independent_route(tmp_path, baseline, path):
         gateway = ReleaseGateway(
             app, fence, dict(public=row, family=row, epoch=5), "g", baseline=baseline
         )
-        return asyncio.run(request(gateway, target, {}, family=family))[0]
+        headers = {"cookie": "session=probe"} if family else {}
+        return TestClient(gateway).get(target, headers=headers).status_code
 
     assert check() == check(family=True) == 200
+    if path == "/static/site.css":
+        for family in (False, True):
+            html = render("base.html", family_access=family).body.decode()
+            (stylesheet,) = re.findall(r'<link rel="stylesheet" href="([^"]+)"', html)
+            assert stylesheet.startswith(path + "?v=")
+            assert check(stylesheet, family=family) == 404
     assert check("/untrusted") == 404
     assert check(epoch=4) == check(processed=False) == check(deadline=1) == 404
     _, _, key, _ = asyncio.run(request(app, path, {}))
