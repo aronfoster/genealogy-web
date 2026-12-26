@@ -43,6 +43,29 @@ jobs:
           uv pip install --no-deps --target "$RUNNER_TEMP/old-reader" "$RUNNER_TEMP"/old-dist/*.whl
           uv build --wheel --out-dir "$RUNNER_TEMP/current-dist"
           uv pip install --no-deps --reinstall --python .venv/bin/python "$RUNNER_TEMP"/current-dist/*.whl
+      - name: Rehearse withdrawal and restore with the proposed wheel
+        run: |
+          # Match the PostgreSQL 16 service, regardless of the runner's default client.
+          pg_bin=/usr/lib/postgresql/16/bin
+          if [[ ! -x "$pg_bin/pg_dump" || ! -x "$pg_bin/pg_restore" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql-client-16
+          fi
+          test -x "$pg_bin/pg_dump" && test -x "$pg_bin/pg_restore" || exit 1
+          export PATH="$pg_bin:$PATH"
+          report="$RUNNER_TEMP/withdraw-wheel.xml"
+          .venv/bin/python -m pytest tests/withdraw_wheel.py --junitxml="$report"
+          .venv/bin/python -I - "$report" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
+          expected = {"test_withdraw_wheel[public]", "test_withdraw_wheel[family]"}
+          if len(cases) != 2 or {case.get("name") for case in cases} != expected:
+              raise SystemExit("Expected both public and family withdrawal rehearsals")
+          if any(node.tag in {"skipped", "failure", "error"} for case in cases for node in case):
+              raise SystemExit("Both withdrawal rehearsals must pass")
+          PY
       - name: Check Python formatting, lint and types
         run: |
           .venv/bin/ruff format --check .
