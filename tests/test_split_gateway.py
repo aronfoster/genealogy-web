@@ -3,11 +3,15 @@
 import asyncio
 import hashlib
 import json
+import re
 
 import pytest
 from split_gateway import ReleaseGateway
 from split_routes import request
 from starlette.responses import Response
+from starlette.testclient import TestClient
+
+from genealogy.web.app import render
 
 
 @pytest.mark.parametrize("baseline", [False, True])
@@ -68,9 +72,16 @@ def test_independent_route(tmp_path, baseline, path):
         gateway = ReleaseGateway(
             app, fence, dict(public=row, family=row, epoch=5), "g", baseline=baseline
         )
-        return asyncio.run(request(gateway, target, {}, family=family))[0]
+        headers = {"cookie": "session=probe"} if family else {}
+        return TestClient(gateway).get(target, headers=headers).status_code
 
     assert check() == check(family=True) == 200
+    if path == "/static/site.css":
+        for family in (False, True):
+            html = render("base.html", family_access=family).body.decode()
+            (stylesheet,) = re.findall(r'<link rel="stylesheet" href="([^"]+)"', html)
+            assert stylesheet.startswith(path + "?v=")
+            assert check(stylesheet, family=family) == 404
     assert check("/untrusted") == 404
     assert check(epoch=4) == check(processed=False) == check(deadline=1) == 404
     _, _, key, _ = asyncio.run(request(app, path, {}))
