@@ -13,22 +13,28 @@ _ID_FIELD = r"(?:id|uuid|guid)s?"
 _UUID = r"(?:urn:uuid:)?(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})"
 # Decimal indices can occur on either side of an ID field. Other separators
 # must not join a resource to an ID field in another parameter or fragment.
-_ID_SEPARATOR = r"(?:\[[0-9]+\]|[./][0-9]+(?=[./\[=?])|[^\w&#]|_)"
+_ID_SEPARATOR = r"(?:\[[0-9]+\]|[./][0-9]+(?=[./\[=?]|\Z)|[^\w&#]|_)"
+_DIRECT_LABEL = rf"{_RESOURCE}(?:{_ID_SEPARATOR}*{_ID_FIELD}(?:[\s+]+is)?)?"
 _TOKEN = re.compile(
     r"linear|youtrack"
     # Plus can stand for a space in a query. GEN still needs an explicit separator.
     # A dot or colon must touch the number; "fos. 12-14" denotes folios.
     rf"|FOS[\s+]*(?:[:.]|[{_DASH}#/][\s+]*)?\d+"
     rf"|GEN[\s+]*[{_DASH}][\s+]*[1-9][0-9]*"
-    rf"|{_RESOURCE}(?:{_ID_SEPARATOR}*{_ID_FIELD}(?:[\s+]+is)?)?"
-    rf"(?:{_ID_SEPARATOR}|#)+{_UUID}",
+    rf"|{_DIRECT_LABEL}(?:{_ID_SEPARATOR}|#)+{_UUID}",
     re.IGNORECASE,
 )
 _TRACKER = re.compile(rf"(?:\b|_)(?:{_TOKEN.pattern})(?:\b|_)", re.IGNORECASE)
 _TYPE_KEY = re.compile(r"(?:type|kind|(?:entity|resource)[_-]?type)", re.IGNORECASE)
 _ID_KEY = re.compile(rf"{_ID_FIELD}(?:\[[0-9]*\]|\.[0-9]+)*", re.IGNORECASE)
+_DIRECT_KEY = re.compile(rf"{_DIRECT_LABEL}{_ID_SEPARATOR}*", re.IGNORECASE)
 _TYPE_VALUE = re.compile(rf"\W*{_RESOURCE}\W*", re.IGNORECASE)
 _ID_VALUE = re.compile(rf"(?:^|,)[^\w,]*{_UUID}(?:\b|_)", re.IGNORECASE)
+# Plain labels may have spaces after commas. Stop at prose or another assignment.
+_LABEL_LIST = re.compile(
+    rf"(?<!\w){_DIRECT_LABEL}[ \t]*[:=][ \t]*([^,;:=&?#\s<>]+(?:,[ \t]*[^,;:=&?#\s<>]+)+)",
+    re.IGNORECASE,
+)
 
 # Only recognize complete, lower-case archival clauses in plain citation locators.
 _LOCATOR = re.compile(r"\$\.citations\[\d+\]\.locator")
@@ -54,40 +60,59 @@ def _query_part(value: str) -> str:
             break
         value = decoded
     value = normalize("NFKC", value)
-    return "".join(c for c in value if category(c) != "Cf") if not value.isascii() else value
+    if value.isascii():
+        return value
+    return "".join("-" if category(c) == "Pd" else c for c in value if category(c) != "Cf")
 
 
-def _typed_id(text: str, depth: int = 0) -> bool:
-    """Pair explicit resource types and complete UUIDs within one query only."""
-    if "&" not in text and "%" not in text:
+def _query_pairs(query: str, depth: int) -> bool:
+    """Only a generic ID field needs a type elsewhere in this same query."""
+    has_type = has_id = False
+    for pair in re.finditer(r"[^&]+", query):
+        name, equals, value = pair[0].partition("=")
+        nested = value if equals else name
+        if depth < 3 and "%" in nested and _query_reference(unquote(nested), depth + 1):
+            return True
+        if not equals:
+            continue
+        key = _query_part(name)
+        if _TYPE_KEY.fullmatch(key):
+            has_type |= bool(_TYPE_VALUE.fullmatch(_query_part(value)))
+        else:
+            direct = _DIRECT_KEY.fullmatch(key)
+            if (direct or _ID_KEY.fullmatch(key)) and _ID_VALUE.search(_query_part(value)):
+                if direct:
+                    return True
+                has_id = True
+        if has_type and has_id:
+            return True
+    return False
+
+
+def _query_reference(text: str, depth: int = 0) -> bool:
+    if "=" not in text and "%" not in text and "&" not in text:
         return False
     if depth < 3 and "&" in text:
         html = unescape(text)
-        if html != text and _typed_id(html, depth + 1):
+        if html != text and _query_reference(html, depth + 1):
             return True
-    for token in re.finditer(r"[^\s<>]+", text):
+    # Keep adjacent Markdown links and fragment routes independent.
+    for token in re.finditer(r"[^\s<>#]+", text.replace(")[", ") [")):
         # A return path may itself contain '?' inside an outer parameter.
-        link = token[0].partition("#")[0]
+        link = token[0].lstrip("('\"“‘«")
         path, marker, query = link.partition("?")
         if not marker or ("&" in path and re.match(r"[\w.%\[\]-]+=", path)):
             query = link  # Bare query snippet.
-        elif depth < 3 and "%" in path and _typed_id(unquote(path), depth + 1):
+        elif depth < 3 and "%" in path and _query_reference(unquote(path), depth + 1):
             return True
-        # Split before decoding. Escaped '&' in a nested URL stays in its value.
-        has_type = has_id = False
-        for pair in re.finditer(r"[^&]+", query):
-            name, equals, value = pair[0].partition("=")
-            nested = value if equals else name
-            if depth < 3 and "%" in nested and _typed_id(unquote(nested), depth + 1):
-                return True
-            if not equals:
-                continue
-            key = _query_part(name)
-            if _TYPE_KEY.fullmatch(key):
-                has_type |= bool(_TYPE_VALUE.fullmatch(_query_part(value)))
-            elif _ID_KEY.fullmatch(key):
-                has_id |= bool(_ID_VALUE.search(_query_part(value)))
-            if has_type and has_id:
+        if _query_pairs(query, depth):
+            return True
+        # Also check a pasted link's own query, without borrowing earlier pairs
+        # or crossing the next query marker. The full outer scan above still
+        # covers a literal '?' in a return path.
+        for inner in re.finditer(r"(?:^|&)[^=&?]+=(?:https?://|/)[^?&]*\?", query, re.IGNORECASE):
+            end = query.find("?", inner.end())
+            if _query_pairs(query[inner.end() : end if end >= 0 else None], depth):
                 return True
     return False
 
@@ -115,12 +140,14 @@ def _formatted_tracker(text: str) -> bool:
 def tracker_problem(value: str) -> str | None:
     """Inspect each layer without returning any part of the input."""
     text = normalize("NFKC", value)
-    if _typed_id(text):
+    if _query_reference(text):
         return "tracker reference"
     for _ in range(4):
         if not text.isascii():
             text = "".join("-" if category(c) == "Pd" else c for c in text)
         if _TRACKER.search(text):
+            return "tracker reference"
+        if "," in text and any(_ID_VALUE.search(m[1]) for m in _LABEL_LIST.finditer(text)):
             return "tracker reference"
         # A soft hyphen may be an invisible break inside a word or its separator.
         if not text.isascii() and (

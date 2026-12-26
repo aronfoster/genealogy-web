@@ -4,7 +4,7 @@ import hashlib
 import subprocess
 import sys
 from contextlib import contextmanager
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 import pytest
 from browser_scenarios.records import identifier
@@ -22,7 +22,29 @@ from genealogy.web.app import create_app
 from genealogy.web.repository import PostgresStore
 
 UUID = "12345678-1234-4234-8234-123456789abc"
+LIST_KEYS = (
+    "attachmentIds",
+    "documentIds",
+    "attachments[0][ids]",
+    "documents.12.uuids[1]",
+    "docs%5B2%5D.guid",
+    "disposition=attachment&attachmentIds",
+    "type=attachment&ids",
+    "kind=document&uuids[0]",
+    "entityType=attachment&guid",
+    "resource%E2%80%91type=document&ids",
+)
+LIST_VALUES = (
+    f"123,{UUID}",
+    f"missing%2C%22{UUID}%22",
+    f"123%2C{UUID}.pdf",
+    f"123%2C%20{UUID}_scan.pdf",
+    f"missing,123,{UUID}/view",
+    f"1,{UUID.replace('-', '–')}",
+    f"1%2C{UUID.replace('-', '%E2%80%91')}",
+)
 BLOCKED_PATHS = (
+    *(f"download?{key}={value}" for key in LIST_KEYS for value in LIST_VALUES),
     "FOS:104",
     "FOS.104",
     "FOS\u2043104",
@@ -33,6 +55,7 @@ BLOCKED_PATHS = (
     f"doc\u00ad{UUID}",
     f"word\u200batt\u2060achment_id={UUID}",
     f"Attachment ID: {UUID}",
+    f"Attachment IDs: missing, “{UUID}”",
     f"Attachment #{UUID}",
     f"Attachment ID: “{UUID}”",
     f"Document ID: ‘{UUID}’",
@@ -71,6 +94,10 @@ BLOCKED_PATHS = (
     f"download?uuid={UUID}&return=/search%3Fsort%3Ddate&kind=document",
     f"download/a=b&c=d?kind=document&uuid={UUID}",
     f"download?next=https%3A%2F%2Fexample.invalid%2F%3Ftype%3Ddocument%26id%3D{UUID}",
+    f"download?next=https://example.invalid/f?type=attachment&id={UUID}",
+    f"download?next=/scan?documents[0][ids]=123,{UUID}",
+    f"download#/view?type=attachment&id={UUID}",
+    f"download?next={quote('/scan?attachmentIds=missing,' + UUID, safe='')}",
     f"download?type=attachment&ids={UUID},{UUID}",
     f"download?type=attachment&ids=missing%2C{UUID}",
     f"download?type=attachment&id={UUID}.pdf",
@@ -169,11 +196,34 @@ def test_unrelated_terms_and_identifiers():
             f"download?id={UUID} other?type=attachment",
             f"Attachment ID: unknown; shelf “{UUID}”",
             f"collectionIds[0]=“{UUID}”",
+            f"collectionIds=123,{UUID}",
+            f"disposition=attachment&ids=123,{UUID}",
+            f"attachmentIds=123,{UUID}a",
+            f"type=document&next=%2Fsearch%3Fx%3D1%26ids%3D123%2C{UUID}",
+            f"attachments[other][ids]=123,{UUID}",
+            f"download?attachmentIds=missing&collectionIds=123,{UUID}",
+            f"download?attachmentIds=missing#section,123,{UUID}",
+            f"[a](https://a.invalid/?type=document)[b](https://b.invalid/?x=1&id={UUID})",
+            f"download?type=document#/view?ids=123,{UUID}",
+            f"download?type=document&next=https://e.invalid/?ids=123,{UUID}",
+            f"download?next=/a?type=document&other=/b?ids=123,{UUID}",
             f"Attachment ID: “{UUID[:-1]}”",
         )
     )
     assert not contains_tracker("https://example.org/notes%2520folder")
     assert contains_tracker("https://example.org/notes%2525252520folder")
+
+
+@pytest.mark.parametrize("key", LIST_KEYS)
+def test_single_and_nested_list_queries(key):
+    for value in LIST_VALUES:
+        query = f"{key}={value}"
+        assert contains_tracker(query)
+        assert contains_tracker(f"({query})")
+        assert contains_tracker(f"[a](https://a.invalid/)[b](https://b.invalid/?{query})")
+        assert contains_tracker(f"download?next={quote('/scan?' + query, safe='')}")
+    for value in (f"123,{UUID}a", f"missing,prefix{UUID}", f"123,{UUID[:-1]}"):
+        assert not contains_tracker(f"download?{key}={value}")
 
 
 @pytest.mark.parametrize("type_first", [True, False])
@@ -401,18 +451,21 @@ def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, ca
             assert locator in response.text and "FOS-104" not in response.text
             assert (slip["label"] in response.text) == visible
         download = "/assets/" + slip["id"]
-        for key in (
-            "id",
-            "collectionIds%5B0%5D",
-            "collections%5B0%5D%5Bid%5D",
-            "disposition=attachment&id",
-            "response-content-disposition=attachment&uuid",
-            "type=collection&id",
-            "kind=document&collectionId",
-            "fileType=attachment&id",
-            "type=document&next=https://example.invalid/?id",
+        for query in (
+            f"id={UUID}",
+            f"collectionIds%5B0%5D={UUID}",
+            f"collections%5B0%5D%5Bid%5D={UUID}",
+            f"disposition=attachment&id={UUID}",
+            f"response-content-disposition=attachment&uuid={UUID}",
+            f"type=collection&id={UUID}",
+            f"kind=document&collectionId={UUID}",
+            f"fileType=attachment&id={UUID}",
+            f"type=document&next=https://example.invalid/?id={UUID}",
+            f"collectionIds=123,{UUID}",
+            f"disposition=attachment&ids=123,{UUID}",
+            f"attachmentIds=123,{UUID}a",
         ):
-            target = f"https://example.invalid/download?{key}={UUID}"
+            target = f"https://example.invalid/download?{query}"
             response = client.get(download)
             assert response.status_code == (303 if visible else 404)
             assert response.headers.get("location") == (target if visible else None)
@@ -421,11 +474,12 @@ def test_archive_citation_and_blocked_redirect(tmp_path, locator, visibility, ca
             ("download?q=FOS+104", "tracker reference"),
             ("download?q=%2525252520", "excessive encoding"),
         ):
-            separator = "&" if "?" in path else "?"
-            target = f"https://example.invalid/{path}{separator}signature=private"
+            target = f"https://example.invalid/{path}"
+            if "?" not in path:
+                target += "?signature=private"
             caplog.clear()
             response = client.get(download)
-            assert response.status_code == 404 and "location" not in response.headers
+            assert response.status_code == 404 and "location" not in response.headers, path
             assert "signature" not in response.text and reason not in response.text
             assert caplog.messages == ([f"Blocked asset redirect: {reason}"] if visible else [])
 

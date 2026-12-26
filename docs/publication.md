@@ -43,11 +43,19 @@ pages and direct download links for both audiences.
   `type=attachment&id=…` and `id=…&return=/search?sort=date&type=attachment`
   trigger review. The query starts at the first `?` and ends before `#`.
   A later `?` can be part of a value. The check splits parameters at `&`
-  and each pair at its first `=` before URL decoding. It checks bare query
-  snippets and encoded nested links separately. Whitespace ends a URL in text.
-* An ID value or comma-separated list item can start with a quoted or
-  unquoted UUID. A filename extension or `/view` after the UUID still
-  triggers review; a longer alphanumeric identifier does not.
+  and each pair at its first `=` before URL decoding. Whitespace ends a URL
+  in text. Encode nested links so their `&` separators stay inside the value.
+  The check also inspects bare queries, fragment routes and adjacent Markdown
+  links separately. For a pasted HTTP(S) link or root-relative path in a
+  parameter, it checks the inner query up to the next `?`, `#` or end of
+  the URL. Unescaped `&` can be ambiguous and may trigger review.
+* The same rule applies to a single `attachmentIds=…` assignment, an indexed
+  key like `documents[0][ids]` and `type=attachment&ids=…`. A complete UUID
+  at the start of **any** comma-separated item triggers review, including
+  `123,<UUID>` and `missing,"<UUID>"`. Typographic dashes are normalized
+  for comparison. A filename extension or `/view` after the UUID still
+  triggers review; a longer alphanumeric identifier does not. Use `&` for
+  parameters and commas for lists. Other delimiters are outside this check.
   `disposition=attachment` describes download behavior. A separate generic
   `id` in that URL can pass; an explicit `attachmentId` still stops publication
   or the redirect.
