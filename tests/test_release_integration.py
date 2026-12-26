@@ -4,6 +4,7 @@ import json
 import sys
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 from subprocess import CalledProcessError, check_output
 from types import SimpleNamespace
 
@@ -572,7 +573,6 @@ def test_final_checks_required_before_dispatch(case):
 
 
 def test_runner_matches_unsigned_linux_peer_uid(tmp_path, monkeypatch):
-    import io
     import struct
     from unittest.mock import MagicMock
 
@@ -584,12 +584,162 @@ def test_runner_matches_unsigned_linux_peer_uid(tmp_path, monkeypatch):
     socket = MagicMock()
     client = socket.return_value.__enter__.return_value
     client.getsockopt.return_value = struct.pack("iII", 1, uid, 2)
-    client.makefile.return_value = io.BytesIO(admission.encode(receipt))
+    client.recv.side_effect = [admission.encode(receipt), b""]
     monkeypatch.setattr(release_qualification.socket, "socket", socket)
     assert release_qualification.runner(anchor, {}, lookup=True) == receipt
     with pytest.raises(ValueError):
         release_qualification.runner(dict(anchor, runner_uid=1), {}, lookup=True)
     client.sendall.assert_called_once()
+
+
+def test_runner_deadline_spans_requests_and_trickle(tmp_path, monkeypatch):
+    import struct
+    from unittest.mock import MagicMock
+
+    import release_qualification as q
+
+    now = 0
+    monkeypatch.setattr(q, "monotonic", lambda: now)
+    sock = MagicMock()
+    client = sock.return_value.__enter__.return_value
+    client.getsockopt.return_value = struct.pack("iII", 1, 42, 2)
+    monkeypatch.setattr(q.socket, "socket", sock)
+    receipt = admission.encode(dict(request={}, run=1, attempt=1, conclusion="success"))
+    chunks = iter([receipt, b"", receipt[:1], receipt[1:], b""])
+
+    def receive(size):
+        nonlocal now
+        now += 30
+        return next(chunks)
+
+    client.recv.side_effect = receive
+    anchor = dict(runner_socket=str(tmp_path / "runner"), runner_uid=42)
+    with pytest.raises(TimeoutError), q.runner_budget():
+        q.runner(anchor, {}, lookup=False)
+        q.runner(anchor, {}, lookup=True)
+    assert client.recv.call_count == 4
+    assert client.settimeout.call_args.args == (30,)
+
+
+@pytest.mark.parametrize("invalidate_before_seal", [True, False])
+def test_guarded_rehearsal(candidate, tmp_path, invalidate_before_seal):
+    import sqlite3
+    from contextlib import closing
+
+    import release_rehearsal as r
+
+    index, ledger = tmp_path / "index", tmp_path / "ledger"
+    r.initialize(index, ledger)
+    config, sources, website, records, anchors = candidate.values
+    events = []
+    pending = dict(request={"other": True}, run=1, attempt=1, conclusion="queued")
+    r.update(index, pending)
+
+    def blocked():
+        assert r.current(index, pending["request"]) == pending
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            r.rehearse(index, ledger, pytest.fail, approval, None, {}, 2, pytest.fail)
+        for change in (
+            dict(pending, attempt=2),
+            dict(pending, conclusion="success"),
+            dict(pending, conclusion="invalidated"),
+        ):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                r.update(index, change)
+
+    class Registration:
+        def __init__(self):
+            self.website = website.__getitem__
+            self.records = SimpleNamespace(api=records.__getitem__)
+
+        def authorize(self, approval, key):
+            events.append(("authorize", self))
+            blocked()
+            key.verify(bytes.fromhex(approval["signature"]), admission.encode(approval["request"]))
+            return config
+
+        def sources(self, *args):
+            events.append(("sources", self))
+            if self.admission_lookup:
+                blocked()
+            return deepcopy(sources)
+
+    cls = admission.admitted_controller(Registration, lambda: anchors)
+    authority = candidate.authority
+    request = dict(cls().sources(config, authority, {}, 2), authority=authority)
+    approval = dict(
+        request=request, signature=candidate.owner.sign(admission.encode(request)).hex()
+    )
+    for receipt in candidate.executor.receipts.values():
+        r.update(index, dict(receipt, conclusion="queued"))
+        r.update(index, receipt)
+
+    def attempt(envelope, seal):
+        events.clear()
+        return r.rehearse(index, ledger, cls, envelope, candidate.owner.public_key(), {}, 2, seal)
+
+    def interrupt(identity):
+        blocked()
+        # A separate runner process can still read, but cannot invalidate.
+        check_output(
+            [
+                sys.executable,
+                "-c",
+                """
+import json, sqlite3, sys
+from pathlib import Path
+from release_rehearsal import current, update
+index, receipt = Path(sys.argv[1]), json.loads(sys.argv[2])
+assert current(index, receipt["request"]) == receipt
+try:
+    update(index, dict(receipt, conclusion="invalidated"))
+except sqlite3.OperationalError as error:
+    assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+else:
+    raise AssertionError("writer bypassed reservation")
+""",
+                index,
+                json.dumps(receipt),
+            ],
+            cwd=Path(admission.__file__).parent,
+            timeout=10,
+        )
+        with closing(sqlite3.connect(ledger)) as db:
+            assert db.execute("SELECT approval, seal FROM slot").fetchall() == [(identity, None)]
+        raise InterruptedError
+
+    with disposable_runner(current=lambda req: r.current(index, req)) as executor:
+        for role in ("software", "data"):
+            anchors[role]["runner_socket"] = executor.path
+        with pytest.raises(InvalidSignature):
+            attempt(dict(approval, signature="00" * 64), pytest.fail)
+        assert [name for name, _ in events] == ["authorize"]
+        assert not executor.calls
+        with closing(sqlite3.connect(ledger)) as db:
+            assert not db.execute("SELECT * FROM slot").fetchall()
+        for _ in range(2):
+            with pytest.raises(InterruptedError):
+                attempt(approval, interrupt)
+            assert events == [("authorize", events[0][1]), ("sources", events[0][1])]
+            assert {call["operation"] for call in executor.calls} == {"current"}
+            executor.calls.clear()
+        if invalidate_before_seal:
+            r.update(index, dict(receipt, conclusion="invalidated"))
+            with pytest.raises(ValueError):
+                attempt(approval, pytest.fail)
+            assert [name for name, _ in events] == ["authorize"]
+            assert {call["operation"] for call in executor.calls} == {"current"}
+            return
+        assert attempt(approval, lambda _: b"first") == b"first"
+        executor.calls.clear()
+        r.update(index, dict(receipt, conclusion="invalidated"))
+        with pytest.raises(ValueError):
+            r.update(index, receipt)
+        assert attempt(approval, pytest.fail) == b"first"
+        assert not events and not executor.calls
+        with pytest.raises(ValueError):
+            attempt(dict(approval, signature="00" * 64), pytest.fail)
+        assert not events and not executor.calls
 
 
 def parallel_policy(case):

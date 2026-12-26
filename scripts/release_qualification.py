@@ -5,6 +5,10 @@ from __future__ import annotations
 import re
 import socket
 import struct
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from time import monotonic
 
 import release_integration as integration
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -181,27 +185,61 @@ class Qualification:
         return original, route.integrated["pushes"], sorted(dependencies - names)
 
 
+_deadline: ContextVar[float | None] = ContextVar("runner_deadline", default=None)
+
+
+def remaining() -> float:
+    deadline = _deadline.get()
+    assert deadline is not None
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError("runner deadline exceeded")
+    return seconds
+
+
+@contextmanager
+def runner_budget() -> Iterator[None]:
+    """Nested validations share one wall-clock budget across both repositories."""
+    deadline = _deadline.get()
+    token = _deadline.set(monotonic() + 120 if deadline is None else deadline)
+    try:
+        remaining()
+        yield
+        remaining()
+    finally:
+        _deadline.reset(token)
+
+
+@runner_budget()
 def runner(anchor: Doc, request: Doc, *, lookup: bool) -> Doc:
     """Talk only to the independently provisioned Linux runner service."""
     address = absolute_path(anchor["runner_socket"])
     no_links(address)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(120)
+        client.settimeout(remaining())
         client.connect(str(address))
         credentials = struct.Struct("iII")  # Linux ucred: pid_t, uid_t, gid_t
         peer = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size)
         _, uid, _ = credentials.unpack(peer)
         require(uid == number(anchor["runner_uid"]))
-        client.sendall(encode(dict(operation="current" if lookup else "execute", request=request)))
+        message = encode(dict(operation="current" if lookup else "execute", request=request))
+        client.settimeout(remaining())
+        client.sendall(message)
         client.shutdown(socket.SHUT_WR)
-        with client.makefile("rb") as stream:
-            raw = stream.read(MAX_INPUT_BYTES + 1)
-    require(len(raw) <= MAX_INPUT_BYTES)
-    receipt = document(raw)
+        raw = bytearray()
+        while True:
+            client.settimeout(remaining())
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            raw.extend(chunk)
+            require(len(raw) <= MAX_INPUT_BYTES)
+    receipt = document(bytes(raw))
     require(set(receipt) == {"request", "run", "attempt", "conclusion"})
     return receipt
 
 
+@runner_budget()
 def qualify(
     policy: Doc,
     sources: Doc,

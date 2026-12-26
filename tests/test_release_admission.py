@@ -164,7 +164,7 @@ def install_policy(anchor, root, entries, *, changed=lambda _: ["story"]):
 
 
 @contextmanager
-def disposable_runner():
+def disposable_runner(*, current=None):
     """An independent, disposable runner and its authoritative attempt index."""
     receipts, calls = {}, []
 
@@ -176,6 +176,10 @@ def disposable_runner():
             message = json.loads(raw)
             calls.append(message)
             request = message["request"]
+            if current is not None:
+                assert message["operation"] == "current"
+                self.wfile.write(admission.encode(current(request)))
+                return
             key = integration.digest(request)
             if message["operation"] == "execute":
                 receipts.setdefault(
